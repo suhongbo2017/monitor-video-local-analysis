@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>乐橙视频分析</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">人</div>
+      <div>
+        <h1>乐橙视频分析</h1>
+        <p>本地视频导入 · 乐橙云录像拉取 · 本地 CPU 人形检测</p>
+      </div>
+    </div>
+    <div id="healthBadges" class="badges" aria-live="polite"></div>
+  </header>
+
+  <main class="page">
+    <div id="globalAlert" class="alert alert-error hidden" role="alert"></div>
+
+    <section class="grid-two">
+      <article class="card">
+        <div class="section-head">
+          <h2>导入本地视频</h2>
+          <span class="pill pill-muted">mp4 / mov / avi / mkv 等</span>
+        </div>
+        <form id="uploadForm" class="stack">
+          <label class="field">
+            <span>选择视频文件</span>
+            <input id="uploadFile" type="file" accept="video/*,.mkv,.flv,.ts,.avi,.mov,.mp4,.webm,.m4v">
+          </label>
+          <div class="row-between">
+            <label class="check"><input id="uploadAuto" type="checkbox"> 导入后自动分析</label>
+            <button id="uploadBtn" class="btn btn-primary" type="submit">上传并导入</button>
+          </div>
+        </form>
+        <div class="divider"><span>或从受控本地目录导入（不移动原文件）</span></div>
+        <form id="localForm" class="stack">
+          <label class="field">
+            <span>本地路径（相对允许目录或目录内绝对路径）</span>
+            <input id="localPath" type="text" placeholder="例如 sample.mp4 或 data/imports/sample.mp4" autocomplete="off">
+          </label>
+          <div class="row-between">
+            <label class="check"><input id="localAuto" type="checkbox"> 导入后自动分析</label>
+            <button class="btn" type="submit">导入本地路径</button>
+          </div>
+        </form>
+        <p class="hint" id="importHint">加载中…</p>
+      </article>
+
+      <article class="card">
+        <div class="section-head">
+          <h2>本次分析设置</h2>
+          <span class="pill pill-muted">CPU 推理</span>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>抽帧帧率（fps）</span>
+            <input id="optFps" type="number" min="0.05" max="10" step="0.05" value="1">
+          </label>
+          <label class="field">
+            <span>置信度阈值</span>
+            <input id="optConf" type="number" min="0.01" max="1" step="0.01" value="0.35">
+          </label>
+          <label class="field">
+            <span>最大帧数</span>
+            <input id="optMaxFrames" type="number" min="1" max="10000" step="1" value="1800">
+          </label>
+          <label class="field">
+            <span>模型输入尺寸</span>
+            <select id="optInputSize"><option value="640">640 × 640</option></select>
+          </label>
+        </div>
+        <p class="hint" id="analysisHint">默认按 1 fps 抽帧，使用本地 YOLO11n ONNX 模型只检测 COCO person（人形）类别。单个视频可点击“分析”提交任务。</p>
+      </article>
+    </section>
+
+    <section class="card" id="videosCard">
+      <div class="section-head">
+        <div>
+          <h2>视频列表</h2>
+          <span class="hint" id="videosCount"></span>
+        </div>
+        <button id="refreshVideos" class="btn btn-ghost" type="button">刷新列表</button>
+      </div>
+      <div id="videosEmpty" class="empty hidden">还没有视频。上传文件或从允许的本地目录导入后即可开始分析。</div>
+      <div id="videosGrid" class="videos-grid"></div>
+    </section>
+
+    <section class="card hidden" id="resultsSection">
+      <div class="section-head">
+        <div>
+          <h2 id="resultsTitle">检测结果</h2>
+          <span class="hint" id="resultsSubtitle"></span>
+        </div>
+        <div class="actions">
+          <button id="exportCsv" class="btn" type="button">导出 CSV</button>
+          <button id="exportJson" class="btn" type="button">导出 JSON</button>
+          <button id="closeResults" class="btn btn-ghost" type="button">收起</button>
+        </div>
+      </div>
+      <div id="resultsAlert" class="alert alert-error hidden" role="alert"></div>
+      <div id="resultsSummary" class="summary-grid"></div>
+      <div class="results-controls">
+        <label class="check"><input id="onlyPerson" type="checkbox"> 只看检测到人形的帧</label>
+        <span class="hint" id="resultsHint"></span>
+      </div>
+      <div id="framesGrid" class="frames-grid"></div>
+      <div id="framesEmpty" class="empty hidden">没有符合条件的帧。</div>
+    </section>
+
+    <section class="card" id="cloudCard">
+      <div class="section-head">
+        <div>
+          <h2>乐橙云录像</h2>
+          <span class="hint" id="cloudConfigInfo"></span>
+        </div>
+        <button id="refreshCloudStatus" class="btn btn-ghost" type="button">刷新状态</button>
+      </div>
+      <div id="cloudBanner" class="alert" role="status"></div>
+      <div id="cloudConfigured" class="hidden stack">
+        <div class="toolbar">
+          <button id="loadDevices" class="btn" type="button">获取设备与通道</button>
+          <span id="cloudDevicesHint" class="hint">配置完成后，可先获取设备列表，也可手动填写设备序列号与通道号。</span>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>设备（自动获取）</span>
+            <select id="cloudDevice"><option value="">请先获取设备</option></select>
+          </label>
+          <label class="field">
+            <span>通道（自动获取）</span>
+            <select id="cloudChannel"><option value="">请先获取设备</option></select>
+          </label>
+          <label class="field">
+            <span>设备序列号 deviceId</span>
+            <input id="cloudDeviceId" type="text" placeholder="例如 TESTQWERXXXX" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>通道号 channelId</span>
+            <input id="cloudChannelId" type="text" value="0" autocomplete="off">
+          </label>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>开始时间（设备本地时间）</span>
+            <input id="cloudBegin" type="datetime-local" step="1">
+          </label>
+          <label class="field">
+            <span>结束时间（设备本地时间）</span>
+            <input id="cloudEnd" type="datetime-local" step="1">
+          </label>
+          <label class="field">
+            <span>查询方式</span>
+            <select id="cloudMethod">
+              <option value="queryCloudRecords">queryCloudRecords（正序分页）</option>
+              <option value="getCloudRecords">getCloudRecords（倒序分页）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>最多拉取录像条数</span>
+            <input id="cloudMaxRecords" type="number" min="1" max="3" value="1" step="1">
+          </label>
+        </div>
+        <div class="row-between wrap">
+          <label class="check"><input id="cloudAnalyze" type="checkbox" checked> 拉取后立即分析（使用上方“本次分析设置”）</label>
+          <span class="hint">超过 24 小时自动拆段；优先 createDeviceFlvLive，同一天失败时回退 createDeviceRecordHls。</span>
+        </div>
+        <div class="actions">
+          <button id="queryCloud" class="btn" type="button">查询云录像片段</button>
+          <button id="pullCloud" class="btn btn-primary" type="button">拉取并分析</button>
+        </div>
+        <div id="cloudRecordsWrap" class="hidden">
+          <div class="section-head compact">
+            <h3>录像片段 <span id="cloudRecordsCount" class="hint"></span></h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>recordId</th>
+                  <th>开始时间</th>
+                  <th>结束时间</th>
+                  <th>类型</th>
+                  <th>大小</th>
+                  <th>加密</th>
+                </tr>
+              </thead>
+              <tbody id="cloudRecordsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="tasksCard">
+      <div class="section-head">
+        <h2>任务状态</h2>
+        <button id="refreshTasks" class="btn btn-ghost" type="button">刷新任务</button>
+      </div>
+      <div id="activeTasks" class="task-list"></div>
+      <div id="tasksList" class="task-list"></div>
+    </section>
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,31 @@
+# Python / 虚拟环境
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 本机密钥与运行时数据（绝不提交）
+.env
+.env.*
+!.env.example
+data/
+.cache/
+logs/
+*.log
+
+# 模型权重与大文件（通过 scripts/download_model.py 获取）
+models/
+*.onnx
+*.pt
+*.pth
+*.engine
+*.bin
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

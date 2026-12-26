@@ -1,27 +1,443 @@
 # 乐橙视频分析（imou-video）
 
-本地化的视频人形检测项目：分析导入的本地视频文件，并支持按时间段拉取乐橙云录像后做本地分析。
+本地化的视频人形检测应用：导入本地视频文件，或通过乐橙开放平台查询并拉取指定时间段的云录像片段，使用 **ffmpeg + 本地 YOLO11n ONNX 模型（CPU）** 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
 
-## 当前状态
+- 视频来源：本地文件上传 / 受控本地路径导入 / 乐橙云录像回放（不做实时直播）
+- 首版分析能力：通用人形检测（person detection），输出每帧 bbox、置信度与时间点，生成标注图与视频摘要
+- 运行方式：Python 3.11 + FastAPI + SQLite + `imageio-ffmpeg`（自带 ffmpeg 二进制，无需系统安装）+ `onnxruntime` CPU 推理
+- 不依赖外网 CDN；页面样式与脚本全部本地提供
 
-- 已确认范围（2026-12-26）：
-  - 视频来源：乐橙云录像/回放 + 导入本地视频文件（不做实时直播）
-  - 首版分析：通用人形检测
-  - 分析引擎：本地开源模型（ffmpeg + 本地推理）
-- 运行环境探查：
-  - CPU：Intel Core i5-9400（6 核 6 线程），内存 32 GB
-  - GPU：GeForce GT 710 1GB（CUDA 11.1，仅 1GB，实际按 CPU 推理设计）
-  - ffmpeg：本机未安装（项目内提供/说明安装方式）
-  - Python 3.11 / 3.15 可用（项目使用独立虚拟环境）
-- v1 正在实现中。
+> 真实乐橙云联调需要你自己的 `IMOU_APP_ID` / `IMOU_APP_SECRET`。本仓库在未配置凭据的环境下完成了签名、Token 缓存、设备/录像/回放/分页等 **mock HTTP 测试**，未做真实云端联调；未配置凭据时页面与接口会明确提示“未配置乐橙凭据”，本地视频功能不受影响。
 
-## 计划中的能力
+---
 
-1. 本地视频导入：mp4/mov/avi/mkv 等，按配置抽帧并做本地人形检测。
-2. 乐橙云录像接入：服务端签名、accessToken 缓存、设备/通道查询、云录像查询与回放地址生成，拉取指定时间段的录像做分析。
-3. 结果存储：SQLite 元数据 + 本地文件（帧/缩略图），可查看检测结果与时间信息。
-4. 轻量 Web 管理页：视频列表、导入、云录像拉取、分析结果查看与导出。
+## 1. 环境要求
 
-## 后续文档
+| 项目 | 要求 |
+| --- | --- |
+| 操作系统 | Windows 10/11 x64（开发与验证环境：Windows 11，Intel i5-9400，32 GB 内存） |
+| Python | **3.11 x64**（推荐；3.15 可能缺少 onnxruntime 等二进制 wheel，不建议） |
+| GPU | 不需要。按 CPU 推理设计；GT 710 1 GB 不参与计算 |
+| 磁盘 | 约 1 GB 用于虚拟环境、依赖与模型；视频/帧文件另计 |
+| 网络 | 首次安装依赖与下载模型需要网络；运行时可离线（模型已在本地缓存） |
+| 系统 ffmpeg | 非必需。默认使用 `imageio-ffmpeg` 随包提供的 ffmpeg 9.x；也可用 `FFMPEG_BINARY` 指定自定义 ffmpeg |
 
-实现完成后补充完整 README（安装、配置、启动、模型下载、使用说明、限制与故障排查）。`AppId/AppSecret` 等凭据只放本机 `.env` 或运行时配置，不提交仓库。
+---
+
+## 2. 安装与启动（PowerShell，Windows）
+
+在项目根目录 `D:\PI\imou-video\imou-video-v1`（或你自己的工作目录）执行：
+
+```powershell
+# 1) 创建 Python 3.11 独立虚拟环境
+py -3.11 -m venv .venv
+
+# 2) 安装依赖（开发/测试；仅运行可改用 requirements.txt）
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+# 仅运行：.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 3) 准备环境变量（不要提交 .env）
+Copy-Item .env.example .env
+# 用编辑器打开 .env：不配置乐橙时保持 IMOU_APP_ID / IMOU_APP_SECRET 为空即可
+
+# 4) 预先下载并校验人形检测模型（可选：首次分析时也会自动下载）
+.\.venv\Scripts\python.exe scripts\download_model.py
+
+# 5) 启动服务（默认 http://127.0.0.1:8000）
+.\.venv\Scripts\python.exe -m app
+```
+
+也可以使用 uvicorn 启动：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+- Web 页面：<http://127.0.0.1:8000/>
+- Swagger 接口文档：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/api/health>
+
+> 首次 `pip install` 需要下载 `imageio-ffmpeg`（约 39 MB）与 `onnxruntime`（约 17 MB）等 wheel，网络较慢时请耐心等待或配置 pip 镜像。  
+> 如果 PowerShell 执行策略阻止激活脚本，不必激活，直接使用 `.\.venv\Scripts\python.exe` 即可。
+
+### 依赖说明
+
+`requirements.txt`：
+
+| 包 | 用途 |
+| --- | --- |
+| `fastapi`、`uvicorn` | HTTP API 与 Web 服务 |
+| `python-multipart` | 上传表单 |
+| `httpx` | 乐橙 OpenAPI 客户端与测试 |
+| `python-dotenv` | 读取 `.env` |
+| `imageio-ffmpeg` | 自带 ffmpeg 可执行文件（本机验证版本 ffmpeg 9.0.2） |
+| `onnxruntime` | 本地 CPU 推理（本机验证版本 1.32.0） |
+| `numpy`、`Pillow` | 预处理 / 后处理、标注图与缩略图 |
+| `pytest`（requirements-dev.txt） | 单元测试与接口测试 |
+
+### 目录结构
+
+```text
+imou-video-v1/
+├── app/
+│   ├── main.py          # FastAPI 应用与全部 API
+│   ├── config.py        # 环境变量 / .env 配置
+│   ├── db.py            # SQLite 数据层
+│   ├── security.py      # 导入路径与媒体路径安全
+│   ├── media.py         # ffmpeg 探测、缩略图、抽帧、回放流下载
+│   ├── imou.py          # 乐橙签名、Token 缓存、设备/云录像/回放地址
+│   ├── detector.py      # YOLO11n ONNX 预处理/推理/NMS/标注/模型下载
+│   ├── videos.py        # 视频导入与元数据登记
+│   ├── pipeline.py      # 分析与云录像拉取后台流水线
+│   ├── tasks.py         # 线程池任务执行器
+│   ├── timeutil.py      # 云录像时间解析与 24h 分段
+│   ├── redact.py        # URL / token / 密钥脱敏
+│   └── static/          # index.html / app.css / app.js（无 CDN）
+├── scripts/download_model.py
+├── tests/               # pytest 测试
+├── docs/ARCHITECTURE.md # 架构、数据表、接口与云 API 说明
+├── .env.example         # 配置模板（不含真实凭据）
+├── requirements.txt / requirements-dev.txt
+└── README.md
+```
+
+运行期生成（均被 `.gitignore` 忽略）：
+
+- `data/app.db`：SQLite 数据库
+- `data/videos/`：托管视频副本（上传/本地导入副本、云录像拉取结果 `.mkv`）
+- `data/imports/`：默认本地导入目录（把文件放这里，再在页面填相对路径）
+- `data/frames/<video_id>/analysis_<id>/`：按帧率抽取的 JPEG 帧
+- `data/annotated/<video_id>/analysis_<id>/`：带检测框与置信度的标注图
+- `data/thumbnails/`：视频缩略图
+- `data/tmp/`：上传临时文件
+- `.cache/models/yolo11n.onnx`：模型权重（不提交 Git）
+- `.cache/e2e/`：本次端到端验证的测试素材（不提交 Git）
+
+---
+
+## 3. 配置（`.env` / 环境变量）
+
+完整模板见 [`.env.example`](.env.example)。关键项：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | 服务监听地址与端口（仅本机使用，默认不对外暴露） |
+| `DATA_DIR` | `data` | 数据根目录（相对项目根或绝对路径） |
+| `IMPORT_ALLOWED_ROOTS` | `data/imports` | 允许本地路径导入的根目录，多个用系统路径分隔符（Windows `;`）。**不要把整个磁盘配进来** |
+| `FRAME_FPS` | `1.0` | 默认抽帧帧率（0.05–10 fps） |
+| `FRAME_MAX_WIDTH` | `1280` | 抽帧最大宽度（超过则等比缩小；模型前再缩放到模型输入尺寸） |
+| `MAX_FRAMES` | `1800` | 单视频默认最大抽帧数；配合 1 fps 默认最多分析前 30 分钟 |
+| `CONFIDENCE_THRESHOLD` | `0.35` | person 置信度阈值（0–1） |
+| `IOU_THRESHOLD` | `0.45` | NMS IoU 阈值 |
+| `MODEL_INPUT_SIZE` | `640` | 模型输入尺寸：320 / 416 / 512 / 640；官方 yolo11n.onnx 空间维度动态，320 更快、640 精度更高 |
+| `MAX_UPLOAD_MB` | `500` | 上传 / 导入 / 登记文件大小上限 |
+| `TASK_WORKERS` | `2` | 后台任务线程数 |
+| `MODEL_DIR` / `MODEL_PATH` | `.cache/models` / `.cache/models/yolo11n.onnx` | 模型目录 / 文件路径 |
+| `MODEL_URL` | Ultralytics 官方 v8.3.0 资产 `yolo11n.onnx` | 自动下载地址；见下方模型说明 |
+| `MODEL_SHA256` | 官方 yolo11n.onnx 的 SHA-256 | 下载/加载时校验；改用自定义模型时请改为对应值或留空跳过校验 |
+| `AUTO_DOWNLOAD_MODEL` | `true` | 首次分析发现模型缺失时自动下载 |
+| `ORT_INTRA_OP_THREADS` | `4` | ONNX Runtime CPU 线程数（0 表示自动） |
+| `FFMPEG_BINARY` | 空 | 留空使用 `imageio-ffmpeg` 自带二进制；可指定系统 ffmpeg |
+| `IMOU_APP_ID` / `IMOU_APP_SECRET` | 空 | 乐橙开放平台管理员凭据；**只放在本机 `.env` 或环境变量，不要提交、不要写进日志/文档/测试** |
+| `IMOU_API_BASE` | `https://openapi.lechange.cn/openapi` | 乐橙 OpenAPI 基础地址（默认国内节点） |
+| `IMOU_HTTP_TIMEOUT_SEC` | `30` | 乐橙 HTTP 超时 |
+| `IMOU_TOKEN_REFRESH_MARGIN_SEC` | `300` | accessToken 到期前提前刷新的秒数（token 有效期 3 天） |
+| `CLOUD_QUERY_PAGE_SIZE` | `50` | 云录像查询每页条数（1–100） |
+| `CLOUD_QUERY_MAX_PAGES` | `100` | 单次查询最大页数，超过则报错而不是静默截断 |
+| `CLOUD_MAX_QUERY_DAYS` | `31` | 单次查询 / 拉取 / 回放请求的最大天数 |
+| `CLOUD_PULL_MAX_RECORDS` | `3` | 单次拉取任务最多处理的录像条数（1–20） |
+| `CLOUD_DOWNLOAD_TIMEOUT_SEC` | `600` | 单段回放流下载超时 |
+
+`.env` 已被 `.gitignore` 排除；服务不会把凭据写入日志、API 响应或数据库。
+
+---
+
+## 4. 模型说明（YOLO11n ONNX，CPU）
+
+| 项目 | 值 |
+| --- | --- |
+| 模型名称 | YOLO11n ONNX（COCO 80 类，本应用只输出 `person`，class_id = 0） |
+| 来源 | Ultralytics 官方发布资产：`https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.onnx` |
+| 大小 | 10,930,182 字节（约 10.4 MB） |
+| SHA-256 | `634279b40c07c6391472c51ad45b81ebc48706a9a1fe72dd3396322acd0c053b` |
+| 输入 / 输出 | `images: float32[batch,3,H,W]`（H/W 动态）；`output0: float32[batch,84,anchors]`（4 bbox + 80 类分数） |
+| 运行后端 | ONNX Runtime `CPUExecutionProvider`；不依赖 CUDA / GPU |
+| 本地路径 | `.cache/models/yolo11n.onnx`（被 `.gitignore` 排除，不随仓库提交） |
+
+- 手动下载并校验：
+
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\download_model.py
+  .\.venv\Scripts\python.exe scripts\download_model.py --force
+  ```
+
+- 自动下载：`.env` 中 `AUTO_DOWNLOAD_MODEL=true` 时，首次分析发现模型缺失会下载到 `.cache/models/`，校验 SHA-256 后原子替换；下载失败会返回可读错误并提示运行下载脚本。
+- 自定义模型：设置 `MODEL_PATH` / `MODEL_URL`；若使用自己的模型哈希，请同步设置 `MODEL_SHA256`（或留空跳过校验）。当前后处理支持 YOLOv8/YOLO11 风格 `[1,84,N]` / `[1,N,84]` 以及带 objectness 的 YOLOv5 风格 85 通道输出；模型输入需为方形且边长为 32 的倍数（界面/接口允许 320、416、512、640）。
+- 许可提示：模型来自 Ultralytics 官方发布资产，其许可（如 AGPL-3.0）由模型提供方决定；如用于分发或商业用途，请自行确认合规。
+- 检测只保留 COCO `person` 类别；非人形类别即使置信度更高也会被过滤。每帧最多 1 个类别、NMS 后默认最多 100 个框。
+
+---
+
+## 5. 使用方式
+
+### 5.1 Web 页面
+
+打开 <http://127.0.0.1:8000/>：
+
+1. **导入本地视频**
+   - 选择文件上传（`POST /api/videos/upload`），可勾选“导入后自动分析”。
+   - 或把视频放入 `data/imports/`（或 `IMPORT_ALLOWED_ROOTS` 配置的目录），在“本地路径”填写 `sample.mp4`（相对允许目录）或允许目录内绝对路径，点击“导入本地路径”。本地导入是**复制**到 `data/videos/`，不会移动原文件；路径越界、目录、不支持的格式、损坏文件都会返回中文错误。
+2. **本次分析设置**：抽帧帧率、置信度阈值、最大帧数、模型输入尺寸，点击视频卡片上的“分析”。任务在后台线程池执行，页面显示进度并轮询 `/api/tasks/{id}`。
+3. **查看结果**：点击“查看结果”展示视频摘要（抽帧数、有人形的帧数、检测框总数、单帧最大人数、首次/末次出现时间、平均推理耗时、总耗时）、逐帧缩略图/标注图与每个 person 的置信度、bbox；可只看有人形的帧，可导出 CSV / JSON。
+4. **乐橙云录像**：未配置凭据时显示黄色提示“未配置乐橙凭据…”，不会崩溃；配置凭据并重启后，可“获取设备与通道”、选择时间段、查询录像片段、拉取并分析。
+
+### 5.2 本地视频导入 API
+
+```powershell
+# 上传（multipart；auto_analyze 可选）
+curl.exe -F "file=@D:\videos\sample.mp4" -F "auto_analyze=true" http://127.0.0.1:8000/api/videos/upload
+
+# 受控本地路径导入（路径必须在允许根目录内）
+curl.exe -X POST http://127.0.0.1:8000/api/videos/import-local ^
+  -H "Content-Type: application/json" ^
+  -d "{\"path\":\"sample.mp4\",\"auto_analyze\":false}"
+
+curl.exe http://127.0.0.1:8000/api/videos
+curl.exe http://127.0.0.1:8000/api/videos/1
+```
+
+保存的元数据：原始文件名、大小、时长、分辨率、导入时间、来源（`upload` / `local_path` / `cloud_record`）、来源引用（本地导入的相对路径、云录像的设备/通道/录像 ID/时间段/回放协议等）、缩略图。
+
+### 5.3 触发分析与查询
+
+```powershell
+# 提交分析任务（202）；未传字段使用 .env 默认值
+curl.exe -X POST http://127.0.0.1:8000/api/videos/1/analyze ^
+  -H "Content-Type: application/json" ^
+  -d "{\"frame_fps\":1,\"confidence_threshold\":0.35,\"iou_threshold\":0.45,\"max_frames\":1800,\"input_size\":640}"
+
+# 抽帧间隔也可用 frame_interval_seconds（单位秒），与 frame_fps 二选一
+# {"frame_interval_seconds": 2.0, "input_size": 320, "confidence_threshold": 0.6}
+
+curl.exe http://127.0.0.1:8000/api/tasks/<task_id>
+curl.exe "http://127.0.0.1:8000/api/videos/1/results?only_with_person=true"
+curl.exe -OJ "http://127.0.0.1:8000/api/videos/1/export?format=csv"
+curl.exe -OJ "http://127.0.0.1:8000/api/videos/1/export?format=json"
+```
+
+- 单次分析可覆盖：`frame_fps`（0.05–10）、`frame_interval_seconds`（与 `frame_fps` 二选一，换算为 fps 后仍须在 0.05–10）、`confidence_threshold`（>0–1）、`iou_threshold`（>0–1）、`max_frames`（1–10000）、`input_size`（320 / 416 / 512 / 640）。
+- 帧时间戳为相对视频起点的秒数（`frame_index / frame_fps`）。
+- 标注图只在检测到 person 的帧生成；没有检测到人的帧使用原帧缩略图。
+- CSV 列：`frame_index,timestamp_sec,person_count,class_id,class_name,confidence,x1,y1,x2,y2,annotated_image`；每个检测框一行，无人形的帧保留一行空检测字段；UTF-8 BOM，便于 Excel 打开。`only_with_person=true` 可只导出/查询有人的帧。
+- JSON 导出包含 `video`、`analysis` 摘要、`frames`（含每帧检测框）与 `counts`。
+
+### 5.4 乐橙云录像接入与拉取
+
+#### 配置凭据
+
+在 `.env` 中填写（或通过进程环境变量提供）：
+
+```dotenv
+IMOU_APP_ID=你的AppId
+IMOU_APP_SECRET=你的AppSecret
+```
+
+重启服务后访问 `/api/cloud/status` 应为 `configured: true`。没有凭据时云接口返回 `503` 与明确提示，不会影响本地视频功能。
+
+#### 页面操作步骤
+
+1. 点击“刷新状态”确认凭据已配置。
+2. 点击“获取设备与通道”（`GET /api/cloud/devices`），选择设备与通道；也可手动填写 `deviceId` / `channelId`。
+3. 选择时间段（设备本地时间，无时区）与查询方式，可先“查询云录像片段”确认是否有录像。
+4. 点击“拉取并分析”：后台按时间段查询录像、生成回放地址、用 ffmpeg 拉取片段为 `.mkv`、登记视频并接入同一个分析流水线；可在“任务状态”查看结果与部分失败原因。
+
+#### 接口示例
+
+```powershell
+curl.exe http://127.0.0.1:8000/api/cloud/status
+curl.exe "http://127.0.0.1:8000/api/cloud/devices?fetch_all=true&page_size=50"
+
+# 查询云录像（时间使用设备本地时间；URL 中空格需编码为 %20）
+curl.exe "http://127.0.0.1:8000/api/cloud/records?device_id=TESTQWERXXXX&channel_id=0&begin_time=2026-12-20%2000:00:00&end_time=2026-12-20%2006:00:00&method=queryCloudRecords"
+
+# 拉取并分析（最长 31 天；单次最多 CLOUD_PULL_MAX_RECORDS 条；返回 202 task_id）
+curl.exe -X POST http://127.0.0.1:8000/api/cloud/pull ^
+  -H "Content-Type: application/json" ^
+  -d "{\"device_id\":\"TESTQWERXXXX\",\"channel_id\":\"0\",\"begin_time\":\"2026-12-20 00:00:00\",\"end_time\":\"2026-12-20 06:00:00\",\"method\":\"queryCloudRecords\",\"max_records\":1,\"analyze\":true,\"frame_fps\":1,\"confidence_threshold\":0.35,\"input_size\":640}"
+
+# 只生成回放地址（按 ≤24 小时自动拆段；返回的地址是临时签名 URL，请勿写入日志/提交）
+curl.exe -X POST http://127.0.0.1:8000/api/cloud/playback-url ^
+  -H "Content-Type: application/json" ^
+  -d "{\"device_id\":\"TESTQWERXXXX\",\"channel_id\":\"0\",\"begin_time\":\"2026-12-20 00:00:00\",\"end_time\":\"2026-12-21 02:00:00\",\"allow_hls_fallback\":true}"
+```
+
+#### 云 API 对接规则（已实现并通过 mock 测试）
+
+- 请求：`POST https://openapi.lechange.cn/openapi/<method>`，JSON body：
+
+  ```json
+  {
+    "system": {"ver": "1.0", "appId": "<appId>", "sign": "<sign>", "time": 1706511734, "nonce": "<uuid>"},
+    "id": "<uuid>",
+    "params": {"token": "<accessToken>", "...": "..."}
+  }
+  ```
+
+- 签名：`password = lowercase_hex(SHA-256(appSecret))`；`sign = Base64(HMAC-SHA256("time:{time},nonce:{nonce},appSecret:{appSecret}", password))`。官方标准向量（time=1706511734，nonce=f5a1ae2d-c09c-4d39-a744-83a5c2c653c2，appSecret=test123456789test123456789）→ `xjhCQBoJ9hRDsCjyDcHjtDNzRZ3ZJezcawsfWeiaoxU=` 已作为单元测试固定验证。
+- `accessToken`：进程内线程安全缓存，默认 TTL 取响应 `expireTime` 并封顶 3 天；到期前 `IMOU_TOKEN_REFRESH_MARGIN_SEC` 秒主动刷新；调用返回 `TK1002` 时刷新 token 并只重试原请求一次；token 获取接口失败不缓存；不会每次请求都换 token。
+- 设备与通道：`device.detail.page` 当前官方路径为 `POST /openapi/v2/device.detail.page`，参数 `token`、`page`（≥1）、`pageSize`（1–50）、`source`（`bind`/`share`/`bindAndShare`）。应用默认 `fetch_all=true` 时最多翻 10 页（500 台设备），返回设备与 `channelList` 简化字段（不返回 `playTokenV2`、设备密码等敏感字段）。
+- 云录像查询：
+  - 方法：`queryCloudRecords`（正序）或 `getCloudRecords`（倒序）。
+  - `queryCloudRecords` 使用 `queryRange="1-N"`（N≤100 且与 `count` 二选一）；下一页把本批最大 `endTime` 作为新的 `beginTime`；当返回条数 < N、最大 `endTime` ≥ 查询结束时间或游标不前进时停止；按 `recordId` 去重。
+  - `getCloudRecords` 使用 `count=N`（1–100）；下一页把本批最小 `beginTime - 1 秒` 作为新的 `endTime`；当返回条数 < N、游标不再前进或越过开始时间时停止。
+  - 超过最大页数会抛出 `PAGINATION_LIMIT` 可读错误，不静默截断。`OP1019`（该时间段无录像）按空结果处理。
+- 回放地址：
+  - 优先 `createDeviceFlvLive`：`type="playback"`、`recordType="cloudRecord"`、`beginTime` / `endTime`（`yyyy-MM-dd HH:mm:ss`），单次跨度 **≤24 小时，可跨自然日**；响应优先取 `flvHD`，否则 `flv`。
+  - 同一天内 FLV 失败时回退 `createDeviceRecordHls`：`recordType="cloudRecord"`，`beginTime` / `endTime` 必须同一天；跨自然日不会调用 HLS（返回带“跨自然日…无法回退”的可读错误）。
+  - 超过 24 小时的时间段在查询/拉取前用 `split_time_range_24h` 自动拆成连续 ≤24h 段；单条云录像超过 24h 也按段分别拉取并分析（单任务最多 12 个分段，超出会记入 `errors`）。
+- 拉取流程：按时间段拆查询 → 去重取前 `max_records` 条 → 对每条按 ≤24h 拆回放段 → 生成回放地址 → `ffmpeg -c copy` 拉流封装为 MKV（失败时尝试 libx264/AAC 转码）→ ffprobe（ffmpeg -i）读取元数据、生成缩略图、登记 `source=cloud_record` → 可选立即走人形分析流水线。部分片段失败会记录在任务 `result.errors` 中；全部失败则任务失败并给出脱敏后的可读错误。
+- 错误处理：网络超时/网络错误、HTTP 状态码、非 JSON 响应、业务错误码（如 `SN1001`、`TK1002`、`OP1002`、`OP1003`、`OP1009`、`OP1019`、`OP1021`、`DV1007`、`DV1028` 等）均转为可读中文错误；错误消息与任务记录会脱敏 URL、`At_...` token 与 `appSecret`。回放地址带临时签名，不写入日志与任务结果。
+
+> **真实联调状态**：本环境没有配置真实 `IMOU_APP_ID / IMOU_APP_SECRET`，因此云 API **未与真实乐橙云端联调**，仅通过 `httpx.MockTransport` 覆盖了签名向量、Token 缓存/刷新、设备分页、云录像正/倒序分页、`queryRange`/`count` 参数、`OP1019`、回放地址 FLV 参数、同一天 HLS 回退、跨日不回退、错误码与脱敏、接口 503/502 映射、拉取拆段等路径。配置真实凭据后即可按上述接口联调；不同应用/设备的套餐、云存权限、设备在线状态与时间范围会影响返回结果。
+
+### 5.5 API 一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/` | 中文 Web 页面 |
+| GET | `/api/health` | 健康检查：数据库、ffmpeg、模型文件、乐橙凭据是否配置 |
+| GET | `/api/config` | 可用默认值、允许导入目录、模型/云配置状态（无密钥） |
+| POST | `/api/videos/upload` | multipart 上传视频：`file`、可选 `auto_analyze` |
+| POST | `/api/videos/import-local` | JSON `{path, auto_analyze}`，受控根目录导入 |
+| GET | `/api/videos` | 视频列表（`limit` / `offset`），含最近一次分析摘要 |
+| GET | `/api/videos/{id}` | 视频详情与最新分析/任务 |
+| POST | `/api/videos/{id}/analyze` | 提交后台人形分析任务（202） |
+| GET | `/api/videos/{id}/results` | 查询检测结果（`analysis_id`、`only_with_person`） |
+| GET | `/api/videos/{id}/export` | 导出 `format=csv` 或 `json`（`analysis_id`、`only_with_person`） |
+| GET | `/api/tasks` | 最近任务列表（`limit`、`type=analysis|cloud_pull`） |
+| GET | `/api/tasks/{task_id}` | 任务状态、进度、结果或错误 |
+| GET | `/api/cloud/status` | 乐橙凭据配置状态（未配置也返回 200 与提示） |
+| GET | `/api/cloud/devices` | 获取设备与通道（`source`、`page_size`、`fetch_all`） |
+| GET | `/api/cloud/records` | 查询指定时间段云录像（`device_id`、`channel_id`、`begin_time`、`end_time`、`method`、`page_size`） |
+| POST | `/api/cloud/pull` | 提交云录像拉取（+可选分析）后台任务（202） |
+| POST | `/api/cloud/playback-url` | 生成临时回放地址，超过 24h 自动拆段 |
+| GET | `/media/{相对路径}` | 仅允许读取 `data/` 下 `videos` / `frames` / `annotated` / `thumbnails`，防目录穿越 |
+
+后台任务返回 `task_id`，用 `GET /api/tasks/{task_id}` 轮询 `status`（`queued` / `running` / `succeeded` / `failed`）、`progress`、`message`、`result` / `error`。任务表在服务启动时会把上次进程遗留的 `queued` / `running` 任务标记为失败（单进程内存队列，不支持跨进程恢复）。
+
+---
+
+## 6. 验证记录
+
+以下命令均在项目独立虚拟环境（Python 3.11.4）中实际执行。
+
+### 6.1 自动化测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+结果：**53 passed, 2 skipped**（耗时约 7 秒；2 个 skipped 是 Windows 当前权限下无法创建符号链接的测试，测试本身在其他权限/平台会验证符号链接越界）。覆盖：
+
+- 签名标准向量、`system` 字段、不泄露 `appSecret`
+- Token 缓存复用、提前刷新窗口、`TK1002` 刷新并只重试一次、失败不缓存、未配置报错且不发 HTTP
+- `device.detail.page` 分页与字段简化、`queryCloudRecords` / `getCloudRecords` 分页规则与停止条件、`OP1019`、分页上限、参数校验
+- `createDeviceFlvLive` 参数与 HD/SD 选择、同一天 HLS 回退、跨日不回退、两者失败、非 http 地址拒绝、错误脱敏、HTTP/超时/非 JSON 错误
+- 云接口未配置 503、配置后 mock HTTP 的接口联调、回放拆段、拉取拆段（28 小时查询拆 2 段、26 小时录像拆 2 段回放并分析）、无录像失败、错误脱敏
+- 导入路径与媒体路径穿越/越界/非法扩展名/损坏文件清理、上传大小限制、真实 ffmpeg 元数据/缩略图
+- letterbox 预处理、YOLO 输出布局、NMS/阈值/坐标反变换、80/85 通道、标注图缩放、固定/动态输入 fake session
+- 分析选项校验与幂等、假检测器端到端分析 + SQLite + 文件 + 结果/CSV/JSON 导出 + 失败清理、上传/本地导入后自动分析
+
+### 6.2 真实本地视频端到端验证（真实 YOLO11n 模型，真实 ffmpeg）
+
+测试素材不提交 Git，放在 `.cache/e2e/`：
+
+1. 下载公开人物图片 `https://ultralytics.com/images/bus.jpg`（810×1080，含 3 名行人）。
+2. 用 ffmpeg 生成 5 秒测试视频 `.cache/e2e/person_bus_5s.mp4`（810×1080，10 fps，H.264，227,615 字节）。
+3. 启动真实服务 `.venv\Scripts\python.exe -m app`（http://127.0.0.1:8000）。
+4. 通过 HTTP API `POST /api/videos/upload` 上传 → 元数据入库（时长 5.0 秒，810×1080）→ `POST /api/videos/1/analyze`（`frame_fps=1`、`confidence_threshold=0.35`、`iou_threshold=0.45`、`input_size=640`）→ 轮询任务 → `GET /api/videos/1/results` 与导出。
+
+实际输出摘要（`input_size=640`，1 fps）：
+
+| 指标 | 实际值 |
+| --- | --- |
+| 抽帧总数 | 5 |
+| 检测到人形的帧 | 5 / 5 |
+| 检测框总数 | 15 |
+| 单帧最大人数 | 3 |
+| 首次 / 末次出现 | 0.0 s / 4.0 s |
+| 平均推理耗时（640 输入） | 35.23 ms/帧（重复运行约 35–44 ms/帧） |
+| 单次分析总耗时（抽帧+检测+标注+入库） | 556.2 ms |
+| 第 0 帧 person 置信度 | 0.9001 / 0.8522 / 0.8335 |
+| 导出 | CSV 15 条检测 + 表头；JSON 完整结果；标注图 5 张（例如 `/media/annotated/1/analysis_1/frame_000000.jpg`） |
+
+同一视频再次通过 API 提交 `frame_interval_seconds=2.0`、`confidence_threshold=0.6`、`input_size=320`：
+
+| 指标 | 实际值 |
+| --- | --- |
+| 抽帧总数 | 3（0.5 fps） |
+| 检测到人形的帧 / 检测框 | 3 / 3，共 9 框 |
+| 单帧最大人数 | 3 |
+| 平均推理耗时（320 输入） | 9.28 ms/帧 |
+| 总耗时 | 297.4 ms |
+
+结论：真实本地视频从 API 导入、抽帧、YOLO11n CPU 推理、结果入库到查询/导出的端到端链路可用；API 输出的每帧均是 `person` 检测，置信度与坐标来自真实模型输出，非造假数据。
+
+### 6.3 Web/API 可用性
+
+- `GET /api/health` → `status: ok`，ffmpeg 9.0.2 可用，模型已就绪，`imou.configured: false` 且返回未配置提示。
+- `GET /api/cloud/status`、`/api/cloud/devices` 等未配置路径按设计返回 200 提示 / 503 可读错误；页面展示黄色“未配置乐橙凭据”提示，不崩溃。
+- 使用 Orca 内置浏览器实际打开 `http://127.0.0.1:8000/`：确认健康徽章、视频列表、分析结果面板（摘要、逐帧标注图、置信度、导出按钮）、云录像未配置提示、任务状态均正确渲染，浏览器控制台无错误。
+- 页面为纯本地 HTML/CSS/JS，无任何外部 CDN 请求。
+
+---
+
+## 7. 已知限制
+
+1. **仅 CPU 推理**：按 i5-9400 设计，不使用 GT 710 / CUDA。CPU 推理速度取决于视频分辨率、抽帧率、输入尺寸（320 约 9–10 ms/帧，640 约 40–45 ms/帧，本机实测）。
+2. **只做人形检测**：仅输出 COCO `person` 框与置信度；不做人脸识别、属性/衣着分析、行为/跌倒/越界、车辆/宠物检测、跨帧 ReID 跟踪。摘要中的“最大人数”是单帧最多检测框数，不等于去重后的独立人数。
+3. **不做实时直播**：仅支持本地视频文件与云录像回放片段（`type=playback`）；不接入实时 FLV/RTSP/WebRTC 流。不接乐橙云 AI，分析全部在本地完成。
+4. **云 API 未真实联调**：本环境缺少真实 `IMOU_APP_ID / IMOU_APP_SECRET`，仅完成 mock HTTP 测试；真实账号下需自行验证设备权限、云存套餐、设备在线状态、加密录像、限流与返回字段差异。`snapshot` 类型录像查询未专门处理；`encryptMode=1` 的用户加密云录像可能无法直接播放/解码（未实现解密密钥流程）。
+5. **云拉取限制**：单任务默认最多 3 条（`CLOUD_PULL_MAX_RECORDS`，1–20），单次时间段默认最多 31 天，单任务最多 12 个 24h 回放分段，超出会记入 `errors` / 报错；单段下载默认 600 秒超时；FLV 失败仅在**同一自然日**回退 HLS；临时回放地址有效期由乐橙控制，过期需重新生成；只处理查询返回的前 N 条（按开始时间升序），不会自动选择最有价值的片段。
+6. **单进程内存任务队列**：`ThreadPoolExecutor` + SQLite，无 Celery/Redis；默认 2 个 worker，串行处理各自任务。服务重启后，上一个进程的 `queued`/`running` 任务会被标记为失败（需重新提交）；不要用多 worker 启动 uvicorn（token 缓存与任务状态不共享）。
+7. **Token 缓存仅限当前进程**：不落盘（避免把 token 写入磁盘/泄漏），服务重启后首次云调用重新获取；多实例部署会各自获取 token。遇到 `TK1002` 自动刷新一次，不处理持续失效或账号风控。
+8. **时间与时区**：云录像查询/回放使用设备/账号本地时间（naive，`YYYY-MM-DD HH:MM:SS`，不接受带时区偏移）；帧时间戳是相对视频起点的秒数，不映射到绝对摄像头时间。服务端事件时间使用 UTC。
+9. **长视频截断**：默认 1 fps 且 `MAX_FRAMES=1800`，超过 30 分钟的视频默认只分析前 1800 帧；更长的视频请降低 `frame_fps` 或调大 `max_frames`（上限 10000）。
+10. **解码格式依赖 ffmpeg 构建**：`imageio-ffmpeg` 自带 essentials 构建支持常见 H.264/HEVC/AAC 等；极少数 10-bit、私有编码或损坏文件可能解码失败并返回可读错误。浏览器原文件链接仅适合浏览器支持的容器/编码（MP4 等）；MKV/HEVC 请以结果页 JPEG 帧为准。
+11. **无删除/清理功能**：视频、帧、标注图、云录像缓存、任务记录会持续占用磁盘；当前版本无删除接口/自动清理策略，需要手动清理 `data/`。
+12. **本地单用户、无鉴权**：默认绑定 `127.0.0.1`；如暴露到局域网/公网，请自行加反向代理与鉴权。路径导入有允许根目录白名单与路径穿越防护，但不要将敏感目录加入 `IMPORT_ALLOWED_ROOTS`。
+13. **模型精度限制**：YOLO11n 是轻量模型，对遮挡、小目标、极暗/逆光、特殊视角可能漏检或误检；阈值可调，但误检/漏检无法消除。模型权重不随仓库提交，离线下需预先下载。
+14. **Python 版本**：仅验证 Python 3.11；Python 3.15 可能缺少 onnxruntime 等预编译 wheel。
+
+---
+
+## 8. 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| `未找到 ffmpeg` / `ffmpeg 不可用` | 确认已安装 `imageio-ffmpeg`：`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`；或安装系统 ffmpeg 后在 `.env` 设置 `FFMPEG_BINARY=完整路径`；查看 `/api/health` 的 `ffmpeg.error` |
+| 首次分析卡在“加载本地人形检测模型…”或模型下载失败 | 检查网络/代理后运行 `.\.venv\Scripts\python.exe scripts\download_model.py --force`；或从官方 URL 手动下载 `yolo11n.onnx` 放到 `.cache/models/yolo11n.onnx`（SHA-256 必须匹配） |
+| 模型 SHA-256 校验失败 | 删除 `.cache/models/yolo11n.onnx` 后重新运行下载脚本；如使用自定义模型，更新 `MODEL_SHA256` 或留空跳过校验 |
+| 上传/导入返回 400 “不支持的视频格式” / “无法解析视频” | 确认扩展名在允许列表（mp4/mov/avi/mkv/webm/flv/ts/m4v/wmv/mpeg/mpg）且文件未损坏、包含视频流；可先用 `ffmpeg -i 文件` 自检 |
+| 本地路径导入返回“找不到本地视频文件” | 把文件放入 `data/imports/` 后使用相对文件名；或把信任目录加入 `IMPORT_ALLOWED_ROOTS` 并重启；路径不能是目录，也不能用 `..` 越界 |
+| 分析任务失败/视频状态“失败” | 查看结果面板或 `GET /api/tasks/{id}` 的 `error`；常见原因：模型未下载/校验失败、视频文件被手动移动、ffmpeg 超时、磁盘权限问题 |
+| 视频解码失败或抽帧超时 | 检查 `/api/health` 中 ffmpeg 版本；特别大/长视频可降低 `frame_fps`、`MAX_FRAMES` 或增大 `FFMPEG_EXTRACT_TIMEOUT_SEC`（环境变量）后重启 |
+| 没有检测到人形 | 检查画面是否有可辨识的人形、光照是否足够；降低 `confidence_threshold`（如 0.2–0.3）、提高抽帧率/输入尺寸 640；注意默认最大 1800 帧限制 |
+| 页面显示“乐橙凭据未配置” | 在 `.env` 设置 `IMOU_APP_ID` 与 `IMOU_APP_SECRET`，重启服务；确认 `.env` 位于项目根目录且未被其他环境变量覆盖；`GET /api/cloud/status` 可确认 |
+| 乐橙接口 `SN1001` | 签名失败：检查系统时间是否准确（时差需在数分钟内）、`IMOU_APP_SECRET` 是否复制完整（注意首尾空格）；确认没有手工修改签名逻辑 |
+| 乐橙接口 `TK1002` / 频繁获取 token | 检查 `IMOU_APP_ID` 与 `IMOU_APP_SECRET` 是否对应、系统时间是否准确；程序会自动刷新并重试一次；不要在多个进程/实例间反复启动导致频繁取 token |
+| 乐橙接口 `OP1002` / `OP1003` | 参数缺失/非法：核对 `deviceId`、`channelId`、时间格式与查询方法；`queryCloudRecords` 使用 `queryRange`，`getCloudRecords` 使用 `count` |
+| 乐橙接口 `OP1009` / `DV1012` | 应用/子账号权限不足或设备未授权；确认应用已绑定/分享设备并具备 `RecordReplay` 等权限 |
+| 乐橙接口 `OP1019` / 无录像 | 该时间段没有云录像片段；确认设备已开通云存储且录像在所选时间段（设备本地时间）内；查询接口会把 `OP1019` 当作空结果 |
+| 乐橙接口 `DV1007` / `DV1020` | 设备或通道离线/休眠；确认设备在线、云存套餐有效后重试 |
+| 播放地址生成失败 | FLV 失败时同一天会回退 HLS；跨自然日无法回退 HLS；检查设备套餐/云解码授权（`OP1022`）；返回的是临时 URL，过期需重试 |
+| 拉取任务超时或下载失败 | 单段下载默认 600 秒，可调大 `CLOUD_DOWNLOAD_TIMEOUT_SEC` 或缩小时间范围/`max_records`；部分片段失败详见任务 `result.errors`；检查服务端网络能否访问乐橙回放域名 |
+| 端口 8000 被占用 | `.env` 设置 `APP_PORT=8010` 后重启，或 `.\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8010` |
+| 页面样式/脚本不显示 | 确认 `app/static/` 下存在 `index.html`、`app.css`、`app.js`，访问 `/static/app.css` 应为 200；浏览器强刷缓存 |
+| 服务重启后任务显示“服务重启，任务中断” | 这是设计行为（内存队列不跨进程恢复）；重新提交分析/拉取任务即可 |
+| 测试出现 2 个 skipped | Windows 非管理员权限无法创建符号链接，属于环境限制；其余 53 项通过 |
+
+---
+
+更多架构、数据库表与云 API 细节见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
