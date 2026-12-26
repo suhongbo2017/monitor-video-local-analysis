@@ -26,6 +26,7 @@ class CloudPullRequest(AnalyzeRequest):
     channel_id: str = "0"
     begin_time: str
     end_time: str
+    record_type: str = "cloud"
     method: str = "queryCloudRecords"
     max_records: int | None = None
     analyze: bool = True
@@ -36,6 +37,7 @@ class PlaybackUrlRequest(BaseModel):
     channel_id: str = "0"
     begin_time: str
     end_time: str
+    record_type: str = "cloud"
     allow_hls_fallback: bool = True
 
 

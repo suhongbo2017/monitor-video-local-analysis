@@ -134,11 +134,20 @@ def test_normalize_analysis_and_cloud_options(tmp_path: Path):
     assert cloud["channel_id"] == "0"
     assert cloud["begin_time"] == "2026-12-20 00:00:00"
     assert cloud["end_time"] == "2026-12-20 06:00:00"
+    assert cloud["record_type"] == "cloud"
     assert cloud["method"] == "getCloudRecords"
     assert cloud["max_records"] == 2
     assert cloud["analyze"] is True
     assert cloud["analysis_options"]["frame_fps"] == 2
     assert cloud["analysis_options"]["confidence_threshold"] == 0.5
+
+    local = normalize_cloud_pull_options(
+        settings,
+        {**payload, "record_type": "local", "method": "getCloudRecords"},
+    )
+    assert local["record_type"] == "local"
+    assert local["method"] == "queryLocalRecords"
+    assert local["max_records"] == 2
 
     no_analysis = normalize_cloud_pull_options(
         settings,
@@ -154,6 +163,8 @@ def test_normalize_analysis_and_cloud_options(tmp_path: Path):
         {**payload, "method": "unknown"},
         {**payload, "max_records": 0},
         {**payload, "max_records": 4},
+        {**payload, "record_type": "unknown"},
+        {**payload, "record_type": "cloudRecord"},
         {**payload, "begin_time": "2026-12-20T00:00:00+08:00"},
     ]
     for bad in bad_cloud:
@@ -461,7 +472,47 @@ class FakeImouClient:
                 matched.append(dict(rec))
         return matched
 
-    def create_playback_url(self, device_id, channel_id, begin, end, *, allow_hls_fallback=True):
+    def query_local_records(
+        self,
+        device_id,
+        channel_id,
+        begin,
+        end,
+        *,
+        file_type="All",
+        page_size=None,
+        max_pages=None,
+    ):
+        begin_dt, end_dt = parse_cloud_time_range(begin, end)
+        self.query_calls.append(
+            {
+                "device_id": device_id,
+                "channel_id": channel_id,
+                "begin": format_cloud_time(begin_dt),
+                "end": format_cloud_time(end_dt),
+                "method": "queryLocalRecords",
+                "file_type": file_type,
+                "page_size": page_size,
+            }
+        )
+        matched = []
+        for rec in self.records:
+            rec_begin = parse_cloud_time(rec["begin_time"])
+            rec_end = parse_cloud_time(rec["end_time"])
+            if rec_begin < end_dt and rec_end > begin_dt:
+                matched.append(dict(rec))
+        return matched
+
+    def create_playback_url(
+        self,
+        device_id,
+        channel_id,
+        begin,
+        end,
+        *,
+        allow_hls_fallback=True,
+        record_type="cloud",
+    ):
         begin_dt, end_dt = parse_cloud_time_range(begin, end)
         call = {
             "device_id": device_id,
@@ -470,6 +521,7 @@ class FakeImouClient:
             "end": format_cloud_time(end_dt),
             "span_sec": (end_dt - begin_dt).total_seconds(),
             "allow_hls_fallback": allow_hls_fallback,
+            "record_type": record_type,
         }
         self.playback_calls.append(call)
         if self.playback_error:
@@ -494,6 +546,24 @@ def _cloud_record(record_id: str, begin: str, end: str) -> dict[str, Any]:
         "encrypt_mode": 0,
         "record_region_id": "region-1",
         "type": "2000",
+        "record_type": "cloud",
+        "raw": {"recordId": record_id},
+    }
+
+
+def _local_record(record_id: str, begin: str, end: str) -> dict[str, Any]:
+    return {
+        "record_id": record_id,
+        "device_id": "DEV1",
+        "channel_id": "0",
+        "begin_time": begin,
+        "end_time": end,
+        "size": "959000000",
+        "thumb_url": None,
+        "encrypt_mode": None,
+        "record_region_id": None,
+        "type": "normal",
+        "record_type": "local",
         "raw": {"recordId": record_id},
     }
 
@@ -684,4 +754,194 @@ def test_cloud_pull_no_records_and_error_redaction(
         assert "At_leaktoken" not in error
         assert "dummy-secret-for-test" not in error
         assert len(failing_imou.playback_calls) == 1
+        assert client.get("/api/videos").json()["total"] == 0
+
+
+def test_local_pull_clamps_short_window_and_analyzes(
+    tmp_path: Path, sample_video: Path, wait_task, monkeypatch
+):
+    settings = build_settings(
+        tmp_path,
+        IMOU_APP_ID="dummyapp",
+        IMOU_APP_SECRET="dummy-secret-for-test",
+        CLOUD_PULL_MAX_RECORDS=2,
+        MAX_FRAMES=5,
+    )
+    settings.ensure_dirs()
+    fake_imou = FakeImouClient(
+        [
+            _local_record(
+                "/mnt/dvr/2026-12-20/0/dav/09/1/1/497808/09.00.00-10.00.00[R][0@0][0].dav",
+                "2026-12-20 09:00:00",
+                "2026-12-20 10:00:00",
+            )
+        ]
+    )
+    downloads: list[dict[str, Any]] = []
+
+    def fake_download(url, dest_path, exe, *, timeout_sec=600, rw_timeout_sec=15):
+        downloads.append({"url": url, "dest": str(dest_path), "timeout_sec": timeout_sec})
+        shutil.copyfile(sample_video, dest_path)
+        return Path(dest_path)
+
+    monkeypatch.setattr("app.pipeline.download_playback_stream", fake_download)
+    app = create_app(
+        settings,
+        detector_factory=lambda opts: FakePersonDetector(),
+        imou_client=fake_imou,
+    )
+
+    with TestClient(app) as client:
+        submitted = client.post(
+            "/api/cloud/pull",
+            json={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 09:10:06",
+                "end_time": "2026-12-20 09:10:21",
+                "method": "queryCloudRecords",  # local 忽略 method
+                "max_records": 1,
+                "analyze": True,
+                "frame_fps": 1,
+                "max_frames": 5,
+                "input_size": 640,
+            },
+        )
+        assert submitted.status_code == 202, submitted.text
+        assert submitted.json()["task"]["params"]["record_type"] == "local"
+        assert submitted.json()["task"]["params"]["method"] == "queryLocalRecords"
+        task = wait_task(client, submitted.json()["task_id"], timeout=40)
+        assert task["status"] == "succeeded", task
+        result = task["result"]
+        assert result["record_type"] == "local"
+        assert result["query_method"] == "queryLocalRecords"
+        assert result["records_found"] == 1
+        assert result["records_selected"] == 1
+        assert result["errors"] == []
+
+        # 查询走 queryLocalRecords，记录本身是 1 小时整段
+        assert len(fake_imou.query_calls) == 1
+        query_call = fake_imou.query_calls[0]
+        assert query_call["method"] == "queryLocalRecords"
+        assert query_call["device_id"] == "DEV1"
+        assert query_call["channel_id"] == "0"
+        assert query_call["begin"] == "2026-12-20 09:10:06"
+        assert query_call["end"] == "2026-12-20 09:10:21"
+        assert query_call["file_type"] == "All"
+
+        # 回放只拉取请求窗口（15 秒），而不是整小时；recordType=localRecord
+        assert len(fake_imou.playback_calls) == 1
+        playback_call = fake_imou.playback_calls[0]
+        assert playback_call["record_type"] == "local"
+        assert playback_call["begin"] == "2026-12-20 09:10:06"
+        assert playback_call["end"] == "2026-12-20 09:10:21"
+        assert playback_call["span_sec"] == 15
+        assert len(downloads) == 1
+        assert "local_" in Path(downloads[0]["dest"]).name
+
+        assert len(result["videos"]) == 1
+        item = result["videos"][0]
+        assert item["analysis_id"] is not None
+        assert item["summary"]["frames_total"] >= 1
+        assert item["summary"]["model_name"] == "FakePersonDetector"
+        assert item["playback_protocol"] == "flv"
+
+        # 保存的本地录像片段缓存与视频来源信息
+        db = Database(settings.db_path)
+        with db.connection() as conn:
+            rows = conn.execute("SELECT * FROM cloud_records").fetchall()
+            assert len(rows) == 1
+            assert rows[0]["record_id"].startswith("/mnt/dvr/")
+            assert rows[0]["type"] == "normal"
+
+        videos = client.get("/api/videos").json()["items"]
+        assert len(videos) == 1
+        assert videos[0]["source"] == "local_record"
+        assert videos[0]["original_name"].startswith("local_DEV1_0_")
+        ref = client.get(f"/api/videos/{videos[0]['id']}").json()["video"]["source_ref"]
+        assert ref["kind"] == "local_record"
+        assert ref["record_type"] == "local"
+        assert ref["record_begin_time"] == "2026-12-20 09:00:00"
+        assert ref["record_end_time"] == "2026-12-20 10:00:00"
+        assert ref["segment_begin_time"] == "2026-12-20 09:10:06"
+        assert ref["segment_end_time"] == "2026-12-20 09:10:21"
+        assert ref["query_method"] == "queryLocalRecords"
+
+        task_blob = json.dumps(task, ensure_ascii=False)
+        assert "super-secret-token" not in task_blob
+        assert "example.invalid" not in task_blob
+
+
+def test_local_pull_no_records_and_error_redaction(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    settings = build_settings(
+        tmp_path,
+        IMOU_APP_ID="dummyapp",
+        IMOU_APP_SECRET="dummy-secret-for-test",
+    )
+    settings.ensure_dirs()
+
+    # 无本地录像：任务失败并提示确认设备在线/本地有录像
+    empty_imou = FakeImouClient([])
+    app_empty = create_app(settings, imou_client=empty_imou)
+    with TestClient(app_empty) as client:
+        submitted = client.post(
+            "/api/cloud/pull",
+            json={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 00:00:00",
+                "end_time": "2026-12-20 06:00:00",
+                "analyze": False,
+            },
+        )
+        assert submitted.status_code == 202
+        task = wait_task(client, submitted.json()["task_id"])
+        assert task["status"] == "failed"
+        assert "未查询到设备本地录像片段" in task["error"]
+        assert "设备在线" in task["error"]
+        assert len(empty_imou.query_calls) == 1
+        assert empty_imou.query_calls[0]["method"] == "queryLocalRecords"
+
+    # 本地回放失败：错误信息脱敏
+    failing_imou = FakeImouClient(
+        [
+            _local_record(
+                "/mnt/dvr/rec-local",
+                "2026-12-20 01:00:00",
+                "2026-12-20 02:00:00",
+            )
+        ],
+        playback_error=(
+            "播放地址失败 https://secret.example/x?token=leak-me "
+            "At_leaktoken123456 dummy-secret-for-test"
+        ),
+    )
+    app_fail = create_app(settings, imou_client=failing_imou)
+    with TestClient(app_fail) as client:
+        submitted = client.post(
+            "/api/cloud/pull",
+            json={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 01:05:00",
+                "end_time": "2026-12-20 01:05:20",
+                "max_records": 1,
+                "analyze": False,
+            },
+        )
+        assert submitted.status_code == 202
+        task = wait_task(client, submitted.json()["task_id"])
+        assert task["status"] == "failed"
+        error = task["error"]
+        assert "设备本地录像拉取失败" in error
+        assert "播放地址失败" in error
+        assert "secret.example" not in error
+        assert "leak-me" not in error
+        assert "At_leaktoken" not in error
+        assert "dummy-secret-for-test" not in error
         assert client.get("/api/videos").json()["total"] == 0

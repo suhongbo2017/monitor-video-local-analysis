@@ -13,7 +13,7 @@
       <div class="brand-mark" aria-hidden="true">人</div>
       <div>
         <h1>乐橙视频分析</h1>
-        <p>本地视频导入 · 乐橙云录像拉取 · 本地 CPU 人形检测</p>
+        <p>本地视频导入 · 乐橙录像（云录像 / 设备本地录像）拉取 · 本地 CPU 人形检测</p>
       </div>
     </div>
     <div id="healthBadges" class="badges" aria-live="polite"></div>
@@ -116,7 +116,7 @@
     <section class="card" id="cloudCard">
       <div class="section-head">
         <div>
-          <h2>乐橙云录像</h2>
+          <h2>乐橙录像（云录像 / 设备本地录像）</h2>
           <span class="hint" id="cloudConfigInfo"></span>
         </div>
         <button id="refreshCloudStatus" class="btn btn-ghost" type="button">刷新状态</button>
@@ -147,6 +147,13 @@
         </div>
         <div class="form-grid">
           <label class="field">
+            <span>录像类型</span>
+            <select id="cloudRecordType">
+              <option value="cloud">云录像（已开通乐橙云存储）</option>
+              <option value="local">设备本地录像（NVR / SD 卡，无需云存储）</option>
+            </select>
+          </label>
+          <label class="field">
             <span>开始时间（设备本地时间）</span>
             <input id="cloudBegin" type="datetime-local" step="1">
           </label>
@@ -154,8 +161,8 @@
             <span>结束时间（设备本地时间）</span>
             <input id="cloudEnd" type="datetime-local" step="1">
           </label>
-          <label class="field">
-            <span>查询方式</span>
+          <label class="field" id="cloudMethodField">
+            <span>查询方式（仅云录像）</span>
             <select id="cloudMethod">
               <option value="queryCloudRecords">queryCloudRecords（正序分页）</option>
               <option value="getCloudRecords">getCloudRecords（倒序分页）</option>
@@ -168,7 +175,7 @@
         </div>
         <div class="row-between wrap">
           <label class="check"><input id="cloudAnalyze" type="checkbox" checked> 拉取后立即分析（使用上方“本次分析设置”）</label>
-          <span class="hint">超过 24 小时自动拆段；优先 createDeviceFlvLive，同一天失败时回退 createDeviceRecordHls。</span>
+          <span class="hint" id="cloudModeHint">超过 24 小时自动拆段；优先 createDeviceFlvLive，同一天失败时回退 createDeviceRecordHls。</span>
         </div>
         <div class="actions">
           <button id="queryCloud" class="btn" type="button">查询云录像片段</button>

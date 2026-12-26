@@ -1,6 +1,6 @@
-"""乐橙开放平台 HTTP 客户端：签名、accessToken 缓存、设备/云录像/回放地址。
+"""乐橙开放平台 HTTP 客户端：签名、accessToken 缓存、设备/云录像/本地录像/回放地址。
 
-接口契约（2026-12 官方文档 open.imou.com）：
+接口契约（2026-12 官方文档 open.imoulife.com / open.imou.com）：
 - 基础地址 https://openapi.lechange.cn/openapi
 - 请求体 {"system": {ver, appId, sign, time, nonce}, "id": uuid, "params": {...}}
 - sign = Base64(HMAC-SHA256("time:{time},nonce:{nonce},appSecret:{appSecret}", password))
@@ -9,8 +9,9 @@
 - device.detail.page 当前路径为 /openapi/v2/device.detail.page，分页参数 page/pageSize
 - queryCloudRecords 使用 queryRange，下一页 beginTime=本批最大 endTime
 - getCloudRecords 使用 count，下一页 endTime=本批最小 beginTime（减 1 秒避免边界重复）
-- createDeviceFlvLive(playback/cloudRecord) 单次跨度 ≤24 小时，可跨自然日
-- createDeviceRecordHls 仅支持同一天，作为 FLV 失败时的补充回退
+- queryLocalRecords 查询设备本地录像（NVR/SD 卡）：queryRange="1-N"，下一页 beginTime=本批最大 endTime
+- createDeviceFlvLive(playback/cloudRecord|localRecord) 单次跨度 ≤24 小时，可跨自然日
+- createDeviceRecordHls 仅支持同一天（recordType 可为 cloudRecord 或 localRecord），作为 FLV 失败时的补充回退
 """
 
 from __future__ import annotations
@@ -38,6 +39,9 @@ from .timeutil import (
 
 DEVICE_DETAIL_PATH = "v2/device.detail.page"
 CLOUD_RECORD_METHODS = frozenset({"queryCloudRecords", "getCloudRecords"})
+LOCAL_RECORD_QUERY_METHOD = "queryLocalRecords"
+RECORD_TYPES = frozenset({"cloud", "local"})
+RECORD_TYPE_API = {"cloud": "cloudRecord", "local": "localRecord"}
 TOKEN_TTL_SECONDS = 3 * 24 * 3600
 FLV_PLAYBACK_MAX_SPAN = timedelta(hours=24)
 DEVICE_PAGE_SIZE_LIMIT = 50
@@ -55,10 +59,18 @@ _CODE_HINTS: dict[str, str] = {
     "OP1014": "接口日限额超限，请明天再试",
     "OP1039": "分钟级限流，请稍后重试",
     "OP1040": "调用超限，请降低调用频率",
-    "OP1019": "该时间段无录像",
+    "OP1019": "该时间段无录像（云录像请确认已开通云存储；本地录像请确认设备在线且本地有录像）",
     "OP1021": "获取播放地址失败，请检查直播状态与套餐",
     "OP1022": "需在 App 中开启云解码授权",
-    "RC1001": "云录像不存在",
+    "FL1003": "当前使用带宽超过额度限制，请在乐橙开放平台确认带宽/流量套餐",
+    "FL1005": "开发者没有可用带宽且剩余流量不足，请在乐橙开放平台确认带宽/流量套餐",
+    "FL1006": "回放并发路数已达套餐上限，请稍后重试或升级套餐",
+    "RC1001": "云/本地录像不存在",
+    "SUB1001": "子账号无接口权限",
+    "SUB1002": "子账号无接口权限",
+    "SUB1005": "子账号 token 过期，请重新获取",
+    "SUB1006": "子账号与设备无授权",
+    "SUB1008": "子账号未绑定应用",
     "DV1007": "设备离线或超时",
     "DV1009": "设备正忙，请稍后重试",
     "DV1012": "分享/授权设备权限不足",
@@ -67,6 +79,12 @@ _CODE_HINTS: dict[str, str] = {
     "DV1026": "设备不支持此功能",
     "DV1028": "设备未绑定或通道不存在",
     "DV1030": "设备休眠，请先唤醒",
+    "DV2003": "设备未声明该能力（设备或固件不支持）",
+    "DV2007": "channelId 与接口范围不匹配",
+    "DV2008": "请求混用设备级与通道级参数",
+    "DV2009": "productId 与设备不一致",
+    "DV2011": "设备无该能力权限",
+    "OP_SUB_NO_USE": "该接口不支持子账号/用户模式 token，请使用管理员 accessToken",
 }
 
 
@@ -209,6 +227,16 @@ def _validate_playback_url(url: Any, method: str) -> str:
     return value
 
 
+def normalize_record_type(value: Any = None) -> str:
+    """规范化录像类型：cloud（云录像，默认）或 local（设备本地录像）。"""
+    text = str(value if value is not None else "cloud").strip().lower()
+    if not text:
+        text = "cloud"
+    if text not in RECORD_TYPES:
+        raise ValueError("record_type 只能是 cloud 或 local")
+    return text
+
+
 def _normalize_channel(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -310,6 +338,58 @@ def _normalize_cloud_record(
         "encrypt_mode": encrypt_mode,
         "record_region_id": raw.get("recordRegionId"),
         "type": None if raw.get("type") is None else str(raw.get("type")),
+        "record_type": "cloud",
+        "raw": raw,
+    }
+
+
+def _normalize_local_record(
+    raw: Any, default_device_id: str, default_channel_id: str
+) -> dict[str, Any] | None:
+    """规范化 queryLocalRecords 返回的本地录像片段（按设备路径 recordId 标识）。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        begin_dt = parse_cloud_time(str(raw.get("beginTime") or ""))
+        end_dt = parse_cloud_time(str(raw.get("endTime") or ""))
+    except ValueError as exc:
+        raise ImouApiError(
+            "INVALID_RESPONSE",
+            "本地录像记录缺少有效的时间字段（beginTime / endTime）",
+            method=LOCAL_RECORD_QUERY_METHOD,
+        ) from exc
+
+    record_id = str(raw.get("recordId") or raw.get("fileName") or "").strip()
+    device_id = str(raw.get("deviceId") or default_device_id)
+    channel_id = str(raw.get("channelId") or raw.get("channelID") or default_channel_id)
+    file_length = raw.get("fileLength")
+    if file_length is None:
+        file_length = raw.get("size")
+    if not record_id:
+        seed = "|".join(
+            [
+                device_id,
+                channel_id,
+                format_cloud_time(begin_dt),
+                format_cloud_time(end_dt),
+                str(file_length or ""),
+                str(raw.get("type") or ""),
+            ]
+        )
+        record_id = "auto-local-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
+
+    return {
+        "record_id": record_id,
+        "device_id": device_id,
+        "channel_id": channel_id,
+        "begin_time": format_cloud_time(begin_dt),
+        "end_time": format_cloud_time(end_dt),
+        "size": None if file_length is None else str(file_length),
+        "thumb_url": None,
+        "encrypt_mode": None,
+        "record_region_id": None,
+        "type": None if raw.get("type") is None else str(raw.get("type")),
+        "record_type": "local",
         "raw": raw,
     }
 
@@ -710,6 +790,99 @@ class ImouClient:
         )
         return records
 
+    # ---------------- 设备本地录像查询 ----------------
+
+    def query_local_records(
+        self,
+        device_id: str,
+        channel_id: str,
+        begin: str | datetime,
+        end: str | datetime,
+        *,
+        file_type: str = "All",
+        page_size: int | None = None,
+        max_pages: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """分页查询设备本地录像片段（NVR/SD 卡），返回按开始时间升序去重后的列表。
+
+        使用兼容接口 queryLocalRecords：queryRange="1-N"（N≤100），
+        下一页 beginTime=本批最大 endTime；同时传 type（默认 All）。
+        OP1019（该时间段无录像）按空结果处理；按 recordId 去重。
+        """
+        device_id = _require_text(device_id, "device_id")
+        channel_id = _require_text(channel_id, "channel_id")
+        file_type = _require_text(file_type, "type")
+        begin_dt, end_dt = parse_cloud_time_range(begin, end)
+        page_size = _validate_int_range(
+            self._default_query_page_size if page_size is None else page_size,
+            "page_size",
+            1,
+            RECORD_PAGE_SIZE_LIMIT,
+        )
+        max_pages = _validate_int_range(
+            self._default_query_max_pages if max_pages is None else max_pages,
+            "max_pages",
+            1,
+            10_000,
+        )
+
+        records: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        pages = 0
+        cursor = begin_dt
+        while cursor < end_dt:
+            if pages >= max_pages:
+                raise ImouApiError(
+                    "PAGINATION_LIMIT",
+                    f"本地录像查询超过最大页数（{max_pages}），请缩小时间范围",
+                    method=LOCAL_RECORD_QUERY_METHOD,
+                )
+            params = {
+                "deviceId": device_id,
+                "channelId": channel_id,
+                "beginTime": format_cloud_time(cursor),
+                "endTime": format_cloud_time(end_dt),
+                "type": file_type,
+                "queryRange": f"1-{page_size}",
+            }
+            try:
+                data = self._api_call(LOCAL_RECORD_QUERY_METHOD, params)
+            except ImouApiError as exc:
+                if exc.code == "OP1019":
+                    break
+                raise
+            raw_records = data.get("records")
+            if raw_records is None:
+                raw_records = []
+            if not isinstance(raw_records, list):
+                raise ImouApiError(
+                    "INVALID_RESPONSE",
+                    f"{LOCAL_RECORD_QUERY_METHOD} 响应中的 records 格式非法",
+                    method=LOCAL_RECORD_QUERY_METHOD,
+                )
+            batch: list[dict[str, Any]] = []
+            for raw in raw_records:
+                record = _normalize_local_record(raw, device_id, channel_id)
+                if record is None:
+                    continue
+                batch.append(record)
+                if record["record_id"] not in seen:
+                    seen.add(record["record_id"])
+                    records.append(record)
+            pages += 1
+            raw_len = len(raw_records)
+            if raw_len == 0 or raw_len < page_size or not batch:
+                break
+            max_end = max(parse_cloud_time(rec["end_time"]) for rec in batch)
+            if max_end >= end_dt or max_end <= cursor:
+                break
+            cursor = max_end
+
+        records.sort(
+            key=lambda rec: (rec["begin_time"], rec["end_time"], rec["record_id"])
+        )
+        return records
+
     # ---------------- 回放地址 ----------------
 
     def create_device_flv_live(
@@ -718,9 +891,12 @@ class ImouClient:
         channel_id: str,
         begin: str | datetime,
         end: str | datetime,
+        *,
+        record_type: str = "cloud",
     ) -> dict[str, Any]:
         device_id = _require_text(device_id, "device_id")
         channel_id = _require_text(channel_id, "channel_id")
+        record_type = normalize_record_type(record_type)
         begin_dt, end_dt = parse_cloud_time_range(begin, end)
         if end_dt - begin_dt > FLV_PLAYBACK_MAX_SPAN:
             raise ValueError(
@@ -734,7 +910,7 @@ class ImouClient:
                 "type": "playback",
                 "beginTime": format_cloud_time(begin_dt),
                 "endTime": format_cloud_time(end_dt),
-                "recordType": "cloudRecord",
+                "recordType": RECORD_TYPE_API[record_type],
             },
         )
         flv_hd = data.get("flvHD")
@@ -762,9 +938,12 @@ class ImouClient:
         channel_id: str,
         begin: str | datetime,
         end: str | datetime,
+        *,
+        record_type: str = "cloud",
     ) -> dict[str, Any]:
         device_id = _require_text(device_id, "device_id")
         channel_id = _require_text(channel_id, "channel_id")
+        record_type = normalize_record_type(record_type)
         begin_dt, end_dt = parse_cloud_time_range(begin, end)
         if not is_same_calendar_day(begin_dt, end_dt):
             raise ValueError(
@@ -777,7 +956,7 @@ class ImouClient:
                 "channelId": channel_id,
                 "beginTime": format_cloud_time(begin_dt),
                 "endTime": format_cloud_time(end_dt),
-                "recordType": "cloudRecord",
+                "recordType": RECORD_TYPE_API[record_type],
             },
         )
         return {
@@ -795,18 +974,30 @@ class ImouClient:
         end: str | datetime,
         *,
         allow_hls_fallback: bool = True,
+        record_type: str = "cloud",
     ) -> dict[str, Any]:
         """优先 createDeviceFlvLive；失败且同一自然日时回退 createDeviceRecordHls。"""
+        record_type = normalize_record_type(record_type)
         begin_dt, end_dt = parse_cloud_time_range(begin, end)
         try:
-            return self.create_device_flv_live(device_id, channel_id, begin_dt, end_dt)
+            return self.create_device_flv_live(
+                device_id,
+                channel_id,
+                begin_dt,
+                end_dt,
+                record_type=record_type,
+            )
         except ImouApiError as flv_error:
             if not allow_hls_fallback:
                 raise
             if is_same_calendar_day(begin_dt, end_dt):
                 try:
                     return self.create_device_record_hls(
-                        device_id, channel_id, begin_dt, end_dt
+                        device_id,
+                        channel_id,
+                        begin_dt,
+                        end_dt,
+                        record_type=record_type,
                     )
                 except ImouApiError as hls_error:
                     raise ImouApiError(

@@ -835,3 +835,320 @@ def test_http_invalid_json_and_timeout_errors_are_readable(tmp_path):
         assert "请求超时" in str(exc3.value)
     finally:
         client.close()
+
+
+def _local_record(record_id: str, begin: str, end: str, **extra: Any) -> dict[str, Any]:
+    payload = {
+        "recordId": record_id,
+        "channelID": "0",
+        "beginTime": begin,
+        "endTime": end,
+        "type": "normal",
+        "fileLength": 123456,
+    }
+    payload.update(extra)
+    return payload
+
+
+def test_query_local_records_pagination_and_dedupe(tmp_path):
+    token_calls = 0
+    local_calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        payload = body_of(request)
+        if request.url.path == "/openapi/accessToken":
+            token_calls += 1
+            return ok({"accessToken": "At_token_local_123456", "expireTime": 259200})
+        assert request.url.path == "/openapi/queryLocalRecords"
+        params = payload["params"]
+        local_calls.append(params)
+        if len(local_calls) == 1:
+            return ok(
+                {
+                    "sessionId": "s-1",
+                    "records": [
+                        _local_record(
+                            "/mnt/dvr/2026-12-20/a.dav",
+                            "2026-12-20 00:05:00",
+                            "2026-12-20 01:00:00",
+                        ),
+                        _local_record(
+                            "/mnt/dvr/2026-12-20/b.dav",
+                            "2026-12-20 01:00:00",
+                            "2026-12-20 02:00:00",
+                            fileLength=222,
+                        ),
+                    ],
+                }
+            )
+        return ok(
+            {
+                "records": [
+                    _local_record(
+                        "/mnt/dvr/2026-12-20/b.dav",
+                        "2026-12-20 01:00:00",
+                        "2026-12-20 02:00:00",
+                        fileLength=222,
+                    ),
+                    {
+                        "channelID": "0",
+                        "beginTime": "2026-12-20 02:00:00",
+                        "endTime": "2026-12-20 03:00:00",
+                        "type": "normal",
+                        "fileLength": 333,
+                    },
+                ]
+            }
+        )
+
+    client, _ = make_client(tmp_path, handler)
+    try:
+        records = client.query_local_records(
+            "DEV1",
+            "0",
+            "2026-12-20 00:00:00",
+            "2026-12-20 03:00:00",
+            page_size=2,
+        )
+    finally:
+        client.close()
+
+    assert token_calls == 1
+    assert len(local_calls) == 2
+    first, second = local_calls
+    assert first["deviceId"] == "DEV1"
+    assert first["channelId"] == "0"
+    assert first["beginTime"] == "2026-12-20 00:00:00"
+    assert first["endTime"] == "2026-12-20 03:00:00"
+    assert first["type"] == "All"
+    assert first["queryRange"] == "1-2"
+    assert first["token"] == "At_token_local_123456"
+    assert second["beginTime"] == "2026-12-20 02:00:00"
+    assert second["queryRange"] == "1-2"
+
+    assert [r["record_id"] for r in records] == [
+        "/mnt/dvr/2026-12-20/a.dav",
+        "/mnt/dvr/2026-12-20/b.dav",
+        records[2]["record_id"],
+    ]
+    assert records[2]["record_id"].startswith("auto-local-")
+    assert records[0]["record_type"] == "local"
+    assert records[0]["channel_id"] == "0"
+    assert records[0]["size"] == "123456"
+    assert records[0]["type"] == "normal"
+    assert records[1]["size"] == "222"
+    assert records[0]["begin_time"] == "2026-12-20 00:05:00"
+
+
+def test_query_local_records_errors_limits_and_validation(tmp_path):
+    mode = {"kind": "empty"}
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        payload = body_of(request)
+        if request.url.path == "/openapi/accessToken":
+            return ok({"accessToken": "At_token_local_e_123456", "expireTime": 259200})
+        assert request.url.path == "/openapi/queryLocalRecords"
+        calls += 1
+        if mode["kind"] == "empty":
+            return api_error("OP1019", "该时间段无录像")
+        if mode["kind"] == "invalid":
+            return ok({"records": "not-a-list"})
+        params = payload["params"]
+        start = params["beginTime"][11:13]
+        hour = int(start)
+        return ok(
+            {
+                "records": [
+                    _local_record(
+                        f"r{calls}-{i}",
+                        f"2026-12-20 {hour + i:02d}:00:00",
+                        f"2026-12-20 {hour + i:02d}:30:00",
+                    )
+                    for i in (0, 1)
+                ]
+            }
+        )
+
+    client, _ = make_client(tmp_path, handler)
+    try:
+        assert (
+            client.query_local_records(
+                "DEV1", "0", "2026-12-20 00:00:00", "2026-12-20 06:00:00"
+            )
+            == []
+        )
+        assert calls == 1
+
+        mode["kind"] = "invalid"
+        with pytest.raises(ImouApiError) as exc_info:
+            client.query_local_records(
+                "DEV1", "0", "2026-12-20 00:00:00", "2026-12-20 06:00:00"
+            )
+        assert exc_info.value.code == "INVALID_RESPONSE"
+        assert "records 格式非法" in str(exc_info.value)
+
+        mode["kind"] = "page"
+        calls = 0
+        with pytest.raises(ImouApiError) as exc_info2:
+            client.query_local_records(
+                "DEV1",
+                "0",
+                "2026-12-20 00:00:00",
+                "2026-12-20 23:00:00",
+                page_size=2,
+                max_pages=2,
+            )
+        assert exc_info2.value.code == "PAGINATION_LIMIT"
+        assert "本地录像查询超过最大页数" in str(exc_info2.value)
+        assert calls == 2
+
+        calls = 0
+        with pytest.raises(ValueError):
+            client.query_local_records(
+                "DEV1", "0", "2026-12-20 06:00:00", "2026-12-20 00:00:00"
+            )
+        with pytest.raises(ValueError):
+            client.query_local_records(
+                "", "0", "2026-12-20 00:00:00", "2026-12-20 06:00:00"
+            )
+        with pytest.raises(ValueError):
+            client.query_local_records(
+                "DEV1", "", "2026-12-20 00:00:00", "2026-12-20 06:00:00"
+            )
+        with pytest.raises(ValueError):
+            client.query_local_records(
+                "DEV1",
+                "0",
+                "2026-12-20 00:00:00",
+                "2026-12-20 06:00:00",
+                page_size=101,
+            )
+        with pytest.raises(ValueError):
+            client.query_local_records(
+                "DEV1",
+                "0",
+                "2026-12-20 00:00:00",
+                "2026-12-20 06:00:00",
+                file_type="",
+            )
+        assert calls == 0
+    finally:
+        client.close()
+
+
+def test_local_playback_uses_local_record_type_and_error_hints(tmp_path):
+    calls: list[tuple[str, dict[str, Any]]] = []
+    mode = {"flv": "ok"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = body_of(request)
+        if request.url.path == "/openapi/accessToken":
+            return ok({"accessToken": "At_token_lp_123456", "expireTime": 259200})
+        calls.append((request.url.path, payload["params"]))
+        if request.url.path == "/openapi/createDeviceFlvLive":
+            if mode["flv"] == "fail":
+                return api_error("OP1021", "FLV 播放地址失败")
+            if mode["flv"] == "busy":
+                return api_error("FL1006", "已达到个人版套餐3路并发上限")
+            if mode["flv"] == "quota":
+                return api_error("FL1005", "开发者没有可用带宽且剩余流量不足。")
+            return ok(
+                {
+                    "flv": "https://example.test/local.flv?sig=s1",
+                    "flvHD": "https://example.test/local_hd.flv?sig=s2",
+                }
+            )
+        if request.url.path == "/openapi/createDeviceRecordHls":
+            return ok({"url": "https://example.test/local/index.m3u8?sig=s3"})
+        raise AssertionError(request.url.path)
+
+    client, _ = make_client(tmp_path, handler)
+    try:
+        flv = client.create_device_flv_live(
+            "DEV1",
+            "0",
+            "2026-12-20 10:00:00",
+            "2026-12-20 10:00:20",
+            record_type="local",
+        )
+        assert flv["protocol"] == "flv"
+        assert flv["url"].endswith("local_hd.flv?sig=s2")
+        assert calls[-1][1]["type"] == "playback"
+        assert calls[-1][1]["recordType"] == "localRecord"
+
+        hls = client.create_device_record_hls(
+            "DEV1",
+            "0",
+            "2026-12-20 10:00:00",
+            "2026-12-20 10:00:20",
+            record_type="local",
+        )
+        assert hls["protocol"] == "hls"
+        assert calls[-1][1]["recordType"] == "localRecord"
+
+        # FLV 失败且同一天时回退 HLS，同样携带 localRecord
+        mode["flv"] = "fail"
+        fallback = client.create_playback_url(
+            "DEV1",
+            "0",
+            "2026-12-20 10:00:00",
+            "2026-12-20 10:00:20",
+            record_type="local",
+        )
+        assert fallback["method"] == "createDeviceRecordHls"
+        assert calls[-1][0] == "/openapi/createDeviceRecordHls"
+        assert calls[-1][1]["recordType"] == "localRecord"
+
+        # FL1006 有可读错误提示（并发套餐上限）
+        mode["flv"] = "busy"
+        with pytest.raises(ImouApiError) as busy_exc:
+            client.create_playback_url(
+                "DEV1",
+                "0",
+                "2026-12-20 10:00:00",
+                "2026-12-20 10:00:20",
+                allow_hls_fallback=False,
+                record_type="local",
+            )
+        assert busy_exc.value.code == "FL1006"
+        assert "套餐上限" in str(busy_exc.value)
+
+        # FL1005（带宽/流量不足）也有可读提示，且不透传敏感地址
+        mode["flv"] = "quota"
+        with pytest.raises(ImouApiError) as quota_exc:
+            client.create_playback_url(
+                "DEV1",
+                "0",
+                "2026-12-20 10:00:00",
+                "2026-12-20 10:00:20",
+                allow_hls_fallback=False,
+                record_type="local",
+            )
+        assert quota_exc.value.code == "FL1005"
+        assert "带宽" in str(quota_exc.value)
+        assert "流量" in str(quota_exc.value)
+
+        # record_type 非法时不发 HTTP
+        before = len(calls)
+        for kwargs in (
+            {"record_type": "cloudRecord"},
+            {"record_type": "bad"},
+        ):
+            with pytest.raises(ValueError):
+                client.create_device_flv_live(
+                    "DEV1", "0", "2026-12-20 10:00:00", "2026-12-20 10:00:20", **kwargs
+                )
+            with pytest.raises(ValueError):
+                client.create_device_record_hls(
+                    "DEV1", "0", "2026-12-20 10:00:00", "2026-12-20 10:00:20", **kwargs
+                )
+            with pytest.raises(ValueError):
+                client.create_playback_url(
+                    "DEV1", "0", "2026-12-20 10:00:00", "2026-12-20 10:00:20", **kwargs
+                )
+        assert len(calls) == before
+    finally:
+        client.close()

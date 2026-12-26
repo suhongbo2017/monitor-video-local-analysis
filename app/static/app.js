@@ -92,7 +92,12 @@
   }
 
   function sourceLabel(source) {
-    return { upload: "上传", local_path: "本地路径", cloud_record: "云录像" }[source] || source || "-";
+    return {
+      upload: "上传",
+      local_path: "本地路径",
+      cloud_record: "云录像",
+      local_record: "设备本地录像",
+    }[source] || source || "-";
   }
 
   function toast(message, kind) {
@@ -186,13 +191,31 @@
     const panel = $("cloudConfigured");
     if (info && info.configured) {
       banner.className = "alert alert-ok";
-      banner.textContent = "乐橙凭据已配置。可获取设备与通道，查询并拉取指定时间段的云录像片段到本地分析。";
+      banner.textContent = "乐橙凭据已配置。未开通云存储的 NVR 请选择“设备本地录像”；可获取设备与通道，查询并拉取所选时间段的录像到本地分析。";
       panel.classList.remove("hidden");
     } else {
       banner.className = "alert";
       banner.textContent = (info && info.message) || "未配置乐橙凭据（IMOU_APP_ID / IMOU_APP_SECRET）：请在 .env 中设置后重启服务。本地视频分析不受影响。";
       panel.classList.add("hidden");
     }
+  }
+
+  function currentRecordType() {
+    return $("cloudRecordType").value === "local" ? "local" : "cloud";
+  }
+
+  function recordTypeLabel(type) {
+    return type === "local" ? "设备本地录像" : "云录像";
+  }
+
+  function syncRecordTypeUi() {
+    const local = currentRecordType() === "local";
+    $("cloudMethodField").classList.toggle("hidden", local);
+    $("queryCloud").textContent = local ? "查询本地录像片段" : "查询云录像片段";
+    $("pullCloud").textContent = local ? "拉取本地录像并分析" : "拉取并分析";
+    $("cloudModeHint").textContent = local
+      ? "设备本地录像固定走 queryLocalRecords；片段会裁剪到所选时间段（例如 20–30 秒）后再拉取；优先 createDeviceFlvLive(recordType=localRecord)，同一天失败时回退 createDeviceRecordHls。"
+      : "超过 24 小时自动拆段；优先 createDeviceFlvLive(recordType=cloudRecord)，同一天失败时回退 createDeviceRecordHls。";
   }
 
   async function loadConfig() {
@@ -228,6 +251,7 @@
       $("cloudEnd").value = fmtLocalInput(end);
     }
     renderCloudStatus(config.imou);
+    syncRecordTypeUi();
   }
 
   async function refreshCloudStatus() {
@@ -555,7 +579,14 @@
       }
       box.innerHTML = tasks
         .map((task) => {
-          const typeText = task.type === "cloud_pull" ? "云录像拉取" : "视频分析";
+          const isLocalPull =
+            task.type === "cloud_pull" && task.params && task.params.record_type === "local";
+          const typeText =
+            task.type === "cloud_pull"
+              ? isLocalPull
+                ? "设备本地录像拉取"
+                : "云录像拉取"
+              : "视频分析";
           const timeText = fmtIso(task.finished_at || task.started_at || task.created_at);
           let extra = "";
           if (task.type === "cloud_pull" && task.result && Array.isArray(task.result.videos)) {
@@ -728,6 +759,7 @@
       channel_id: channelId,
       begin_time: begin,
       end_time: end,
+      record_type: currentRecordType(),
     };
   }
 
@@ -735,13 +767,15 @@
     const wrap = $("cloudRecordsWrap");
     const body = $("cloudRecordsBody");
     const records = data.records || [];
+    const recordType = data.record_type || "cloud";
+    const label = recordTypeLabel(recordType);
     $("cloudRecordsCount").textContent = `共 ${records.length} 条（${data.method}）`;
     wrap.classList.remove("hidden");
     if (!records.length) {
-      body.innerHTML = `<tr><td colspan="6" class="hint">该时间段内未查询到云录像片段。</td></tr>`;
+      body.innerHTML = `<tr><td colspan="6" class="hint">该时间段内未查询到${esc(label)}片段。</td></tr>`;
       return;
     }
-    const typeLabels = {
+    const cloudTypeLabels = {
       "1000": "事件云录像",
       "2000": "连续云录像",
       "2001": "人形检测",
@@ -749,6 +783,12 @@
       "2003": "包裹检测",
       "2004": "车检测",
     };
+    const localTypeLabels = {
+      normal: "普通录像",
+      event: "事件录像",
+      alarm: "告警录像",
+    };
+    const typeLabels = recordType === "local" ? localTypeLabels : cloudTypeLabels;
     body.innerHTML = records
       .map((rec) => {
         const typeText = typeLabels[String(rec.type)] || (rec.type ? `类型 ${rec.type}` : "-");
@@ -773,7 +813,12 @@
       toast(err.message, "error");
       return;
     }
-    params.method = $("cloudMethod").value;
+    const label = recordTypeLabel(params.record_type);
+    if (params.record_type === "local") {
+      delete params.method;
+    } else {
+      params.method = $("cloudMethod").value;
+    }
     const button = $("queryCloud");
     button.disabled = true;
     try {
@@ -782,14 +827,14 @@
       renderCloudRecords(data);
       const banner = $("cloudBanner");
       banner.className = "alert alert-ok";
-      banner.textContent = `查询成功：${params.begin_time} ~ ${params.end_time} 共 ${data.count} 条云录像片段。`;
-      if (!data.records.length) toast("该时间段内没有云录像片段", "");
+      banner.textContent = `查询成功：${params.begin_time} ~ ${params.end_time} 共 ${data.count} 条${label}片段。`;
+      if (!data.records.length) toast(`该时间段内没有${label}片段`, "");
     } catch (err) {
-      toast("查询云录像失败：" + err.message, "error");
+      toast(`查询${label}失败：` + err.message, "error");
       $("cloudRecordsWrap").classList.add("hidden");
       const banner = $("cloudBanner");
       banner.className = "alert alert-error";
-      banner.textContent = "查询云录像失败：" + err.message;
+      banner.textContent = `查询${label}失败：` + err.message;
     } finally {
       button.disabled = false;
     }
@@ -805,8 +850,10 @@
       toast(err.message, "error");
       return;
     }
+    const label = recordTypeLabel(params.record_type);
     const payload = Object.assign({}, params, options, {
-      method: $("cloudMethod").value,
+      method:
+        params.record_type === "local" ? "queryLocalRecords" : $("cloudMethod").value,
       max_records: Number($("cloudMaxRecords").value) || 1,
       analyze: $("cloudAnalyze").checked,
     });
@@ -818,8 +865,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      toast("云录像拉取任务已提交", "ok");
-      watchTask(data.task_id, `云录像拉取：${params.device_id} 通道 ${params.channel_id}`, (task) => {
+      toast(`${label}拉取任务已提交`, "ok");
+      watchTask(data.task_id, `${label}拉取：${params.device_id} 通道 ${params.channel_id}`, (task) => {
         loadVideos();
         loadTasks();
         if (task.status === "succeeded") {
@@ -834,11 +881,11 @@
             loadResults(videos[0].video_id, false);
           }
         } else {
-          toast("云录像拉取失败：" + (task.error || task.message || "未知错误"), "error");
+          toast(`${label}拉取失败：` + (task.error || task.message || "未知错误"), "error");
         }
       });
     } catch (err) {
-      toast("提交云录像拉取失败：" + err.message, "error");
+      toast(`提交${label}拉取失败：` + err.message, "error");
     } finally {
       button.disabled = false;
     }
@@ -855,6 +902,7 @@
     $("loadDevices").addEventListener("click", loadDevices);
     $("queryCloud").addEventListener("click", queryCloudRecords);
     $("pullCloud").addEventListener("click", pullCloud);
+    $("cloudRecordType").addEventListener("change", syncRecordTypeUi);
     $("exportCsv").addEventListener("click", () => exportResults("csv"));
     $("exportJson").addEventListener("click", () => exportResults("json"));
     $("closeResults").addEventListener("click", () => {

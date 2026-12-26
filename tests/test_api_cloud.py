@@ -79,6 +79,17 @@ def test_health_config_page_and_unconfigured_cloud(tmp_path: Path):
             },
         )
         assert records.status_code == 503 and "未配置乐橙凭据" in records.json()["detail"]
+        local_records = client.get(
+            "/api/cloud/records",
+            params={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 00:00:00",
+                "end_time": "2026-12-20 01:00:00",
+            },
+        )
+        assert local_records.status_code == 503 and "未配置乐橙凭据" in local_records.json()["detail"]
         pull = client.post(
             "/api/cloud/pull",
             json={
@@ -105,6 +116,8 @@ def test_health_config_page_and_unconfigured_cloud(tmp_path: Path):
         assert index.status_code == 200
         assert "乐橙视频分析" in index.text
         assert "uploadForm" in index.text and "cloudBanner" in index.text
+        assert "cloudRecordType" in index.text
+        assert "设备本地录像" in index.text
         assert client.get("/static/app.css").status_code == 200
         assert client.get("/static/app.js").status_code == 200
         assert client.get("/favicon.ico").status_code == 204
@@ -393,5 +406,216 @@ def test_cloud_endpoints_with_mock_http(tmp_path: Path):
         assert bad_source.status_code == 400
         assert client.get("/api/cloud/devices", params={"page_size": 51}).status_code == 422
         assert counts["token"] == 1
+
+    assert imou.configured is True
+
+
+def test_cloud_endpoints_local_record_type_with_mock_http(tmp_path: Path):
+    settings = build_settings(
+        tmp_path,
+        IMOU_APP_ID=APP_ID,
+        IMOU_APP_SECRET=APP_SECRET,
+    )
+    state = {"record_error": None}
+    captured: dict[str, list[dict[str, Any]]] = {"query_local": [], "flv": [], "hls": []}
+    counter = itertools.count(1)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = _body(request)
+        params = payload.get("params", {})
+        path = request.url.path
+        if path == "/openapi/accessToken":
+            return _ok({"accessToken": "At_local_token_123456", "expireTime": 259200})
+        if path == "/openapi/queryLocalRecords":
+            captured["query_local"].append(params)
+            if state["record_error"]:
+                return _err(state["record_error"], "本地录像查询失败")
+            return _ok(
+                {
+                    "sessionId": "s-1",
+                    "records": [
+                        {
+                            "recordId": "/mnt/dvr/2026-12-20/0/dav/10/1/1/100/10.00.00-11.00.00[R][0@0][0].dav",
+                            "channelID": "0",
+                            "beginTime": "2026-12-20 10:00:00",
+                            "endTime": "2026-12-20 11:00:00",
+                            "type": "normal",
+                            "fileLength": 959381504,
+                        },
+                        {
+                            "recordId": "/mnt/dvr/2026-12-20/0/dav/11/1/1/101/11.00.00-12.00.00[R][0@0][0].dav",
+                            "channelID": "0",
+                            "beginTime": "2026-12-20 11:00:00",
+                            "endTime": "2026-12-20 12:00:00",
+                            "type": "normal",
+                            "fileLength": 959184896,
+                        },
+                    ],
+                }
+            )
+        if path == "/openapi/createDeviceFlvLive":
+            captured["flv"].append(params)
+            n = next(counter)
+            return _ok(
+                {
+                    "flv": f"https://example.invalid/local_{n}.flv?sig=localflv{n}",
+                    "flvHD": f"https://example.invalid/local_hd_{n}.flv?sig=localflvhd{n}",
+                }
+            )
+        if path == "/openapi/createDeviceRecordHls":
+            captured["hls"].append(params)
+            return _ok({"url": "https://example.invalid/local/index.m3u8?sig=localhls"})
+        raise AssertionError(f"unexpected path {path}")
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    imou = ImouClient(settings, http_client=http_client)
+    app = create_app(settings, imou_client=imou)
+
+    with TestClient(app) as client:
+        # 查询设备本地录像片段
+        resp = client.get(
+            "/api/cloud/records",
+            params={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 00:00:00",
+                "end_time": "2026-12-20 23:59:59",
+                "page_size": 2,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["configured"] is True
+        assert body["record_type"] == "local"
+        assert body["method"] == "queryLocalRecords"
+        assert body["count"] == 2
+        assert body["records"][0]["record_type"] == "local"
+        assert body["records"][0]["channel_id"] == "0"
+        assert body["records"][0]["size"] == "959381504"
+        assert body["records"][0]["begin_time"] == "2026-12-20 10:00:00"
+        assert body["records"][0]["type"] == "normal"
+        assert "raw" not in body["records"][0]
+        assert captured["query_local"][0]["deviceId"] == "DEV1"
+        assert captured["query_local"][0]["channelId"] == "0"
+        assert captured["query_local"][0]["type"] == "All"
+        assert captured["query_local"][0]["queryRange"] == "1-2"
+        assert captured["query_local"][0]["token"] == "At_local_token_123456"
+        with Database(settings.db_path).connection() as conn:
+            rows = conn.execute("SELECT * FROM cloud_records ORDER BY id").fetchall()
+            assert len(rows) == 2
+            assert rows[0]["record_id"].startswith("/mnt/dvr/")
+            assert rows[0]["type"] == "normal"
+
+        # 本地录像回放地址：recordType=localRecord
+        resp = client.post(
+            "/api/cloud/playback-url",
+            json={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 10:00:00",
+                "end_time": "2026-12-20 10:00:20",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        playback = resp.json()
+        assert playback["record_type"] == "local"
+        assert playback["count"] == 1
+        seg = playback["segments"][0]
+        assert seg["method"] == "createDeviceFlvLive"
+        assert seg["protocol"] == "flv"
+        assert "localflvhd" in seg["url"]
+        assert captured["flv"][0]["type"] == "playback"
+        assert captured["flv"][0]["recordType"] == "localRecord"
+        assert captured["flv"][0]["beginTime"] == "2026-12-20 10:00:00"
+        assert captured["flv"][0]["endTime"] == "2026-12-20 10:00:20"
+
+        # 错误映射：设备能力不支持 DV1019 -> 502 可读中文
+        state["record_error"] = "DV1019"
+        resp = client.get(
+            "/api/cloud/records",
+            params={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 00:00:00",
+                "end_time": "2026-12-20 01:00:00",
+            },
+        )
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert "DV1019" in detail and "设备能力集不支持" in detail
+
+        # 权限不足 OP1009 -> 502；未绑定/通道不存在 DV1028 -> 502
+        for code, hint in (("OP1009", "权限不足"), ("DV1028", "设备未绑定或通道不存在")):
+            state["record_error"] = code
+            resp = client.get(
+                "/api/cloud/records",
+                params={
+                    "device_id": "DEV1",
+                    "channel_id": "0",
+                    "record_type": "local",
+                    "begin_time": "2026-12-20 00:00:00",
+                    "end_time": "2026-12-20 01:00:00",
+                },
+            )
+            assert resp.status_code == 502
+            assert code in resp.json()["detail"] and hint in resp.json()["detail"]
+
+        # 无录像 OP1019 -> 200 空列表
+        state["record_error"] = "OP1019"
+        resp = client.get(
+            "/api/cloud/records",
+            params={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "local",
+                "begin_time": "2026-12-20 00:00:00",
+                "end_time": "2026-12-20 01:00:00",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 0
+        assert resp.json()["records"] == []
+        state["record_error"] = None
+
+        # 参数校验：record_type 非法 400；拉取非法 record_type 400
+        bad_type = client.get(
+            "/api/cloud/records",
+            params={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "bad",
+                "begin_time": "2026-12-20 00:00:00",
+                "end_time": "2026-12-20 01:00:00",
+            },
+        )
+        assert bad_type.status_code == 400
+        assert "record_type" in bad_type.json()["detail"]
+        bad_playback = client.post(
+            "/api/cloud/playback-url",
+            json={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "bad",
+                "begin_time": "2026-12-20 10:00:00",
+                "end_time": "2026-12-20 10:00:20",
+            },
+        )
+        assert bad_playback.status_code == 400
+        bad_pull = client.post(
+            "/api/cloud/pull",
+            json={
+                "device_id": "DEV1",
+                "channel_id": "0",
+                "record_type": "bad",
+                "begin_time": "2026-12-20 10:00:00",
+                "end_time": "2026-12-20 10:00:20",
+            },
+        )
+        assert bad_pull.status_code == 400
+        assert "record_type" in bad_pull.json()["detail"]
+        assert APP_SECRET not in resp.text
 
     assert imou.configured is True

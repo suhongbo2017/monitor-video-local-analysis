@@ -1,4 +1,4 @@
-"""后台分析流水线与云录像拉取流水线。"""
+"""后台分析流水线与乐橙录像（云录像/设备本地录像）拉取流水线。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,13 @@ from PIL import Image
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .db import Database
 from .detector import MODEL_DISPLAY_NAME, DetectorManager, annotate_image
-from .imou import CLOUD_RECORD_METHODS, ImouClient, ImouNotConfiguredError
+from .imou import (
+    CLOUD_RECORD_METHODS,
+    LOCAL_RECORD_QUERY_METHOD,
+    ImouClient,
+    ImouNotConfiguredError,
+    normalize_record_type,
+)
 from .media import download_playback_stream, extract_frames, resolve_ffmpeg
 from .redact import redact_text
 from .security import relative_to_data
@@ -154,9 +160,14 @@ def normalize_cloud_pull_options(
     max_days = settings.cloud_max_query_days
     if end_dt - begin_dt > timedelta(days=max_days):
         raise ValueError(f"拉取时间段不能超过 {max_days} 天，请缩小范围")
-    method = str(data.get("method") or "queryCloudRecords").strip()
-    if method not in CLOUD_RECORD_METHODS:
-        raise ValueError("method 只能是 queryCloudRecords 或 getCloudRecords")
+    record_type = normalize_record_type(data.get("record_type"))
+    if record_type == "local":
+        # 设备本地录像固定走 queryLocalRecords；method 仅云录像生效。
+        method = LOCAL_RECORD_QUERY_METHOD
+    else:
+        method = str(data.get("method") or "queryCloudRecords").strip()
+        if method not in CLOUD_RECORD_METHODS:
+            raise ValueError("method 只能是 queryCloudRecords 或 getCloudRecords")
     max_records = (
         settings.cloud_pull_max_records
         if data.get("max_records") is None
@@ -175,6 +186,7 @@ def normalize_cloud_pull_options(
         "channel_id": channel_id,
         "begin_time": format_cloud_time(begin_dt),
         "end_time": format_cloud_time(end_dt),
+        "record_type": record_type,
         "method": method,
         "max_records": max_records,
         "analyze": analyze,
@@ -533,23 +545,29 @@ class VideoPipeline:
         task = self.db.get_task(task_id)
         if task is None:
             return
+        params = task.get("params") or {}
+        label = (
+            "设备本地录像"
+            if str(params.get("record_type") or "cloud") == "local"
+            else "云录像"
+        )
         self.db.update_task(
             task_id,
             status="running",
             started_at=utc_now(),
             progress=1,
-            message="开始查询云录像...",
+            message=f"开始查询{label}...",
         )
         try:
             result = self._execute_cloud_pull(
                 task_id,
-                task.get("params") or {},
+                params,
                 progress_cb=lambda p, m: self.db.update_task(
                     task_id, progress=max(1, min(99, int(p))), message=m
                 ),
             )
             if not result.get("videos"):
-                raise CloudPullError("云录像拉取失败：没有成功导入任何视频")
+                raise CloudPullError(f"{label}拉取失败：没有成功导入任何视频")
             suffix = (
                 f"，失败 {len(result['errors'])} 项" if result.get("errors") else ""
             )
@@ -593,9 +611,18 @@ class VideoPipeline:
         begin_dt, end_dt = parse_cloud_time_range(
             params["begin_time"], params["end_time"]
         )
-        method = str(params.get("method") or "queryCloudRecords")
-        if method not in CLOUD_RECORD_METHODS:
-            raise CloudPullError("method 只能是 queryCloudRecords 或 getCloudRecords")
+        try:
+            record_type = normalize_record_type(params.get("record_type"))
+        except ValueError as exc:
+            raise CloudPullError(str(exc)) from exc
+        is_local = record_type == "local"
+        label = "设备本地录像" if is_local else "云录像"
+        if is_local:
+            method = LOCAL_RECORD_QUERY_METHOD
+        else:
+            method = str(params.get("method") or "queryCloudRecords")
+            if method not in CLOUD_RECORD_METHODS:
+                raise CloudPullError("method 只能是 queryCloudRecords 或 getCloudRecords")
         analyze = bool(params.get("analyze", True))
         analysis_options = params.get("analysis_options") or {}
 
@@ -605,18 +632,27 @@ class VideoPipeline:
         for chunk_index, (chunk_begin, chunk_end) in enumerate(chunks):
             report(
                 3 + int(12 * chunk_index / max(1, len(chunks))),
-                f"查询云录像 {chunk_index + 1}/{len(chunks)}："
+                f"查询{label} {chunk_index + 1}/{len(chunks)}："
                 f"{format_cloud_time(chunk_begin)} ~ {format_cloud_time(chunk_end)}",
             )
             try:
-                records = client.query_cloud_records(
-                    device_id,
-                    channel_id,
-                    chunk_begin,
-                    chunk_end,
-                    method=method,
-                    page_size=self.settings.cloud_query_page_size,
-                )
+                if is_local:
+                    records = client.query_local_records(
+                        device_id,
+                        channel_id,
+                        chunk_begin,
+                        chunk_end,
+                        page_size=self.settings.cloud_query_page_size,
+                    )
+                else:
+                    records = client.query_cloud_records(
+                        device_id,
+                        channel_id,
+                        chunk_begin,
+                        chunk_end,
+                        method=method,
+                        page_size=self.settings.cloud_query_page_size,
+                    )
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if code == "OP1019":
@@ -632,6 +668,11 @@ class VideoPipeline:
                     all_records.append(record)
 
         if not all_records:
+            if is_local:
+                raise CloudPullError(
+                    "所选时间段内未查询到设备本地录像片段"
+                    "（请确认设备在线、本地存储有录像且该时段已写入）"
+                )
             raise CloudPullError(
                 "所选时间段内未查询到云录像片段（请确认设备已开通云存储且该时段有录像）"
             )
@@ -658,6 +699,19 @@ class VideoPipeline:
                     }
                 )
                 continue
+            if is_local:
+                # 本地录像通常为整小时/整段文件，裁剪到请求窗口，避免拉取整个小时。
+                rec_begin = max(rec_begin, begin_dt)
+                rec_end = min(rec_end, end_dt)
+                if rec_begin >= rec_end:
+                    errors.append(
+                        {
+                            "stage": "record",
+                            "record_id": record["record_id"],
+                            "message": "录像片段不在请求时间段内",
+                        }
+                    )
+                    continue
             rec_segments = split_time_range_24h(rec_begin, rec_end)
             for part, (seg_begin, seg_end) in enumerate(rec_segments, start=1):
                 if len(work) >= MAX_CLOUD_PULL_SEGMENTS:
@@ -678,12 +732,12 @@ class VideoPipeline:
             errors.append(
                 {
                     "stage": "limit",
-                    "message": f"云录像分段总数超过单次上限 {MAX_CLOUD_PULL_SEGMENTS}，其余分段未拉取；请缩小时间段",
+                    "message": f"{label}分段总数超过单次上限 {MAX_CLOUD_PULL_SEGMENTS}，其余分段未拉取；请缩小时间段",
                 }
             )
         if not work:
-            first = errors[0]["message"] if errors else "没有可拉取的有效云录像分段"
-            raise CloudPullError(f"云录像拉取失败：{first}")
+            first = errors[0]["message"] if errors else f"没有可拉取的有效{label}分段"
+            raise CloudPullError(f"{label}拉取失败：{first}")
 
         exe = resolve_ffmpeg(self.settings)
         total_work = len(work)
@@ -697,9 +751,11 @@ class VideoPipeline:
             segment_label = (
                 f"{format_cloud_time(seg_begin)} ~ {format_cloud_time(seg_end)}"
             )
-            report(base, f"拉取云录像片段 {index + 1}/{total_work}：{segment_label}")
+            report(base, f"拉取{label}片段 {index + 1}/{total_work}：{segment_label}")
 
-            stored_abs = self.settings.videos_dir / f"cloud_{uuid4().hex}.mkv"
+            file_prefix = "local" if is_local else "cloud"
+            source_kind = "local_record" if is_local else "cloud_record"
+            stored_abs = self.settings.videos_dir / f"{file_prefix}_{uuid4().hex}.mkv"
             try:
                 playback = client.create_playback_url(
                     device_id,
@@ -707,6 +763,7 @@ class VideoPipeline:
                     seg_begin,
                     seg_end,
                     allow_hls_fallback=True,
+                    record_type=record_type,
                 )
                 report(
                     min(99, base + 2),
@@ -724,12 +781,13 @@ class VideoPipeline:
                     else ""
                 )
                 original_name = (
-                    f"cloud_{_safe_name_part(device_id)}_"
+                    f"{file_prefix}_{_safe_name_part(device_id)}_"
                     f"{_safe_name_part(channel_id)}_{_safe_name_part(record['record_id'])}"
                     f"{part_suffix}.mkv"
                 )
                 source_ref = {
-                    "kind": "cloud_record",
+                    "kind": source_kind,
+                    "record_type": record_type,
                     "device_id": device_id,
                     "channel_id": channel_id,
                     "record_id": record["record_id"],
@@ -744,7 +802,7 @@ class VideoPipeline:
                     "playback_method": playback["method"],
                 }
                 video = self.importer.register_existing_in_place(
-                    stored_abs, original_name, "cloud_record", source_ref
+                    stored_abs, original_name, source_kind, source_ref
                 )
             except Exception as exc:
                 if stored_abs.exists():
@@ -832,12 +890,13 @@ class VideoPipeline:
                 str(err.get("message") or "") for err in errors[:3] if err.get("message")
             )
             raise CloudPullError(
-                "云录像拉取失败：" + (first_messages or "所有片段均未成功")
+                f"{label}拉取失败：" + (first_messages or "所有片段均未成功")
             )
 
         return {
             "device_id": device_id,
             "channel_id": channel_id,
+            "record_type": record_type,
             "query_method": method,
             "records_found": len(all_records),
             "records_selected": len(selected),

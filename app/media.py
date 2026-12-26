@@ -412,4 +412,4 @@ def download_playback_stream(
                 dest.unlink()
             except OSError:
                 pass
-    raise MediaError("下载云录像回放流失败：" + "；".join(errors))
+    raise MediaError("下载录像回放流失败：" + "；".join(errors))

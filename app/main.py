@@ -23,9 +23,11 @@ from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .db import Database
 from .detector import DetectorManager, model_status
 from .imou import (
+    LOCAL_RECORD_QUERY_METHOD,
     ImouApiError,
     ImouClient,
     ImouNotConfiguredError,
+    normalize_record_type,
 )
 from .media import MediaError, ffmpeg_version, resolve_ffmpeg
 from .pipeline import VideoPipeline
@@ -203,7 +205,7 @@ def create_app(
 
     app = FastAPI(
         title="乐橙视频分析",
-        description="本地视频导入、乐橙云录像拉取与本地人形检测",
+        description="本地视频导入、乐橙录像（云录像/设备本地录像）拉取与本地人形检测",
         version=__version__,
         lifespan=lifespan,
     )
@@ -395,6 +397,7 @@ def create_app(
                 _display_path(settings, root) for root in settings.import_allowed_roots
             ],
             "cloud": {
+                "record_types": ["cloud", "local"],
                 "query_page_size": settings.cloud_query_page_size,
                 "max_query_days": settings.cloud_max_query_days,
                 "pull_max_records": settings.cloud_pull_max_records,
@@ -719,24 +722,36 @@ def create_app(
         channel_id: str = Query("0"),
         begin_time: str = Query(...),
         end_time: str = Query(...),
+        record_type: str = Query("cloud"),
         method: str = Query("queryCloudRecords"),
         page_size: int | None = Query(None, ge=1, le=100),
     ) -> dict[str, Any]:
         try:
             require_cloud()
+            normalized_type = normalize_record_type(record_type)
             begin_dt, end_dt = parse_cloud_time_range(begin_time, end_time)
             if end_dt - begin_dt > timedelta(days=settings.cloud_max_query_days):
                 raise ValueError(
                     f"查询时间段不能超过 {settings.cloud_max_query_days} 天，请缩小范围"
                 )
-            records = imou_client.query_cloud_records(
-                device_id,
-                channel_id,
-                begin_dt,
-                end_dt,
-                method=method,
-                page_size=page_size,
-            )
+            if normalized_type == "local":
+                method = LOCAL_RECORD_QUERY_METHOD
+                records = imou_client.query_local_records(
+                    device_id,
+                    channel_id,
+                    begin_dt,
+                    end_dt,
+                    page_size=page_size,
+                )
+            else:
+                records = imou_client.query_cloud_records(
+                    device_id,
+                    channel_id,
+                    begin_dt,
+                    end_dt,
+                    method=method,
+                    page_size=page_size,
+                )
             db.upsert_cloud_records(records)
         except (ImouNotConfiguredError, ImouApiError, ValueError) as exc:
             http_exc = cloud_http_error(exc)
@@ -749,6 +764,7 @@ def create_app(
         ]
         return {
             "configured": True,
+            "record_type": normalized_type,
             "method": method,
             "device_id": device_id,
             "channel_id": channel_id,
@@ -788,6 +804,7 @@ def create_app(
                 raise ValueError("device_id 不能为空")
             if not channel_id:
                 raise ValueError("channel_id 不能为空")
+            record_type = normalize_record_type(req.record_type)
             begin_dt, end_dt = parse_cloud_time_range(req.begin_time, req.end_time)
             if end_dt - begin_dt > timedelta(days=settings.cloud_max_query_days):
                 raise ValueError(
@@ -801,6 +818,7 @@ def create_app(
                     seg_begin,
                     seg_end,
                     allow_hls_fallback=req.allow_hls_fallback,
+                    record_type=record_type,
                 )
                 segments.append(
                     {
@@ -817,7 +835,11 @@ def create_app(
             if http_exc is not None:
                 raise http_exc from exc
             raise
-        return {"count": len(segments), "segments": segments}
+        return {
+            "record_type": record_type,
+            "count": len(segments),
+            "segments": segments,
+        }
 
     return app
 
