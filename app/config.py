@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -100,6 +100,15 @@ class Settings:
     cloud_pull_max_records: int = 3
     cloud_download_timeout_sec: int = 600
 
+    nvr_host: str = ""
+    nvr_username: str = ""
+    nvr_password: str = field(default="", repr=False)
+    nvr_http_port: int = 80
+    nvr_rtsp_port: int = 554
+    nvr_default_channel: int = 1
+    nvr_timeout_sec: int = 30
+    nvr_max_clip_minutes: int = 30
+
     def __post_init__(self) -> None:
         if not (0.05 <= self.frame_fps <= 10.0):
             raise ConfigError("FRAME_FPS 必须在 0.05 到 10 之间")
@@ -127,6 +136,25 @@ class Settings:
             raise ConfigError("CLOUD_PULL_MAX_RECORDS 必须在 1 到 20 之间")
         if not (1 <= self.cloud_max_query_days <= 366):
             raise ConfigError("CLOUD_MAX_QUERY_DAYS 必须在 1 到 366 之间")
+        if self.nvr_host and (
+            "://" in self.nvr_host
+            or "/" in self.nvr_host
+            or "\\" in self.nvr_host
+            or any(ch.isspace() for ch in self.nvr_host)
+        ):
+            raise ConfigError(
+                "NVR_HOST 只填写 NVR 的局域网 IP 或主机名（不要包含 rtsp://、用户名密码或路径）"
+            )
+        if not (1 <= self.nvr_http_port <= 65535):
+            raise ConfigError("NVR_HTTP_PORT 必须在 1 到 65535 之间")
+        if not (1 <= self.nvr_rtsp_port <= 65535):
+            raise ConfigError("NVR_RTSP_PORT 必须在 1 到 65535 之间")
+        if not (1 <= self.nvr_default_channel <= 256):
+            raise ConfigError("NVR_DEFAULT_CHANNEL 必须在 1 到 256 之间")
+        if not (1 <= self.nvr_timeout_sec <= 3600):
+            raise ConfigError("NVR_TIMEOUT_SEC 必须在 1 到 3600 之间")
+        if not (1 <= self.nvr_max_clip_minutes <= 1440):
+            raise ConfigError("NVR_MAX_CLIP_MINUTES 必须在 1 到 1440 之间")
         if not (1 <= self.port <= 65535):
             raise ConfigError("APP_PORT 必须在 1 到 65535 之间")
         if not self.import_allowed_roots:
@@ -170,6 +198,20 @@ class Settings:
             missing.append("IMOU_APP_ID")
         if not self.imou_app_secret:
             missing.append("IMOU_APP_SECRET")
+        return missing
+
+    @property
+    def nvr_configured(self) -> bool:
+        return bool(self.nvr_host and self.nvr_username and self.nvr_password)
+
+    def missing_nvr_env(self) -> list[str]:
+        missing: list[str] = []
+        if not self.nvr_host:
+            missing.append("NVR_HOST")
+        if not self.nvr_username:
+            missing.append("NVR_USERNAME")
+        if not self.nvr_password:
+            missing.append("NVR_PASSWORD")
         return missing
 
     def ensure_dirs(self) -> None:
@@ -311,4 +353,12 @@ class Settings:
             cloud_download_timeout_sec=_env_int(
                 merged, "CLOUD_DOWNLOAD_TIMEOUT_SEC", 600
             ),
+            nvr_host=text_allow_empty("NVR_HOST"),
+            nvr_username=text_allow_empty("NVR_USERNAME"),
+            nvr_password=text_allow_empty("NVR_PASSWORD"),
+            nvr_http_port=_env_int(merged, "NVR_HTTP_PORT", 80),
+            nvr_rtsp_port=_env_int(merged, "NVR_RTSP_PORT", 554),
+            nvr_default_channel=_env_int(merged, "NVR_DEFAULT_CHANNEL", 1),
+            nvr_timeout_sec=_env_int(merged, "NVR_TIMEOUT_SEC", 30),
+            nvr_max_clip_minutes=_env_int(merged, "NVR_MAX_CLIP_MINUTES", 30),
         )

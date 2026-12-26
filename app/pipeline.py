@@ -10,6 +10,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 from uuid import uuid4
 
 from PIL import Image
@@ -25,6 +26,13 @@ from .imou import (
     normalize_record_type,
 )
 from .media import download_playback_stream, extract_frames, resolve_ffmpeg
+from .nvr import (
+    NvrNotConfiguredError,
+    NvrPullError,
+    build_dahua_playback_url,
+    download_nvr_clip,
+    parse_nvr_time_range,
+)
 from .redact import redact_text
 from .security import relative_to_data
 from .tasks import TaskManager
@@ -194,6 +202,49 @@ def normalize_cloud_pull_options(
     }
 
 
+def normalize_nvr_pull_options(
+    settings: Settings, payload: dict[str, Any] | None
+) -> dict[str, Any]:
+    data = dict(payload or {})
+    channel_raw = data.get("channel")
+    if channel_raw is None or (
+        isinstance(channel_raw, str) and not channel_raw.strip()
+    ):
+        channel = settings.nvr_default_channel
+    else:
+        channel = _to_int(channel_raw, "channel")
+    if not (1 <= channel <= 256):
+        raise ValueError("channel 必须在 1 到 256 之间（NVR 通道号从 1 开始）")
+    if not data.get("begin_time") or not data.get("end_time"):
+        raise ValueError("begin_time 与 end_time 不能为空")
+    begin_dt, end_dt = parse_nvr_time_range(
+        settings, data["begin_time"], data["end_time"]
+    )
+    raw_analyze = data.get("auto_analyze", data.get("analyze", True))
+    if isinstance(raw_analyze, bool):
+        auto_analyze = raw_analyze
+    elif raw_analyze is None:
+        auto_analyze = True
+    else:
+        text_value = str(raw_analyze).strip().lower()
+        if text_value in {"1", "true", "yes", "on", "y"}:
+            auto_analyze = True
+        elif text_value in {"0", "false", "no", "off", "n"}:
+            auto_analyze = False
+        else:
+            raise ValueError("auto_analyze 必须是 true/false")
+    analysis_options = (
+        normalize_analysis_options(settings, data) if auto_analyze else None
+    )
+    return {
+        "channel": channel,
+        "begin_time": format_cloud_time(begin_dt),
+        "end_time": format_cloud_time(end_dt),
+        "auto_analyze": auto_analyze,
+        "analysis_options": analysis_options,
+    }
+
+
 def _safe_name_part(value: Any, limit: int = 40) -> str:
     text = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "")).strip("_.")
     return (text or "x")[:limit]
@@ -218,7 +269,11 @@ class VideoPipeline:
         self.detector_manager = detector_manager or DetectorManager(settings)
         self.detector_factory = detector_factory
         self.importer = importer or VideoImporter(settings, db)
-        self._secrets = (settings.imou_app_secret,) if settings.imou_app_secret else ()
+        self._secrets = tuple(
+            secret
+            for secret in (settings.imou_app_secret, settings.nvr_password)
+            if secret
+        )
 
     # ---------------- 辅助 ----------------
 
@@ -903,4 +958,184 @@ class VideoPipeline:
             "query_chunks": len(chunks),
             "videos": videos,
             "errors": errors,
+        }
+
+    # ---------------- NVR 直连拉取（免乐橙云带宽） ----------------
+
+    def submit_nvr_pull(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.settings.nvr_configured:
+            raise NvrNotConfiguredError(self.settings.missing_nvr_env())
+        normalized = normalize_nvr_pull_options(self.settings, payload)
+        task_id = uuid4().hex
+        self.db.create_task(
+            task_id=task_id,
+            task_type="nvr_pull",
+            params=normalized,
+            message="排队中",
+        )
+        self.tasks.submit(task_id, lambda: self.run_nvr_pull_task(task_id))
+        task = self.db.get_task(task_id)
+        assert task is not None
+        return task
+
+    def run_nvr_pull_task(self, task_id: str) -> None:
+        task = self.db.get_task(task_id)
+        if task is None:
+            return
+        params = task.get("params") or {}
+        self.db.update_task(
+            task_id,
+            status="running",
+            started_at=utc_now(),
+            progress=1,
+            message="开始直连 NVR 拉取录像...",
+        )
+        try:
+            result = self._execute_nvr_pull(
+                task_id,
+                params,
+                progress_cb=lambda p, m: self.db.update_task(
+                    task_id, progress=max(1, min(99, int(p))), message=m
+                ),
+            )
+            if result.get("analysis_id"):
+                message = "NVR 直连拉取并人形分析完成"
+            else:
+                message = "NVR 直连拉取完成（未自动分析）"
+            self.db.update_task(
+                task_id,
+                status="succeeded",
+                progress=100,
+                message=message,
+                result=result,
+                error=None,
+                finished_at=utc_now(),
+            )
+        except Exception as exc:
+            message = self.error_text(exc)
+            logger.error("nvr pull task %s failed: %s", task_id, message)
+            self.db.update_task(
+                task_id,
+                status="failed",
+                error=message,
+                message=message,
+                finished_at=utc_now(),
+            )
+
+    def _execute_nvr_pull(
+        self,
+        task_id: str,
+        params: dict[str, Any],
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        def report(percent: int, message: str) -> None:
+            if progress_cb is not None:
+                progress_cb(max(0, min(100, int(percent))), message)
+
+        if not self.settings.nvr_configured:
+            raise NvrNotConfiguredError(self.settings.missing_nvr_env())
+        channel = _to_int(params.get("channel", self.settings.nvr_default_channel), "channel")
+        if not (1 <= channel <= 256):
+            raise NvrPullError("channel 必须在 1 到 256 之间（NVR 通道号从 1 开始）")
+        begin_dt, end_dt = parse_nvr_time_range(
+            self.settings, params["begin_time"], params["end_time"]
+        )
+        auto_analyze = bool(params.get("auto_analyze", True))
+        analysis_options = params.get("analysis_options") or {}
+        begin_text = format_cloud_time(begin_dt)
+        end_text = format_cloud_time(end_dt)
+        clip_seconds = (end_dt - begin_dt).total_seconds()
+
+        report(3, f"准备直连 NVR：通道 {channel}，{begin_text} ~ {end_text}")
+        exe = resolve_ffmpeg(self.settings)
+        url = build_dahua_playback_url(
+            self.settings, channel=channel, begin=begin_dt, end=end_dt
+        )
+        stored_abs = self.settings.videos_dir / f"nvr_{uuid4().hex}.mkv"
+        original_name = (
+            f"nvr_ch{channel}_{begin_dt:%Y%m%d_%H%M%S}_{end_dt:%H%M%S}.mkv"
+        )
+        password = self.settings.nvr_password
+        secrets = tuple(
+            s for s in (password, quote(password, safe="")) if s
+        )
+        report(
+            8,
+            f"连接大华 NVR 拉取回放流（RTSP/TCP，通道 {channel}，"
+            f"时长 {clip_seconds:.0f} 秒）...",
+        )
+        try:
+            download_nvr_clip(
+                url,
+                stored_abs,
+                exe,
+                timeout_sec=self.settings.nvr_timeout_sec,
+                clip_seconds=clip_seconds,
+                secrets=secrets,
+            )
+            report(62, "录像已下载，正在登记视频...")
+            source_ref = {
+                "kind": "nvr_direct",
+                "host": self.settings.nvr_host,
+                "rtsp_port": self.settings.nvr_rtsp_port,
+                "channel": channel,
+                "begin_time": begin_text,
+                "end_time": end_text,
+                "playback_protocol": "rtsp",
+                "transport": "tcp",
+            }
+            video = self.importer.register_existing_in_place(
+                stored_abs, original_name, "nvr_direct", source_ref
+            )
+        except Exception:
+            try:
+                stored_abs.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        video_id = int(video["id"])
+        self.db.update_task(task_id, video_id=video_id)
+
+        analysis_id: int | None = None
+        summary: dict[str, Any] | None = None
+        if auto_analyze:
+            def child_progress(percent: int, message: str) -> None:
+                overall = 65 + int(33 * max(0, min(100, int(percent))) / 100.0)
+                report(min(98, max(65, overall)), f"人形分析：{message}")
+
+            try:
+                analysis_result = self._execute_analysis(
+                    video_id,
+                    task_id,
+                    analysis_options,
+                    progress_cb=child_progress,
+                )
+            except Exception as exc:
+                raise NvrPullError(
+                    f"NVR 录像已拉取并登记为视频 #{video_id}，但人形分析失败："
+                    f"{self.error_text(exc)}"
+                ) from exc
+            analysis_id = int(analysis_result["analysis_id"])
+            summary = analysis_result["summary"]
+
+        return {
+            "channel": channel,
+            "begin_time": begin_text,
+            "end_time": end_text,
+            "video_id": video_id,
+            "analysis_id": analysis_id,
+            "summary": summary,
+            "videos": [
+                {
+                    "video_id": video_id,
+                    "analysis_id": analysis_id,
+                    "summary": summary,
+                    "channel": channel,
+                    "begin_time": begin_text,
+                    "end_time": end_text,
+                }
+            ],
+            "errors": [],
         }

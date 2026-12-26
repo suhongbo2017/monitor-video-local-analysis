@@ -13,7 +13,7 @@
       <div class="brand-mark" aria-hidden="true">人</div>
       <div>
         <h1>乐橙视频分析</h1>
-        <p>本地视频导入 · 乐橙录像（云录像 / 设备本地录像）拉取 · 本地 CPU 人形检测</p>
+        <p>本地视频导入 · 乐橙录像（云录像 / 设备本地录像）拉取 · NVR 直连（局域网/VPN）· 本地 CPU 人形检测</p>
       </div>
     </div>
     <div id="healthBadges" class="badges" aria-live="polite"></div>
@@ -201,6 +201,47 @@
             </table>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="card" id="nvrCard">
+      <div class="section-head">
+        <div>
+          <h2>NVR 直连（局域网/VPN，免云带宽）</h2>
+          <span class="hint" id="nvrConfigInfo"></span>
+        </div>
+        <button id="refreshNvrStatus" class="btn btn-ghost" type="button">刷新状态</button>
+      </div>
+      <div id="nvrBanner" class="alert" role="status"></div>
+      <p class="hint" id="nvrTopologyHint">
+        WireGuard 接入示例：本机 10.10.0.1 → 现场常驻电脑 10.10.0.20（局域网 192.168.16.2）→ NVR 192.168.16.1。
+        NVR_HOST 可填 10.10.0.20（现场电脑把 10.10.0.20:554/80 端口转发到 192.168.16.1:554/80），也可填 192.168.16.1（现场电脑开启 IP 转发并添加 192.168.16.0/24 子网路由）。
+        RTSP/HTTP 端口可独立配置；NVR 密码只放在本机 .env，不会显示在页面或写入日志。
+      </p>
+      <div id="nvrConfigured" class="hidden stack">
+        <div class="form-grid">
+          <label class="field">
+            <span>通道号（从 1 开始）</span>
+            <input id="nvrChannel" type="number" min="1" max="256" step="1" value="1">
+          </label>
+          <label class="field">
+            <span>开始时间（NVR 本地时间）</span>
+            <input id="nvrBegin" type="datetime-local" step="1">
+          </label>
+          <label class="field">
+            <span>结束时间（NVR 本地时间）</span>
+            <input id="nvrEnd" type="datetime-local" step="1">
+          </label>
+        </div>
+        <div class="row-between wrap">
+          <label class="check"><input id="nvrAutoAnalyze" type="checkbox" checked> 拉取后立即分析（使用上方“本次分析设置”）</label>
+          <span class="hint" id="nvrModeHint">直连大华 NVR RTSP 回放，不经过乐橙云、不产生云带宽费用。</span>
+        </div>
+        <div class="actions">
+          <button id="pullNvr" class="btn btn-primary" type="button">拉取并分析</button>
+          <a id="nvrResultsLink" class="btn hidden" href="#resultsSection">查看分析结果</a>
+        </div>
+        <div id="nvrResult" class="hidden"></div>
       </div>
     </section>
 

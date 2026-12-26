@@ -1,4 +1,4 @@
-# 架构说明（乐橙视频分析 v1.1）
+# 架构说明（乐橙视频分析 v1.2）
 
 ## 1. 总览
 
@@ -20,35 +20,44 @@ FastAPI (app/main.py)
   │        ├─ 检测：YOLO11n ONNX + onnxruntime CPU (app/detector.py)
   │        ├─ 标注图：Pillow (app/detector.py)
   │        └─ 结果：SQLite analyses / frames / detections
-  └─ 乐橙开放平台 ── ImouClient (app/imou.py)
-             ├─ 签名、Token 缓存/刷新、HTTPX
-             └─ device.detail.page / queryCloudRecords / getCloudRecords /
-                queryLocalRecords / createDeviceFlvLive / createDeviceRecordHls
-                （record_type=cloud|local → recordType=cloudRecord|localRecord）
+  ├─ 乐橙开放平台 ── ImouClient (app/imou.py)
+  │          ├─ 签名、Token 缓存/刷新、HTTPX
+  │          └─ device.detail.page / queryCloudRecords / getCloudRecords /
+  │             queryLocalRecords / createDeviceFlvLive / createDeviceRecordHls
+  │             （record_type=cloud|local → recordType=cloudRecord|localRecord）
+  │                  │
+  │                  ▼
+  │           ffmpeg 拉流 → MKV → 登记为 cloud_record / local_record 视频 → 进入同一分析流水线
+  └─ 大华 NVR 直连（局域网/VPN）── NvrClient 逻辑 (app/nvr.py)
+             ├─ 配置 NVR_*（密码只在 .env/环境变量）
+             ├─ 大华 RTSP 回放 URL：/cam/playback?channel=<ch>&subtype=0&starttime=YYYY_MM_DD_HH_MM_SS&endtime=...
+             └─ ffmpeg -rtsp_transport tcp 拉取到 data/videos/nvr_<uuid>.mkv（总超时杀进程）
                      │
                      ▼
-              ffmpeg 拉流 → MKV → 登记为 cloud_record / local_record 视频 → 进入同一分析流水线
+              登记为 nvr_direct 视频 → 可选复用同一人形分析流水线（任务类型 nvr_pull）
 ```
 
 - 运行时生成的数据都在 `data/`（SQLite + 视频/帧/标注/缩略图/导入目录），模型在 `.cache/models/`；两者均不提交 Git。
 - 配置只从 `.env` 与进程环境变量读取（`app/config.py`），不存在硬编码凭据。
-- 所有对外错误信息与任务错误经 `app/redact.py` 脱敏（URL、`At_` token、`appSecret`）。
+- 所有对外错误信息与任务错误经 `app/redact.py` 脱敏（`http/https/rtsp/rtmp` URL、`At_` token、`appSecret`、NVR 密码）。
+- NVR 直连不经过乐橙 OpenAPI，不产生云带宽费用；`NVR_HOST` 可填 NVR 局域网 IP（需 WireGuard 子网路由）或现场常驻电脑 WireGuard 地址（需 TCP 554/80 端口转发）。
 
 ## 2. 模块职责
 
 | 模块 | 职责 |
 | --- | --- |
-| `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径归一化、范围校验、`imou_configured`/`missing_imou_env()` |
+| `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径归一化、范围校验、`imou_configured`/`missing_imou_env()`、`nvr_configured`/`missing_nvr_env()`（`nvr_password` 不参与 `repr`） |
 | `app/timeutil.py` | UTC 时间戳、录像 naive 本地时间解析/格式化、时间范围校验、24h 分段 |
 | `app/security.py` | 上传文件名净化、扩展名白名单、本地导入根目录约束、`/media` 路径解析与目录穿越/符号链接越界防护 |
 | `app/db.py` | SQLite schema 与数据访问：视频、任务、分析、帧、检测、云/本地录像查询缓存；WAL + 每操作独立连接；启动恢复中断任务 |
 | `app/media.py` | 定位 ffmpeg（`FFMPEG_BINARY` > `imageio-ffmpeg` > PATH）；`ffmpeg -i` 探测时长/分辨率/旋转；缩略图；按 fps 抽帧；拉取回放流并封装 MKV；所有失败为可读中文错误 |
-| `app/videos.py` | 上传/本地导入副本管理、托管文件登记、元数据与缩略图、失败清理 |
+| `app/nvr.py` | 大华 NVR 直连：`NvrNotConfiguredError`/`NvrPullError`、回放时间与最大跨度校验、`build_dahua_playback_url`（用户名/密码 URL 编码）、`build_nvr_ffmpeg_command`（`-rtsp_transport tcp`、`-rw_timeout`、`-t`）、`download_nvr_clip`（Popen 监听总超时并 kill、失败清理）、ffmpeg stderr 中文错误分类与凭据脱敏 |
+| `app/videos.py` | 上传/本地导入副本管理、托管文件登记、元数据与缩略图、失败清理（NVR 直连复用登记能力） |
 | `app/imou.py` | 标准签名、`ImouClient`（Token 缓存/刷新、设备分页、云录像正/倒序分页、设备本地录像 `queryLocalRecords` 分页去重、FLV/HLS 回放地址与回退（`record_type=cloud|local` → `recordType=cloudRecord|localRecord`）、错误码映射与脱敏） |
 | `app/detector.py` | 模型状态/下载校验、letterbox 预处理、ONNX Runtime CPU 推理、person 解码/NMS、坐标反变换、绘制标注图、检测器缓存 |
-| `app/pipeline.py` | 分析选项/录像拉取参数归一化（`record_type=cloud|local`）、`run_analysis`、`run_cloud_pull`、拆段/本地录像窗口裁剪与结果汇总 |
+| `app/pipeline.py` | 分析选项/录像拉取参数归一化（`record_type=cloud|local`、NVR `normalize_nvr_pull_options`）、`run_analysis`、`run_cloud_pull`、`run_nvr_pull`、拆段/本地录像窗口裁剪与结果汇总 |
 | `app/tasks.py` | 线程池提交、未捕获异常兜底写回任务失败、优雅关闭 |
-| `app/main.py` | `create_app()` 工厂、lifespan 启动恢复、全部 API 路由、响应序列化、错误映射、媒体/静态文件 |
+| `app/main.py` | `create_app()` 工厂、lifespan 启动恢复、全部 API 路由（含 `/api/nvr/*`）、响应序列化、错误映射、媒体/静态文件 |
 | `app/static/` | 中文单页界面（无外部 CDN），通过 `fetch` 调用本地 API |
 | `scripts/download_model.py` | 独立下载/校验 YOLO11n ONNX 模型 |
 | `tests/` | pytest：签名向量、Mock HTTP 云 API、路径安全、SQLite/导入、检测器后处理、流水线（假检测器/假云客户端）、接口测试 |
@@ -59,8 +68,8 @@ FastAPI (app/main.py)
 
 | 表 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `videos` | `id`, `original_name`, `stored_path`（相对 data）, `source`（`upload`/`local_path`/`cloud_record`/`local_record`）, `source_ref`（JSON）, `size_bytes`, `duration_sec`, `width`, `height`, `thumbnail_path`, `status`（`imported`/`analyzing`/`analyzed`/`failed`）, `imported_at` | 视频元数据与托管文件位置；`source_ref` 保存本地导入相对路径或云录像/本地录像的设备/通道/recordId/record_type/回放协议/时间段 |
-| `tasks` | `id`（UUID hex）, `type`（`analysis`/`cloud_pull`）, `status`（`queued`/`running`/`succeeded`/`failed`）, `progress` 0–100, `message`, `video_id`, `params_json`, `result_json`, `error`, 时间戳 | 后台任务状态与参数/结果 |
+| `videos` | `id`, `original_name`, `stored_path`（相对 data）, `source`（`upload`/`local_path`/`cloud_record`/`local_record`/`nvr_direct`）, `source_ref`（JSON）, `size_bytes`, `duration_sec`, `width`, `height`, `thumbnail_path`, `status`（`imported`/`analyzing`/`analyzed`/`failed`）, `imported_at` | 视频元数据与托管文件位置；`source_ref` 保存本地导入相对路径或云录像/本地录像的设备/通道/recordId/record_type/回放协议/时间段；NVR 直连保存 host/rtsp_port/channel/begin_time/end_time/playback_protocol，不保存用户名密码 |
+| `tasks` | `id`（UUID hex）, `type`（`analysis`/`cloud_pull`/`nvr_pull`）, `status`（`queued`/`running`/`succeeded`/`failed`）, `progress` 0–100, `message`, `video_id`, `params_json`, `result_json`, `error`, 时间戳 | 后台任务状态与参数/结果（`nvr_pull` 的 `result` 含 video_id/analysis_id/summary/videos，不含凭据） |
 | `analyses` | `id`, `video_id`, `task_id`, `status`, `frame_fps`, `confidence_threshold`, `iou_threshold`, `input_size`, `max_frames`, `model_name`, `frames_total`, `frames_with_person`, `total_detections`, `max_persons`, `first_seen_sec`, `last_seen_sec`, `max_persons_sec`, `avg_inference_ms`, `total_elapsed_ms`, `error`, 时间戳 | 每次分析的配置与摘要；一个视频可多次分析，最新者用于详情/结果页 |
 | `frames` | `id`, `analysis_id`, `video_id`, `frame_index`, `timestamp_sec`, `image_path`, `annotated_path`, `width`, `height`, `person_count`, `inference_ms` | 抽帧记录、原帧/标注图相对路径；`frame_index` 从 0 开始，时间 = `frame_index / frame_fps` |
 | `detections` | `id`, `frame_id`, `analysis_id`, `video_id`, `class_id`（恒 0）, `class_name`（`person`）, `confidence`, `x1`, `y1`, `x2`, `y2`, `timestamp_sec` | 检测框（原图像素坐标） |
@@ -83,8 +92,8 @@ FastAPI (app/main.py)
 | 方法 | 路径 | 关键参数 / 说明 |
 | --- | --- | --- |
 | GET | `/` | 中文 Web 页面 |
-| GET | `/api/health` | `status`（`ok`/`degraded`）、`database.ok`、`ffmpeg`、`model`（存在/大小/路径/URL/期望哈希）、`imou.configured/missing/message` |
-| GET | `/api/config` | 默认分析参数、允许的模型输入尺寸、导入根目录（相对项目根显示）、模型/乐橙状态 |
+| GET | `/api/health` | `status`（`ok`/`degraded`）、`database.ok`、`ffmpeg`、`model`（存在/大小/路径/URL/期望哈希）、`imou.configured/missing/message`、`nvr.configured/host/http_port/rtsp_port/default_channel/missing/message`（无凭据） |
+| GET | `/api/config` | 默认分析参数、允许的模型输入尺寸、导入根目录（相对项目根显示）、模型/乐橙状态、`nvr` 限制与配置状态（`max_clip_minutes`/`timeout_sec` 等，无密码） |
 | POST | `/api/videos/upload` | multipart `file`；表单可选 `auto_analyze`；返回 201 `{video, task}` |
 | POST | `/api/videos/import-local` | JSON `{path, auto_analyze}`；返回 201 `{video, task}` |
 | GET | `/api/videos` | `limit`(1–200，默认 50)、`offset`；返回列表（含 `latest_analysis` 摘要）与 `total` |
@@ -92,13 +101,15 @@ FastAPI (app/main.py)
 | POST | `/api/videos/{video_id}/analyze` | JSON：`frame_fps` / `frame_interval_seconds`（二选一）、`confidence_threshold`、`iou_threshold`、`max_frames`、`input_size`；返回 202 `{task, task_id, status}`；未知视频 404、参数非法 400 |
 | GET | `/api/videos/{video_id}/results` | `analysis_id`（可选，默认最新）、`only_with_person`；返回 `{video, analysis, frames[], counts}`；尚未分析 404 |
 | GET | `/api/videos/{video_id}/export` | `format=json|csv`、`analysis_id`、`only_with_person`；附件下载 |
-| GET | `/api/tasks` | `limit`、`type=analysis|cloud_pull` |
+| GET | `/api/tasks` | `limit`、`type=analysis|cloud_pull|nvr_pull` |
 | GET | `/api/tasks/{task_id}` | 任务状态/进度/消息/结果/错误 |
 | GET | `/api/cloud/status` | 恒 200：`{configured, missing[], api_base, message}` |
 | GET | `/api/cloud/devices` | `source`（`bind`/`share`/`bindAndShare`，默认后者）、`page_size`（1–50）、`fetch_all`（默认 true，最多 10 页）；未配置 503，业务错误 502 |
 | GET | `/api/cloud/records` | `device_id`、`channel_id`、`record_type=cloud|local`（默认 `cloud`）、`begin_time`、`end_time`、`method`（默认 `queryCloudRecords`，仅云录像）、`page_size`（1–100）；未配置 503；非法 `record_type`/时间 400；乐橙错误 502；时间范围 ≤ `CLOUD_MAX_QUERY_DAYS`；结果 upsert 到 `cloud_records` |
 | POST | `/api/cloud/pull` | JSON `{device_id, channel_id, record_type=cloud|local, begin_time, end_time, method, max_records, analyze, ...分析选项}`；返回 202 任务；后台拆段查询/生成回放/下载/登记/分析（本地录像先裁剪到请求窗口） |
 | POST | `/api/cloud/playback-url` | JSON `{device_id, channel_id, record_type=cloud|local, begin_time, end_time, allow_hls_fallback}`；24h 自动拆段，返回 `record_type` 与 `segments[]`（含临时 URL） |
+| GET | `/api/nvr/status` | 恒 200：`{configured, host, http_port, rtsp_port, default_channel, missing[], message}`；**绝不返回用户名/密码** |
+| POST | `/api/nvr/pull` | JSON `{channel?, begin_time, end_time, auto_analyze=true, ...分析选项}`；校验配置/通道（1–256）/时间（无时区，开始<结束）/跨度 ≤ `NVR_MAX_CLIP_MINUTES`；返回 202 `{task, task_id, status}`；未配置 503、参数非法 400；后台任务类型 `nvr_pull` |
 | GET | `/media/{rel_path}` | 受控媒体文件服务（安全解析，见第 4 节） |
 
 通用错误约定：参数/路径/导入问题 400；未配置乐橙凭据 503；乐橙业务/网络/回放错误 502；资源不存在 404；上传超限 413；任务执行失败记录在任务 `status=failed` 与 `error`，不阻塞 HTTP 请求。
@@ -200,6 +211,36 @@ POST /api/cloud/pull
 - 单视频分析流程：加载/下载模型 → 建 `analyses(running)` → ffmpeg 抽帧到 `data/frames/<vid>/analysis_<id>/` → 逐帧预处理/CPU 推理/NMS → 对有人形的帧生成标注图到 `data/annotated/...` → 单事务写入 frames/detections 和摘要 → 更新视频为 `analyzed`。任一步失败清理本次帧/标注目录，记录 `failed` 与可读错误。
 - 启动恢复：`db.recover_interrupted_tasks()` 把遗留 `queued/running` 任务、`running` 分析标为失败，把 `analyzing` 视频标为失败。
 
+### 6.7 NVR 直连（大华 RTSP 回放，免乐橙云带宽）
+
+```text
+GET /api/nvr/status
+  → Settings.nvr_configured / missing_nvr_env()；只返回 configured/host/http_port/rtsp_port/default_channel/missing/message
+
+POST /api/nvr/pull
+  → 未配置 NvrNotConfiguredError → 503；normalize_nvr_pull_options 校验 channel/time/跨度/分析参数 → 400
+  → tasks(nvr_pull, queued) → worker
+      1. resolve_ffmpeg(settings) → build_dahua_playback_url(settings, channel, begin, end)
+         rtsp://<urlenc(user)>:<urlenc(pass)>@<host>:<rtsp_port>/cam/playback?channel=<ch>&subtype=0
+              &starttime=YYYY_MM_DD_HH_MM_SS&endtime=YYYY_MM_DD_HH_MM_SS
+      2. download_nvr_clip → ffmpeg -rtsp_transport tcp -rw_timeout <us> -i <url> -t <clip秒>
+              -map 0:v:0 -map 0:a:0? -c copy -f matroska data/videos/nvr_<uuid>.mkv
+         总超时 = ceil(clip秒) + NVR_TIMEOUT_SEC；超时 kill 子进程并删除半成品；
+         stderr 分类为认证失败/连接被拒绝/网络不可达/超时/无录像/连接中断/其他，统一脱敏
+      3. VideoImporter.register_existing_in_place(stored, "nvr_ch<ch>_<begin>_<end>.mkv",
+              source="nvr_direct", source_ref={host, rtsp_port, channel, begin_time, end_time, ...})
+         → db.update_task(video_id=...)
+      4. auto_analyze=true 时调用同一 _execute_analysis（进度映射 65–99）→ analysis 记录/结果
+      5. result={channel, begin_time, end_time, video_id, analysis_id, summary, videos[], errors[]}
+```
+
+- 配置：`NVR_HOST/NVR_USERNAME/NVR_PASSWORD/NVR_HTTP_PORT(80)/NVR_RTSP_PORT(554)/NVR_DEFAULT_CHANNEL(1)/NVR_TIMEOUT_SEC(30)/NVR_MAX_CLIP_MINUTES(30)`；`NVR_HTTP_PORT` 独立配置，首版不使用 CGI，预留后续 `mediaFileFind` 等能力。
+- 时间使用 NVR 本地 naive 时间（复用 `timeutil.parse_cloud_time_range`），URL 中转换为下划线格式；通道从 1 开始。
+- 接入：`NVR_HOST` 可填现场常驻电脑 WireGuard 地址（如 `10.10.0.20`，由现场电脑把 TCP 554/80 转发到 NVR `192.168.16.1`），或填 NVR 局域网 IP（如 `192.168.16.1`，需 WireGuard 子网路由 `192.168.16.0/24` + 现场电脑转发/NAT）。
+- 失败策略：未配置 503；参数非法 400；拉取/ffmpeg 失败任务 `failed`（中文错误已脱敏）；拉取成功但分析失败任务 `failed`，视频保留（消息写明视频编号，可重新分析）；成功（含 `auto_analyze=false`）任务 `succeeded`。
+- 安全：完整 RTSP URL 只在内存中传给 ffmpeg；日志/错误/任务/数据库/接口响应均不包含密码或带凭据 URL；`source_ref` 只存 host/端口/通道/时间；`redact.py` 支持 `rtsp/rtsps/rtmp/http/https` URL 与密钥脱敏。
+- 首版限制：不做 CGI 录像片段查询、不做实时直播、单次一个连续片段（≤ `NVR_MAX_CLIP_MINUTES`）；`-c copy` 编码不兼容时直接返回可读 ffmpeg 错误；真实 NVR 拉取待现场 WireGuard 打通后实机验证。
+
 ## 7. 人形检测（YOLO11n ONNX，CPU）
 
 - 模型：Ultralytics 官方发布 `yolo11n.onnx`（约 10.4 MB，SHA-256 `634279b4...c0c053b`），输入 `[batch,3,H,W]`（空间动态），输出 `[batch,84,anchors]`。
@@ -224,13 +265,15 @@ POST /api/cloud/pull
 | `tests/test_detector.py` | letterbox、输出布局、阈值/NMS/坐标反变换/裁剪、YOLOv5 85 通道、标注图缩放、fake session 固定/动态输入与错误 |
 | `tests/test_pipeline.py` | 选项归一化与幂等；假检测器分析全链路（任务、DB、帧/标注文件、结果、only_with_person、JSON/CSV 导出、非法参数、404）；分析失败记录与清理；假云客户端拉取（28h 查询拆段、26h 录像拆 2 段回放、下载→登记→分析、去重、DB 缓存、无录像失败、错误脱敏）；本地录像拉取（`record_type=local`、20 秒请求窗口裁剪整小时片段、`recordType=localRecord`、`source=local_record`、分析、`queryLocalRecords` 归一化/拒绝非法 `record_type`、无录像/回放失败脱敏） |
 | `tests/test_api_cloud.py` | 未配置凭据：健康/配置/页面静态资源（含录像类型选择）、云接口 503（含 `record_type=local`）；MockTransport 配置后：设备/录像/回放端点、本地录像查询与错误映射（`OP1019`/`OP1009`/`DV1019`/`DV1028`）、非法 `record_type` 400、HLS 回退、错误映射 502、跨日不回退、范围校验、Token 复用 |
+| `tests/test_nvr.py` | NVR_* 配置默认值/校验/`.env` 读取/密码不出现在 repr；大华回放 URL 构造与用户名密码 URL 编码（含 IPv6/自定义端口）；时间/跨度/通道校验；`rtsp://` URL 与密码脱敏；ffmpeg 命令（`-rtsp_transport tcp`、`-rw_timeout`、`-t`）；假 ffmpeg 成功写入/失败映射/超时 kill/无输出/ffmpeg 缺失；未配置 503 与状态不泄露；假下载 `nvr_pull` 任务（登记 `source=nvr_direct`、分析、`auto_analyze=false`、失败脱敏、数据库/任务/响应无密码） |
 
-所有测试均不访问真实乐橙云端；不依赖外部网络（真实 ffmpeg 由 `imageio-ffmpeg` 本地提供）。云拉取下载在测试中用 monkeypatch 替换为复制本地测试视频。
+所有测试均不访问真实乐橙云端，也不访问真实 NVR；不依赖外部网络（真实 ffmpeg 由 `imageio-ffmpeg` 本地提供）。云拉取下载在测试中用 monkeypatch 替换为复制本地测试视频；NVR 直连测试用假 ffmpeg 进程或假下载函数。
 
 ## 9. 安全与运行约束
 
 - 默认只监听 `127.0.0.1`，无登录鉴权，定位本机单用户工具。
-- 凭据仅来自 `.env`/环境变量；不写入数据库、日志、任务结果、错误消息、文档或测试固定数据。错误/任务消息统一经过 URL、`At_` token、`appSecret` 脱敏。
+- 凭据仅来自 `.env`/环境变量；不写入数据库、日志、任务结果、错误消息、文档或测试固定数据。错误/任务消息统一经过 URL（`http/https/rtsp/rtsps/rtmp`）、`At_` token、`appSecret`、NVR 密码脱敏。
+- NVR 直连密码只保存在本机 `.env`；`Settings.nvr_password` 使用 `repr=False`；`/api/nvr/status` 只返回配置状态与 host/端口/默认通道/missing，不返回用户名或密码；RTSP 完整 URL 不落盘、不写日志。
 - 临时回放签名 URL 只在 `/api/cloud/playback-url` 响应中存在（调用者显式请求），不写入任务结果或日志；ffmpeg 异常 stderr 也会脱敏。
 - 设备本地录像的 `recordId` 为设备内部文件路径，会作为缓存/来源引用保存；不包含凭据或 token。
 - `/media` 受控文件服务、导入根目录白名单、扩展名白名单、大小上限、SQL 全部参数化查询。
@@ -241,5 +284,6 @@ POST /api/cloud/pull
 - 单进程内存 `ThreadPoolExecutor`（默认 2 worker）；任务状态可恢复为“失败”，但不会自动重跑；多 uvicorn worker 不共享内存 token 缓存与任务队列。
 - 全量结果写入 SQLite（帧/检测逐条 INSERT 在单事务 executemany）；分析前先把帧落盘再推理，长视频受 `MAX_FRAMES` 限制。
 - 只实现人形单类检测；无跟踪、跨帧计数、行为识别、实时流、云端 AI、用户加密录像解密、视频/帧删除与磁盘配额。
+- NVR 直连首版只做指定时间段大华 RTSP 回放拉取（不做 CGI `mediaFileFind` 查询、不做实时直播、单次一个连续片段、跨度受 `NVR_MAX_CLIP_MINUTES` 限制）；依赖现场 VPN/局域网可达与账号回放权限，真实 NVR 拉取待实机联调。
 - 乐橙接口以官方文档（2026-12 版）为准；字段差异容错有限（缺 `deviceList`/`records` 按空处理，缺有效时间的记录会报 `INVALID_RESPONSE`）。本地录像查询使用兼容接口 `queryLocalRecords`，未接入官方新推荐的 `record.file.list`（`v2/device.service.invoke`）；两者在真实账号下返回的本地片段一致。
 - 真实联调（2026-12-26）：设备列表、设备本地录像查询（25 条/24h）与回放接口错误结构已验证；实际拉取因应用带宽/流量套餐返回 `FL1005`（FLV）与 `FL1003`（HLS 回退）失败，需在乐橙控制台确认带宽套餐/回放权限后复测真实下载与分析结果。真实设备还可能受离线、通道能力（`DV1019`/`DV1026`）、`FL1006` 并发路数（个人版实测提示 3 路）与 `OP1039` 分钟级限流影响。

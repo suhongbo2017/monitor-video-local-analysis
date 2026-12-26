@@ -41,6 +41,13 @@ class PlaybackUrlRequest(BaseModel):
     allow_hls_fallback: bool = True
 
 
+class NvrPullRequest(AnalyzeRequest):
+    channel: Any = None
+    begin_time: str
+    end_time: str
+    auto_analyze: bool = True
+
+
 def dump_model(model: BaseModel | None) -> dict[str, Any]:
     if model is None:
         return {}

@@ -97,6 +97,7 @@
       local_path: "本地路径",
       cloud_record: "云录像",
       local_record: "设备本地录像",
+      nvr_direct: "NVR 直连",
     }[source] || source || "-";
   }
 
@@ -177,6 +178,16 @@
         text: health.imou && health.imou.configured ? "乐橙凭据已配置" : "乐橙凭据未配置",
         title: health.imou && health.imou.message ? health.imou.message : "",
       });
+      badges.push({
+        cls: health.nvr && health.nvr.configured ? "ok" : "warn",
+        text: health.nvr && health.nvr.configured ? "NVR 直连已配置" : "NVR 直连未配置",
+        title:
+          health.nvr && health.nvr.message
+            ? health.nvr.message
+            : health.nvr && health.nvr.host
+              ? `NVR ${health.nvr.host}（HTTP ${health.nvr.http_port}，RTSP ${health.nvr.rtsp_port}）`
+              : "",
+      });
       badgeBox.innerHTML = badges
         .map((b) => `<span class="badge ${esc(b.cls)}" title="${esc(b.title)}">${esc(b.text)}</span>`)
         .join("");
@@ -252,6 +263,160 @@
     }
     renderCloudStatus(config.imou);
     syncRecordTypeUi();
+    const nvr = config.nvr || {};
+    $("nvrConfigInfo").textContent =
+      `单次最大跨度 ${nvr.max_clip_minutes ?? 30} 分钟 · 连接/读写超时 ${nvr.timeout_sec ?? 30} 秒 · 直连大华 NVR RTSP 回放`;
+    if (!$("nvrBegin").value && !$("nvrEnd").value) {
+      const end = new Date();
+      const begin = new Date(end.getTime() - 5 * 60 * 1000);
+      $("nvrBegin").value = fmtLocalInput(begin);
+      $("nvrEnd").value = fmtLocalInput(end);
+    }
+    renderNvrStatus(nvr);
+  }
+
+  function renderNvrStatus(info) {
+    const banner = $("nvrBanner");
+    const panel = $("nvrConfigured");
+    if (info && info.configured) {
+      banner.className = "alert alert-ok";
+      banner.textContent =
+        `已配置 NVR 直连：${info.host}（HTTP 端口 ${info.http_port}，RTSP 端口 ${info.rtsp_port}，默认通道 ${info.default_channel}）。` +
+        "录像从 NVR 本地硬盘通过局域网/VPN 直连拉取，不经过乐橙云、不消耗云带宽；密码不会显示在页面或日志中。";
+      panel.classList.remove("hidden");
+      if (info.default_channel) $("nvrChannel").value = String(info.default_channel);
+    } else {
+      const missing =
+        info && Array.isArray(info.missing) && info.missing.length
+          ? `（缺少：${info.missing.join(" / ")}）`
+          : "";
+      banner.className = "alert";
+      banner.textContent =
+        `未配置 NVR 直连${missing}：请在项目根目录 .env 中设置 NVR_HOST（NVR 局域网 IP，或现场常驻电脑的 WireGuard 地址）、NVR_USERNAME、NVR_PASSWORD，` +
+        "并确认本机已通过 WireGuard/VPN 或局域网可访问 NVR 后重启服务。密码只保存在本机 .env，不会写入日志或接口响应。";
+      panel.classList.add("hidden");
+    }
+  }
+
+  async function loadNvrStatus() {
+    try {
+      const info = await api("/api/nvr/status");
+      state.nvrStatus = info;
+      if (state.config) state.config.nvr = Object.assign({}, state.config.nvr, info);
+      renderNvrStatus(info);
+    } catch (err) {
+      toast("加载 NVR 状态失败：" + err.message, "error");
+    }
+  }
+
+  async function refreshNvrStatus() {
+    await loadNvrStatus();
+    await loadHealth();
+    toast("NVR 直连状态已刷新", "ok");
+  }
+
+  function setNvrResult(html, isError) {
+    const box = $("nvrResult");
+    box.className = "alert " + (isError ? "alert-error" : "alert-ok");
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  }
+
+  function nvrParams() {
+    const channel = Number($("nvrChannel").value);
+    if (!Number.isInteger(channel) || channel < 1) {
+      throw new Error("通道号必须是不小于 1 的整数（NVR 通道从 1 开始）");
+    }
+    const begin = $("nvrBegin").value;
+    const end = $("nvrEnd").value;
+    if (!begin || !end) throw new Error("请选择开始时间和结束时间");
+    const beginDate = new Date(begin);
+    const endDate = new Date(end);
+    if (Number.isNaN(beginDate.getTime()) || Number.isNaN(endDate.getTime())) {
+      throw new Error("时间格式无效");
+    }
+    if (beginDate >= endDate) throw new Error("开始时间必须早于结束时间");
+    const maxMinutes = Number((state.config && state.config.nvr && state.config.nvr.max_clip_minutes) || 30);
+    if (endDate.getTime() - beginDate.getTime() > maxMinutes * 60000) {
+      throw new Error(`单次拉取时间段不能超过 ${maxMinutes} 分钟，请缩短范围`);
+    }
+    return { channel, begin_time: begin, end_time: end };
+  }
+
+  function openNvrResults(videoId) {
+    if (!videoId) return;
+    loadResults(videoId, $("onlyPerson").checked);
+    $("resultsSection").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function pullNvr() {
+    let params;
+    let options;
+    try {
+      params = nvrParams();
+      options = analysisOptions();
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    const button = $("pullNvr");
+    button.disabled = true;
+    $("nvrResultsLink").classList.add("hidden");
+    try {
+      const payload = Object.assign({}, params, options, {
+        auto_analyze: $("nvrAutoAnalyze").checked,
+      });
+      const data = await api("/api/nvr/pull", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("NVR 直连拉取任务已提交", "ok");
+      setNvrResult(`已提交 NVR 直连拉取任务：通道 ${esc(params.channel)}，${esc(params.begin_time)} ~ ${esc(params.end_time)}…`, false);
+      watchTask(data.task_id, `NVR 直连拉取：通道 ${params.channel}`, (task) => {
+        loadVideos();
+        loadTasks();
+        loadHealth();
+        if (task.status === "succeeded") {
+          const result = task.result || {};
+          const videos = result.videos || [];
+          const first = videos[0] || {};
+          const videoId = first.video_id || result.video_id;
+          const analysisId = first.analysis_id || result.analysis_id;
+          const range =
+            result.begin_time && result.end_time
+              ? `，${result.begin_time} ~ ${result.end_time}`
+              : "";
+          if (analysisId && videoId) {
+            $("nvrResultsLink").dataset.videoId = String(videoId);
+            $("nvrResultsLink").classList.remove("hidden");
+            setNvrResult(
+              `拉取并人形分析完成：视频 #${esc(videoId)}（通道 ${esc(result.channel ?? params.channel)}${esc(range)}）。` +
+                `<a href="#resultsSection" data-nvr-results="${esc(videoId)}">查看分析结果</a>`,
+              false
+            );
+            toast("NVR 录像拉取与人形分析完成", "ok");
+            loadResults(videoId, $("onlyPerson").checked);
+          } else if (videoId) {
+            setNvrResult(
+              `拉取完成：视频 #${esc(videoId)} 已登记（未自动分析），可在上方视频列表点击“分析”。`,
+              false
+            );
+            toast("NVR 录像已拉取并登记", "ok");
+          } else {
+            setNvrResult("NVR 拉取任务完成，但未返回视频信息。", true);
+          }
+        } else {
+          setNvrResult(`NVR 直连拉取失败：${esc(task.error || task.message || "未知错误")}`, true);
+          toast("NVR 直连拉取失败：" + (task.error || task.message || "未知错误"), "error");
+        }
+      });
+    } catch (err) {
+      setNvrResult(`提交 NVR 直连拉取失败：${esc(err.message)}`, true);
+      toast("提交 NVR 直连拉取失败：" + err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function refreshCloudStatus() {
@@ -586,12 +751,18 @@
               ? isLocalPull
                 ? "设备本地录像拉取"
                 : "云录像拉取"
-              : "视频分析";
+              : task.type === "nvr_pull"
+                ? "NVR 直连拉取"
+                : "视频分析";
           const timeText = fmtIso(task.finished_at || task.started_at || task.created_at);
           let extra = "";
           if (task.type === "cloud_pull" && task.result && Array.isArray(task.result.videos)) {
             extra = ` · 成功 ${task.result.videos.length} 个片段` +
               (task.result.errors && task.result.errors.length ? `，失败 ${task.result.errors.length} 项` : "");
+          } else if (task.type === "nvr_pull") {
+            const nvrVideoId = (task.result && task.result.video_id) || task.video_id;
+            extra = nvrVideoId ? ` · 视频 #${nvrVideoId}` : "";
+            if (task.result && task.result.analysis_id) extra += " · 已分析";
           }
           const message = task.error || task.message || "";
           return `
@@ -899,6 +1070,18 @@
     $("refreshVideos").addEventListener("click", loadVideos);
     $("refreshTasks").addEventListener("click", loadTasks);
     $("refreshCloudStatus").addEventListener("click", refreshCloudStatus);
+    $("refreshNvrStatus").addEventListener("click", refreshNvrStatus);
+    $("pullNvr").addEventListener("click", pullNvr);
+    $("nvrResultsLink").addEventListener("click", (event) => {
+      event.preventDefault();
+      openNvrResults(Number($("nvrResultsLink").dataset.videoId));
+    });
+    $("nvrResult").addEventListener("click", (event) => {
+      const link = event.target.closest("a[data-nvr-results]");
+      if (!link) return;
+      event.preventDefault();
+      openNvrResults(Number(link.dataset.nvrResults));
+    });
     $("loadDevices").addEventListener("click", loadDevices);
     $("queryCloud").addEventListener("click", queryCloudRecords);
     $("pullCloud").addEventListener("click", pullCloud);
@@ -952,6 +1135,6 @@
       showTopError("加载配置失败：" + err.message);
       toast("加载配置失败：" + err.message, "error");
     }
-    await Promise.all([loadHealth(), loadVideos(), loadTasks()]);
+    await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadNvrStatus()]);
   });
 })();

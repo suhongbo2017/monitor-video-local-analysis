@@ -30,12 +30,14 @@ from .imou import (
     normalize_record_type,
 )
 from .media import MediaError, ffmpeg_version, resolve_ffmpeg
+from .nvr import NvrNotConfiguredError
 from .pipeline import VideoPipeline
 from .redact import redact_text
 from .schemas import (
     AnalyzeRequest,
     CloudPullRequest,
     LocalImportRequest,
+    NvrPullRequest,
     PlaybackUrlRequest,
     dump_model,
 )
@@ -176,7 +178,11 @@ def create_app(
     db.initialize()
     imou_client = imou_client or ImouClient(settings)
     detector_manager = detector_manager or DetectorManager(settings)
-    stats_secrets = [settings.imou_app_secret] if settings.imou_app_secret else []
+    stats_secrets = [
+        secret
+        for secret in (settings.imou_app_secret, settings.nvr_password)
+        if secret
+    ]
     task_manager = TaskManager(
         db, max_workers=settings.task_workers, secrets=stats_secrets
     )
@@ -250,6 +256,27 @@ def create_app(
     def require_cloud() -> None:
         if not imou_client.configured:
             raise ImouNotConfiguredError(imou_client.missing_environment())
+
+    def nvr_status() -> dict[str, Any]:
+        configured = settings.nvr_configured
+        missing = settings.missing_nvr_env()
+        return {
+            "configured": configured,
+            "host": settings.nvr_host,
+            "http_port": settings.nvr_http_port,
+            "rtsp_port": settings.nvr_rtsp_port,
+            "default_channel": settings.nvr_default_channel,
+            "missing": missing,
+            "message": None
+            if configured
+            else (
+                "未配置 NVR 直连凭据（"
+                + " / ".join(missing)
+                + "）：请在项目根目录 .env 中设置 NVR_HOST（NVR 局域网 IP，"
+                "或现场转发电脑的 WireGuard 地址）、NVR_USERNAME、NVR_PASSWORD，"
+                "确保本机已通过 WireGuard/VPN 或局域网可访问 NVR 后重启服务"
+            ),
+        }
 
     def cloud_http_error(exc: BaseException) -> HTTPException | None:
         message = redact_text(str(exc), secrets=stats_secrets, limit=500)
@@ -375,6 +402,7 @@ def create_app(
             "ffmpeg": ffmpeg_info,
             "model": model_status(settings, verify=False),
             "imou": imou_status(),
+            "nvr": nvr_status(),
         }
 
     @app.get("/api/config")
@@ -405,6 +433,16 @@ def create_app(
             },
             "model": model_status(settings, verify=False),
             "imou": imou_status(),
+            "nvr": {
+                "configured": settings.nvr_configured,
+                "host": settings.nvr_host,
+                "http_port": settings.nvr_http_port,
+                "rtsp_port": settings.nvr_rtsp_port,
+                "default_channel": settings.nvr_default_channel,
+                "max_clip_minutes": settings.nvr_max_clip_minutes,
+                "timeout_sec": settings.nvr_timeout_sec,
+                "missing": settings.missing_nvr_env(),
+            },
         }
 
     # ---------------- 视频导入 ----------------
@@ -678,8 +716,11 @@ def create_app(
         limit: int = Query(50, ge=1, le=200),
         type: str | None = Query(None),
     ) -> dict[str, Any]:
-        if type is not None and type not in {"analysis", "cloud_pull"}:
-            raise HTTPException(status_code=400, detail="type 仅支持 analysis 或 cloud_pull")
+        if type is not None and type not in {"analysis", "cloud_pull", "nvr_pull"}:
+            raise HTTPException(
+                status_code=400,
+                detail="type 仅支持 analysis、cloud_pull 或 nvr_pull",
+            )
         return {"items": [_task_public(t) for t in db.list_tasks(limit, type)]}
 
     @app.get("/api/tasks/{task_id}")
@@ -840,6 +881,36 @@ def create_app(
             "count": len(segments),
             "segments": segments,
         }
+
+    # ---------------- NVR 直连（局域网/VPN，免云带宽） ----------------
+
+    @app.get("/api/nvr/status")
+    def nvr_status_route() -> dict[str, Any]:
+        return nvr_status()
+
+    @app.post("/api/nvr/pull", status_code=202)
+    def nvr_pull(req: NvrPullRequest) -> JSONResponse:
+        try:
+            task = pipeline.submit_nvr_pull(dump_model(req))
+        except NvrNotConfiguredError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=redact_text(str(exc), secrets=stats_secrets, limit=500),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(str(exc), secrets=stats_secrets, limit=500),
+            ) from exc
+        public = _task_public(task)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task": public,
+                "task_id": task["id"],
+                "status": task["status"],
+            },
+        )
 
     return app
 
