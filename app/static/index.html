@@ -136,6 +136,67 @@
             </table>
           </div>
         </div>
+
+        <div class="divider"><span>NVR 已保存录像分析（设备历史录像）</span></div>
+        <div id="nvrHistoryBlock" class="stack">
+          <div class="section-head compact">
+            <h3>NVR 已保存录像 <span class="hint" id="nvrHistoryHint">选择通道与起止时间，查询设备侧录像并拉取分析</span></h3>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>开始时间（本地时间）</span>
+              <input id="nvrStart" type="datetime-local" step="1">
+            </label>
+            <label class="field">
+              <span>结束时间（本地时间）</span>
+              <input id="nvrEnd" type="datetime-local" step="1">
+            </label>
+            <label class="field">
+              <span>拉取方式</span>
+              <select id="nvrMode">
+                <option value="playback">回放（playback）</option>
+                <option value="download">下载（download）</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-between wrap">
+            <label class="check"><input id="nvrAutoAnalyze" type="checkbox" checked> 拉取后自动人形检测（使用上方“本次分析设置”）</label>
+            <span class="hint" id="nvrLimitHint">单次最多拉取前 120 秒，单路操作，结束/失败会自动停止拉取。</span>
+          </div>
+          <div class="actions">
+            <button id="nvrQuery" class="btn btn-primary" type="button">查询 NVR 录像</button>
+            <button id="nvrUseLast24h" class="btn" type="button">重置为近 24 小时</button>
+          </div>
+          <div id="nvrResult" class="alert hidden" role="status"></div>
+          <div id="nvrFallback" class="alert alert-error hidden" role="alert">
+            <div id="nvrFallbackText">拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，再使用上方“导入本地视频”上传/填写本地路径并勾选“导入后自动分析”；也可在“录制片段”列表中尝试已有片段的“下载并分析”。</div>
+            <div class="actions">
+              <button id="nvrGoImport" class="btn btn-sm" type="button">去导入本地视频</button>
+            </div>
+          </div>
+          <div id="nvrRecordsWrap" class="hidden">
+            <div class="section-head compact">
+              <h3>可拉取录像 <span id="nvrRecordsCount" class="hint"></span></h3>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>名称</th>
+                    <th>开始时间</th>
+                    <th>结束时间</th>
+                    <th>时长</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="nvrRecordsBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <p class="hint">查询调用 MiBeeNvr <code>/api/gb28181/channels/{channel}/records</code>（只读 RecordInfo）；拉取为单路回放/下载 INVITE，任务结束或超时后自动停止，不修改 VPS 配置、不开启连续录像。若设备侧回放/下载无媒体（0 帧 / BYE），请按上方提示从 MiBeeNvr 或客户端导出文件后使用“导入本地视频”分析。</p>
+        </div>
+
         <p class="hint">默认只单路 INVITE，用完立即 BYE，不自动拉流、不自动 INVITE。凭证只从本机 <code>.env</code> 读取，页面只展示配置状态与地址，不展示用户名/密码。兜底：若 VPS 接口不可用，可手动从 MiBeeNvr 下载录像文件，再在上方“导入本地视频”上传分析。</p>
       </div>
     </section>

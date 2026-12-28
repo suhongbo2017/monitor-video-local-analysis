@@ -23,7 +23,14 @@
     resultsLoadingKey: null,
     resultsRetryKey: "",
     autoSelected: false,
+    nvrRecords: [],
+    nvrQuery: null,
   };
+
+  const NVR_FALLBACK_TEXT =
+    "拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，" +
+    "再使用上方“导入本地视频”上传/填写本地路径并勾选“导入后自动分析”；" +
+    "也可在“录制片段”列表中尝试已有片段的“下载并分析”。";
 
   // 空闲时低频轮询；有进行中任务/分析时加快，保证新视频与分析结果无需手动刷新即可出现。
   const AUTO_REFRESH_IDLE_MS = 5000;
@@ -209,13 +216,16 @@
       banner.textContent =
         `已配置 MiBeeNvr 接口：${info.base_url || "-"}。` +
         `默认录制 ${info.default_record_seconds ?? 30} 秒（最长 ${info.max_record_seconds ?? 300} 秒，落盘等待 ${info.recording_wait_sec ?? 30} 秒）。` +
-        "单路手动 INVITE，录完立即 BYE；凭据只从本机 .env 读取，不会显示在页面或日志中。";
+        `NVR 已保存录像单次最多拉取 ${info.history_max_fetch_sec ?? 120} 秒；单路手动 INVITE/回放，用完立即 BYE；凭据只从本机 .env 读取，不会显示在页面或日志中。`;
       panel.classList.remove("hidden");
       const maxSeconds = Number(info.max_record_seconds) || 300;
       $("gbDuration").max = String(maxSeconds);
       if (!$("gbDuration").value || Number($("gbDuration").value) > maxSeconds) {
         $("gbDuration").value = String(info.default_record_seconds ?? 30);
       }
+      const maxFetch = Number(info.history_max_fetch_sec) || 120;
+      $("nvrLimitHint").textContent =
+        `单次最多拉取所选开始时间起 ${maxFetch} 秒（超出自动截断）；单路操作，任务结束或超时后自动停止拉取，避免 VPS 长流。`;
     } else {
       const missing =
         info && Array.isArray(info.missing) && info.missing.length
@@ -379,6 +389,288 @@
       toast("查询录制列表失败：" + err.message, "error");
     } finally {
       button.disabled = false;
+    }
+  }
+
+  // ---------------- NVR 已保存录像（设备历史录像查询 / 拉取） ----------------
+
+  function toLocalInputValue(date) {
+    const d = date instanceof Date ? date : new Date(date);
+    return (
+      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+      `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    );
+  }
+
+  function resetNvrRange() {
+    const end = new Date();
+    end.setMilliseconds(0);
+    const start = new Date(end.getTime() - 24 * 3600 * 1000);
+    $("nvrStart").value = toLocalInputValue(start);
+    $("nvrEnd").value = toLocalInputValue(end);
+  }
+
+  function initNvrHistoryDefaults() {
+    if (!$("nvrStart").value || !$("nvrEnd").value) {
+      resetNvrRange();
+    }
+    $("nvrFallbackText").textContent = NVR_FALLBACK_TEXT;
+  }
+
+  function nvrIsoFromInput(id, label) {
+    const raw = $(id).value;
+    if (!raw) throw new Error(`${label}不能为空`);
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) throw new Error(`${label}格式无效`);
+    return date.toISOString();
+  }
+
+  function setNvrResult(html, kind) {
+    const box = $("nvrResult");
+    const cls = kind === "ok" ? "alert-ok" : kind === "error" ? "alert-error" : "alert-info";
+    box.className = "alert " + cls;
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  }
+
+  function showNvrFallback(detail) {
+    const box = $("nvrFallback");
+    const text = $("nvrFallbackText");
+    if (detail) {
+      // 后端任务错误里已附手动兜底说明；这里只保留首段错误原因，避免重复整段兜底文案。
+      const reason = String(detail).replace(/如需继续分析[\s\S]*$/, "").trim();
+      text.innerHTML = `拉取失败：<strong>${esc(reason || detail)}</strong><br>${esc(NVR_FALLBACK_TEXT)}`;
+    } else {
+      text.textContent = NVR_FALLBACK_TEXT;
+    }
+    box.classList.remove("hidden");
+  }
+
+  function hideNvrFallback() {
+    $("nvrFallback").classList.add("hidden");
+    $("nvrFallbackText").textContent = NVR_FALLBACK_TEXT;
+  }
+
+  function resetNvrResults() {
+    state.nvrRecords = [];
+    state.nvrQuery = null;
+    $("nvrRecordsWrap").classList.add("hidden");
+    $("nvrRecordsBody").innerHTML = "";
+    $("nvrRecordsCount").textContent = "";
+    $("nvrResult").classList.add("hidden");
+    $("nvrResult").innerHTML = "";
+    hideNvrFallback();
+  }
+
+  function renderNvrRecords(data, channel) {
+    const records = Array.isArray(data.records) ? data.records : [];
+    state.nvrRecords = records;
+    state.nvrQuery = {
+      channelId: channel.channelId,
+      startIso: data.start,
+      endIso: data.end,
+    };
+    const wrap = $("nvrRecordsWrap");
+    const body = $("nvrRecordsBody");
+    const channelName = data.channel_name || channel.label || channel.channelId;
+    $("nvrRecordsCount").textContent =
+      `共 ${data.count ?? records.length} 段 · ${channelName}` +
+      ` · ${fmtIso(data.start)} ~ ${fmtIso(data.end)}`;
+    wrap.classList.remove("hidden");
+    if (!records.length) {
+      body.innerHTML = `<tr><td colspan="6" class="hint">该时间范围内未查询到 NVR 已保存录像。可调整起止时间后重试；也可从 MiBeeNvr 或客户端导出该时段文件后使用“导入本地视频”。</td></tr>`;
+      return;
+    }
+    body.innerHTML = records
+      .map((rec, index) => {
+        return `<tr>
+          <td>${index + 1}</td>
+          <td>${esc(rec.name || "-")}</td>
+          <td>${esc(fmtIso(rec.start_time))}</td>
+          <td>${esc(fmtIso(rec.end_time))}</td>
+          <td>${esc(fmtSeconds(rec.duration_sec))}</td>
+          <td><button class="btn btn-sm btn-primary" type="button" data-action="fetch-nvr" data-index="${index}">拉取并分析</button></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  async function queryNvrRecords() {
+    let channel;
+    let startIso;
+    let endIso;
+    try {
+      channel = selectedGbChannel();
+      startIso = nvrIsoFromInput("nvrStart", "开始时间");
+      endIso = nvrIsoFromInput("nvrEnd", "结束时间");
+      const startMs = Date.parse(startIso);
+      const endMs = Date.parse(endIso);
+      if (endMs <= startMs) throw new Error("结束时间必须晚于开始时间");
+      if (endMs - startMs > 7 * 24 * 3600 * 1000) {
+        throw new Error("查询时间范围不能超过 7 天");
+      }
+    } catch (err) {
+      setNvrResult(`查询参数错误：${esc(err.message)}`, "error");
+      toast(err.message, "error");
+      return;
+    }
+    const button = $("nvrQuery");
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = "查询中…";
+    hideNvrFallback();
+    setNvrResult(`正在查询 NVR 已保存录像：${esc(channel.label)}…`, "info");
+    try {
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/records` +
+          `?start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`
+      );
+      renderNvrRecords(data, channel);
+      if (!(data.records || []).length) {
+        setNvrResult(
+          `该时间范围内未查询到 NVR 录像：${esc(channel.label)}` +
+            `（${esc(fmtIso(data.start))} ~ ${esc(fmtIso(data.end))}）。` +
+            "可能设备未在该时段录像，请调整时间重试；也可从 MiBeeNvr 或客户端导出后使用“导入本地视频”。",
+          "info"
+        );
+      } else {
+        setNvrResult(
+          `查询成功：共 ${esc(data.count ?? data.records.length)} 段 NVR 录像（${esc(fmtIso(data.start))} ~ ${esc(fmtIso(data.end))}）。` +
+            "选择一段点击“拉取并分析”。",
+          "ok"
+        );
+      }
+    } catch (err) {
+      state.nvrRecords = [];
+      state.nvrQuery = null;
+      $("nvrRecordsWrap").classList.add("hidden");
+      $("nvrRecordsBody").innerHTML = "";
+      $("nvrRecordsCount").textContent = "";
+      setNvrResult(`查询 NVR 已保存录像失败：${esc(err.message)}`, "error");
+      showNvrFallback(err.message);
+      toast("查询 NVR 录像失败：" + err.message, "error");
+    } finally {
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+
+  async function fetchNvrRecord(index, button) {
+    const rec = (state.nvrRecords || [])[index];
+    if (!rec) {
+      toast("请先查询 NVR 录像并选择一段", "error");
+      return;
+    }
+    let channel;
+    let options;
+    let startIso;
+    let endIso;
+    let mode;
+    try {
+      channel = selectedGbChannel();
+      options = analysisOptions();
+      const recStart = Date.parse(rec.start_time);
+      const recEnd = Date.parse(rec.end_time);
+      if (!Number.isFinite(recStart) || !Number.isFinite(recEnd) || recEnd <= recStart) {
+        throw new Error("该录像片段时间无效，无法拉取");
+      }
+      let startMs = recStart;
+      let endMs = recEnd;
+      const q = state.nvrQuery;
+      if (q && q.channelId === channel.channelId) {
+        const qStart = Date.parse(q.startIso);
+        const qEnd = Date.parse(q.endIso);
+        const interStart = Math.max(recStart, qStart);
+        const interEnd = Math.min(recEnd, qEnd);
+        if (Number.isFinite(interStart) && Number.isFinite(interEnd) && interEnd > interStart) {
+          startMs = interStart;
+          endMs = interEnd;
+        }
+      }
+      startIso = new Date(startMs).toISOString();
+      endIso = new Date(endMs).toISOString();
+      mode = $("nvrMode").value;
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    if (button) button.disabled = true;
+    const modeLabel = mode === "download" ? "下载" : "回放";
+    hideNvrFallback();
+    setNvrResult(
+      `正在提交 NVR 历史录像拉取任务：${esc(channel.label)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}，${esc(modeLabel)}）…`,
+      "info"
+    );
+    try {
+      const payload = Object.assign({}, options, {
+        start: startIso,
+        end: endIso,
+        mode: mode,
+        auto_analyze: $("nvrAutoAnalyze").checked,
+      });
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/records/fetch`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      toast("NVR 历史录像拉取任务已提交", "ok");
+      setNvrResult(
+        `已提交 NVR 历史录像${esc(modeLabel)}任务：${esc(channel.label)}。单路拉取结束后会自动下载导入并进入现有人形检测流水线，进度见下方“任务状态与结果”。` +
+          "若设备侧 0 帧/BYE 或超时，会自动停止拉取并给出明确错误与手动兜底。",
+        "info"
+      );
+      watchTask(data.task_id, `NVR 历史录像：${channel.label}`, (task) => {
+        loadVideos();
+        loadTasks();
+        loadHealth();
+        loadGbRecords();
+        if (task.status === "succeeded") {
+          const result = task.result || {};
+          const videos = result.videos || [];
+          const errors = result.errors || [];
+          const first = videos.find((item) => item.analysis_id) || videos[0] || {};
+          let detail = `NVR 历史录像${modeLabel}完成：生成 ${videos.length} 个视频片段`;
+          if (result.fetch_clamped) {
+            detail += `（请求范围超过单次上限，实际拉取 ${fmtIso(result.fetch_start)} ~ ${fmtIso(result.fetch_end)}）`;
+          }
+          if (errors.length) {
+            detail += `；失败 ${errors.length} 项（${errors[0].message || "未知错误"}）`;
+          }
+          if (first.analysis_id && first.video_id) {
+            setNvrResult(
+              `${esc(detail)}。已展示视频 #${esc(first.video_id)} 的检测结果。`,
+              errors.length ? "error" : "ok"
+            );
+            toast("NVR 历史录像拉取与人形分析完成", "ok");
+            loadResults(first.video_id, $("onlyPerson").checked);
+          } else if (first.video_id) {
+            setNvrResult(
+              `${esc(detail)}。视频 #${esc(first.video_id)} 已导入（未自动分析），可在视频列表点击“分析”。`,
+              errors.length ? "error" : "ok"
+            );
+            toast("NVR 历史录像已拉取并导入", "ok");
+          } else {
+            setNvrResult(esc(detail), "ok");
+          }
+        } else {
+          const message = task.error || task.message || "未知错误";
+          const shown = message.startsWith("NVR 历史录像")
+            ? message
+            : `NVR 历史录像${modeLabel}失败：${message}`;
+          setNvrResult(esc(shown), "error");
+          showNvrFallback(message);
+          toast("NVR 历史录像拉取失败：" + message, "error");
+        }
+      });
+    } catch (err) {
+      setNvrResult(`提交 NVR 历史录像拉取失败：${esc(err.message)}`, "error");
+      showNvrFallback(err.message);
+      toast("提交 NVR 历史录像拉取失败：" + err.message, "error");
+    } finally {
+      if (button) button.disabled = false;
     }
   }
 
@@ -947,10 +1239,15 @@
             analysis: "视频分析",
             gb28181_capture: "国标录制取流",
             gb28181_import: "国标录像下载导入",
+            gb28181_history: "NVR 已保存录像拉取",
           }[task.type] || task.type || "任务";
           const timeText = fmtIso(task.finished_at || task.started_at || task.created_at);
           let extra = "";
-          if (task.type === "gb28181_capture" || task.type === "gb28181_import") {
+          if (
+            task.type === "gb28181_capture" ||
+            task.type === "gb28181_import" ||
+            task.type === "gb28181_history"
+          ) {
             const result = task.result || {};
             if (Array.isArray(result.videos) && result.videos.length) {
               extra = " · 视频 " + result.videos.map((v) => "#" + v.video_id).join(" ");
@@ -1107,8 +1404,26 @@
     $("refreshTasks").addEventListener("click", loadTasks);
     $("refreshGbStatus").addEventListener("click", refreshGbStatus);
     $("loadGbChannels").addEventListener("click", loadGbChannels);
-    $("gbChannel").addEventListener("change", loadGbRecords);
+    $("gbChannel").addEventListener("change", () => {
+      resetNvrResults();
+      loadGbRecords();
+    });
     $("gbRefreshRecords").addEventListener("click", loadGbRecords);
+    $("nvrQuery").addEventListener("click", queryNvrRecords);
+    $("nvrUseLast24h").addEventListener("click", () => {
+      resetNvrRange();
+      toast("已重置为近 24 小时", "ok");
+    });
+    $("nvrGoImport").addEventListener("click", () => {
+      $("localImportCard").scrollIntoView({ behavior: "smooth", block: "start" });
+      $("uploadFile").focus();
+      toast("请在上方“导入本地视频”上传或填写本地路径，并勾选“导入后自动分析”", "ok");
+    });
+    $("nvrRecordsBody").addEventListener("click", (event) => {
+      const button = event.target.closest('button[data-action="fetch-nvr"]');
+      if (!button) return;
+      fetchNvrRecord(Number(button.dataset.index), button);
+    });
     $("gbCapture").addEventListener("click", startGbCapture);
     $("gbInvite").addEventListener("click", manualGbInvite);
     $("gbBye").addEventListener("click", manualGbBye);
@@ -1163,6 +1478,7 @@
 
   document.addEventListener("DOMContentLoaded", async () => {
     bindEvents();
+    initNvrHistoryDefaults();
     try {
       await loadConfig();
     } catch (err) {

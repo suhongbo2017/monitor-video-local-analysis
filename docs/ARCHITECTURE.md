@@ -6,7 +6,8 @@
 只保留两条视频来源：
 
 1. 本地视频上传 / 受控本地路径导入 + 本地人形检测；
-2. GB28181 国标：VPS 上 MiBeeNvr API 单路取流 → 临时录制 → BYE → 录制列表 → 下载 → 登记视频 → 本地人形检测。
+2. GB28181 国标：VPS 上 MiBeeNvr API 单路取流 → 临时录制 → BYE → 录制列表 → 下载 → 登记视频 → 本地人形检测；
+3. NVR 已保存录像：按通道 + 起止时间查询设备侧 `RecordInfo` → 单路回放/下载拉取 → 等待新录制落盘 → 下载 → 登记视频（`source_ref.origin=nvr_history`）→ 同一人形检测流水线；设备 0 帧/BYE/超时则停止拉取并返回明确错误与手动兜底。
 
 ```text
 Browser (no CDN, vanilla JS)
@@ -27,6 +28,8 @@ FastAPI (app/main.py)
              ├─ GET  /api/gb28181/devices、/devices/{id}/channels
              ├─ GET/PUT /api/cameras/{camera_id}（读取/恢复 recording_enabled）
              ├─ POST /api/gb28181/channels/{id}/invite、/bye
+             ├─ GET  /api/gb28181/channels/{id}/records?start=&end=（设备 RecordInfo 查询）
+             ├─ POST|GET|DELETE /api/gb28181/channels/{id}/playback|download（单路历史拉取/状态/停止）
              ├─ GET  /api/recordings?camera_id=gb-<channel>&limit=N
              └─ GET  /api/recordings/{id}/download（流式写入 data/videos/gb_*.mp4）
                          │
@@ -44,9 +47,9 @@ FastAPI (app/main.py)
 | 模块 | 职责 |
 | --- | --- |
 | `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径与范围校验，`gb28181_configured` / `missing_gb28181_env()`；用户名与密码不参与 `repr` |
-| `app/mibeenvr.py` | MiBeeNvr HTTP 客户端：Basic Auth、超时/错误映射、响应归一化、ID 校验、录制文件流式下载；异常不含凭据 |
+| `app/mibeenvr.py` | MiBeeNvr HTTP 客户端：Basic Auth、超时/错误映射、响应归一化、ID 校验、录制文件流式下载、NVR 历史录像索引/回放下载开始/状态/停止；异常不含凭据 |
 | `app/main.py` | `create_app()` 工厂、lifespan 启动恢复/关闭客户端、全部 API 路由、响应序列化、错误映射、媒体/静态文件 |
-| `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 落盘轮询 + 下载导入 + 分析）、`run_gb_import`（已有录制下载导入） |
+| `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 落盘轮询 + 下载导入 + 分析）、`run_gb_import`（已有录制下载导入）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + 分析） |
 | `app/db.py` | SQLite schema 与数据访问：videos、tasks、analyses、frames、detections；WAL + 每操作独立连接；启动恢复中断任务 |
 | `app/videos.py` | 上传/本地导入副本管理、托管文件登记、元数据与缩略图、失败清理（GB 下载复用登记能力） |
 | `app/media.py` | 定位 ffmpeg（`FFMPEG_BINARY` > `imageio-ffmpeg` > PATH）；`ffmpeg -i` 探测时长/分辨率/旋转；缩略图；按 fps 抽帧；中文错误 |
@@ -55,9 +58,9 @@ FastAPI (app/main.py)
 | `app/redact.py` | URL / Bearer / Authorization 头 / 密钥替换与 stderr 尾部提取 |
 | `app/security.py` | 上传文件名净化、扩展名白名单、本地导入根目录约束、`/media` 路径解析与目录穿越/符号链接越界防护 |
 | `app/timeutil.py` | `utc_now()` 统一 UTC ISO 时间 |
-| `app/static/` | 中文单页界面（无外部 CDN）：本地导入、GB28181 单路取流/录制、视频列表、检测结果、任务状态 |
+| `app/static/` | 中文单页界面（无外部 CDN）：本地导入、GB28181 单路取流/录制、NVR 已保存录像查询/拉取、视频列表、检测结果、任务状态 |
 | `scripts/download_model.py` | 独立下载/校验 YOLO11n ONNX 模型 |
-| `tests/` | pytest：配置、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入全流程与失败分支、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke |
+| `tests/` | pytest：配置、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke |
 
 ## 3. 数据表（SQLite `data/app.db`）
 
@@ -65,8 +68,8 @@ FastAPI (app/main.py)
 
 | 表 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `videos` | `id`, `original_name`, `stored_path`（相对 data）, `source`（`upload`/`local_path`/`gb28181`）, `source_ref`（JSON）, `size_bytes`, `duration_sec`, `width`, `height`, `thumbnail_path`, `status`（`imported`/`analyzing`/`analyzed`/`failed`）, `imported_at` | 视频元数据与托管文件位置；`source_ref` 本地导入保存相对路径，GB28181 保存 device_id/channel_id/channel_name/recording_id/录制的 started_at/ended_at/duration/file_size，不保存任何账号密码 |
-| `tasks` | `id`（UUID hex）, `type`（`analysis`/`gb28181_capture`/`gb28181_import`）, `status`（`queued`/`running`/`succeeded`/`failed`）, `progress` 0–100, `message`, `video_id`, `params_json`, `result_json`, `error`, 时间戳 | 后台任务状态与参数/结果；GB 任务 `result` 含 `channel_id/channel_name/device_id/camera_id/duration_sec/recordings_found/videos[]/errors[]`，不含凭据 |
+| `videos` | `id`, `original_name`, `stored_path`（相对 data）, `source`（`upload`/`local_path`/`gb28181`）, `source_ref`（JSON）, `size_bytes`, `duration_sec`, `width`, `height`, `thumbnail_path`, `status`（`imported`/`analyzing`/`analyzed`/`failed`）, `imported_at` | 视频元数据与托管文件位置；`source_ref` 本地导入保存相对路径，GB28181 保存 device_id/channel_id/channel_name/recording_id/录制的 started_at/ended_at/duration/file_size；NVR 历史录像额外带 `origin=nvr_history`/`fetch_mode`/`fetch_start`/`fetch_end`/`fetch_clamped`/`frames_seen`，不保存任何账号密码 |
+| `tasks` | `id`（UUID hex）, `type`（`analysis`/`gb28181_capture`/`gb28181_import`/`gb28181_history`）, `status`（`queued`/`running`/`succeeded`/`failed`）, `progress` 0–100, `message`, `video_id`, `params_json`, `result_json`, `error`, 时间戳 | 后台任务状态与参数/结果；GB 任务 `result` 含 `channel_id/channel_name/device_id/camera_id/duration_sec/recordings_found/videos[]/errors[]`，历史任务含 `mode/requested_start/requested_end/fetch_start/fetch_end/fetch_clamped/frames_seen`，不含凭据 |
 | `analyses` | `id`, `video_id`, `task_id`, `status`, `frame_fps`, `confidence_threshold`, `iou_threshold`, `input_size`, `max_frames`, `model_name`, `frames_total`, `frames_with_person`, `total_detections`, `max_persons`, `first_seen_sec`, `last_seen_sec`, `max_persons_sec`, `avg_inference_ms`, `total_elapsed_ms`, `error`, 时间戳 | 每次分析的配置与摘要；一个视频可多次分析，最新者用于详情/结果页 |
 | `frames` | `id`, `analysis_id`, `video_id`, `frame_index`, `timestamp_sec`, `image_path`, `annotated_path`, `width`, `height`, `person_count`, `inference_ms` | 抽帧记录、原帧/标注图相对路径；`frame_index` 从 0 开始，时间 = `frame_index / frame_fps` |
 | `detections` | `id`, `frame_id`, `analysis_id`, `video_id`, `class_id`（恒 0）, `class_name`（`person`）, `confidence`, `x1`, `y1`, `x2`, `y2`, `timestamp_sec` | 检测框（原图像素坐标） |
@@ -98,13 +101,15 @@ FastAPI (app/main.py)
 | POST | `/api/videos/{video_id}/analyze` | JSON：`frame_fps` / `frame_interval_seconds`（二选一）、`confidence_threshold`、`iou_threshold`、`max_frames`、`input_size`；返回 202 `{task, task_id, status}`；未知视频 404、参数非法 400 |
 | GET | `/api/videos/{video_id}/results` | `analysis_id`（可选，默认最新）、`only_with_person`；返回 `{video, analysis, frames[], counts}`；尚未分析 404 |
 | GET | `/api/videos/{video_id}/export` | `format=json|csv`、`analysis_id`、`only_with_person`；附件下载 |
-| GET | `/api/tasks` | `limit`、`type=analysis|gb28181_capture|gb28181_import` |
+| GET | `/api/tasks` | `limit`、`type=analysis|gb28181_capture|gb28181_import|gb28181_history` |
 | GET | `/api/tasks/{task_id}` | 任务状态/进度/消息/结果/错误 |
-| GET | `/api/gb28181/status` | 恒 200：`{configured, base_url, default_record_seconds, max_record_seconds, recording_wait_sec, timeout_sec, missing[], message}`；**绝不返回用户名/密码** |
+| GET | `/api/gb28181/status` | 恒 200：`{configured, base_url, default_record_seconds, max_record_seconds, recording_wait_sec, timeout_sec, history_timeout_sec, history_max_fetch_sec, missing[], message}`；**绝不返回用户名/密码** |
 | GET | `/api/gb28181/channels` | 读取 MiBeeNvr 设备与通道：`{configured, devices[], channels[], count}`；未配置 503、上游错误 502 |
 | POST | `/api/gb28181/channels/{channel_id}/invite` | 手动单路 INVITE：`{status, device_id, channel_id}`；上游错误 502 |
 | POST | `/api/gb28181/channels/{channel_id}/bye` | 手动 BYE：`{status, channel_id}`；上游错误 502 |
 | GET | `/api/gb28181/channels/{channel_id}/recordings` | `limit`(1–100，默认 20)；返回该通道录制列表（不含服务器文件路径） |
+| GET | `/api/gb28181/channels/{channel_id}/records` | `start`/`end` 为带时区 RFC3339（跨度 ≤7 天）；返回设备侧录像索引 `{channel_id, channel_name, start, end, count, records[{name,start_time,end_time,duration_sec}]}`；无录像 200/count=0 |
+| POST | `/api/gb28181/channels/{channel_id}/records/fetch` | JSON `{start, end, mode=playback|download, auto_analyze=true, ...分析选项}`；返回 202 任务 `gb28181_history`；后端按 `MIBEENVR_HISTORY_MAX_FETCH_SEC` 截断窗口，单路拉取/状态轮询/超时停止/等待落盘/下载/导入/分析 |
 | POST | `/api/gb28181/channels/{channel_id}/capture` | JSON `{duration_sec?, auto_analyze=true, ...分析选项}`；返回 202 任务 `gb28181_capture`；后台完成录制 → BYE → 下载 → 导入 → 分析 |
 | POST | `/api/gb28181/channels/{channel_id}/recordings/{recording_id}/import` | JSON `{auto_analyze=true, ...分析选项}`；返回 202 任务 `gb28181_import`；下载已有录制片段并导入/分析 |
 | GET | `/media/{rel_path}` | 受控媒体文件服务（安全解析，见第 4 节） |
@@ -125,3 +130,13 @@ FastAPI (app/main.py)
 10. 任务结果返回视频 ID、分析 ID、检测摘要与错误列表；失败分支保留中文可读错误，不泄露凭据。
 
 手动兜底：MiBeeNvr API 不可用时，可从 MiBeeNvr 下载录像文件，再通过本应用“导入本地视频”上传并分析；录制列表也可用 `GET .../recordings` 查询并调用 `import` 单独下载导入。
+
+## 7. NVR 已保存录像流程（`gb28181_history`）
+
+1. `GET /api/gb28181/channels/{id}/records?start=&end=` 校验 RFC3339/时区/范围（≤7 天）并调用 MiBeeNvr 设备侧 RecordInfo 查询（只读），归一化 `name/start_time/end_time/duration_sec`（不回传设备侧 `file_path`）。
+2. `POST /api/gb28181/channels/{id}/records/fetch` 校验参数、`mode`（playback/download），按 `MIBEENVR_HISTORY_MAX_FETCH_SEC` 从 start 截断窗口；创建 `gb28181_history` 后台任务。
+3. 后台任务读取通道/摄像头，记录拉取前录制 ID 基线；`POST /api/gb28181/channels/{id}/playback|download` 启动单路拉取。
+4. 按 `MIBEENVR_POLL_INTERVAL_SEC` 轮询 `GET .../playback|download` 的 `active/frames`，最长 `MIBEENVR_HISTORY_TIMEOUT_SEC`；超时/状态异常仍在活动时 `DELETE .../playback|download` 清理；0 帧结束或超时立即失败并返回中文错误 + 手动兜底提示（提示从 MiBeeNvr/客户端导出后本地导入）。
+5. 观测到帧且会话结束后，等待新录制 ID 落盘（`MIBEENVR_RECORDING_WAIT_SEC`）；未发现新可下载片段则失败。
+6. 复用 `_process_gb_recordings` 下载、登记（`source=gb28181`，`source_ref.origin=nvr_history`）、按需调用 `_execute_analysis`；结果写入任务 `result`。
+7. 当前 VPS 实测：设备侧 playback/download 在 30 秒内 0 帧后被 MiBeeNvr 回收/BYE，无新录制；因此真实拉取走失败分支并展示手动兜底，设备恢复后同一流程自动成功。

@@ -218,6 +218,13 @@ async function main() {
         if (gbConfiguredVisible && optionCount < 2 && !gbHint.includes("失败") && !gbHint.includes("0 个通道")) {
           return null;
         }
+        const nvrBlock = document.getElementById("nvrHistoryBlock");
+        const nvrStart = document.getElementById("nvrStart");
+        const nvrEnd = document.getElementById("nvrEnd");
+        const nvrQuery = document.getElementById("nvrQuery");
+        const nvrMode = document.getElementById("nvrMode");
+        const nvrFallback = document.getElementById("nvrFallback");
+        if (!nvrBlock || !nvrStart || !nvrEnd || !nvrQuery || !nvrMode || !nvrFallback) return null;
         if (analyzedId) {
           const card = cards.find((item) => item.dataset.videoId === analyzedId);
           if (!card || !resultsVisible || !title.includes(analyzedName) || frameCards === 0) return null;
@@ -235,6 +242,18 @@ async function main() {
           gbChannelSample: gbChannel && gbChannel.options.length ? gbChannel.options[0].textContent : "",
           gbChannelsHint: gbHint,
           gbText: normalize(gbCard?.innerText).slice(0, 240),
+          nvrBlockVisible: Boolean(nvrBlock && nvrBlock.offsetParent !== null),
+          nvrStartValue: nvrStart?.value || "",
+          nvrEndValue: nvrEnd?.value || "",
+          nvrRangeHours: (() => {
+            const start = Date.parse(nvrStart?.value || "");
+            const end = Date.parse(nvrEnd?.value || "");
+            return Number.isFinite(start) && Number.isFinite(end) ? (end - start) / 3600000 : null;
+          })(),
+          nvrModeValue: nvrMode?.value || "",
+          nvrFallbackText: normalize(nvrFallback?.textContent),
+          nvrFallbackGoImport: Boolean(document.getElementById("nvrGoImport")),
+          nvrRecordsVisible: Boolean(!document.getElementById("nvrRecordsWrap")?.classList.contains("hidden")),
         };
       })()`);
       return raw || null;
@@ -251,6 +270,24 @@ async function main() {
       snapshot.gbChannelOptions >= (snapshot.gbConfiguredVisible ? 2 : 1),
       `GB28181 通道下拉框选项数量异常：${snapshot.gbChannelOptions}（${snapshot.gbChannelsHint}）`
     );
+    if (snapshot.gbConfiguredVisible) {
+      assert(snapshot.nvrBlockVisible, "NVR 已保存录像区块不可见");
+      assert(
+        snapshot.nvrRangeHours !== null && snapshot.nvrRangeHours > 23.9 && snapshot.nvrRangeHours < 24.1,
+        `NVR 默认查询范围应约为近 24 小时，实际 ${snapshot.nvrRangeHours}`
+      );
+      assert(
+        snapshot.nvrModeValue === "playback" || snapshot.nvrModeValue === "download",
+        `NVR 拉取方式默认值异常：${snapshot.nvrModeValue}`
+      );
+      assert(
+        snapshot.nvrFallbackText.includes("MiBeeNvr") &&
+          snapshot.nvrFallbackText.includes("客户端") &&
+          snapshot.nvrFallbackText.includes("导入本地视频"),
+        `NVR 手动兜底说明不完整：${snapshot.nvrFallbackText}`
+      );
+      assert(snapshot.nvrFallbackGoImport, "NVR 兜底入口按钮缺失");
+    }
     if (analyzedVideo) {
       assert(snapshot.resultsVisible, "检测结果区域不可见（应自动展示）");
       assert(snapshot.title.includes(analyzedName), `检测结果标题错误：${snapshot.title}`);
@@ -270,6 +307,45 @@ async function main() {
     assert(Boolean(markerAlive), "等待自动轮询期间页面发生了整页刷新");
     assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
     assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
+
+    // NVR 已保存录像查询交互（配置了 MiBeeNvr 时执行；只读查询，不触发拉取）
+    let nvrQueryResult = null;
+    if (snapshot.gbConfiguredVisible) {
+      await evaluate(`document.getElementById("nvrQuery").click();`);
+      nvrQueryResult = await waitFor(async () => {
+        const raw = await evaluate(`(() => {
+          const btn = document.getElementById("nvrQuery");
+          if (!btn || btn.disabled) return null;
+          const wrap = document.getElementById("nvrRecordsWrap");
+          const result = document.getElementById("nvrResult");
+          const rows = document.querySelectorAll("#nvrRecordsBody tr").length;
+          const text = (result?.textContent || "").replace(/\\s+/g, " ").trim();
+          const cls = result?.className || "";
+          if (!text || cls.includes("hidden")) return null;
+          return {
+            recordsVisible: Boolean(wrap && !wrap.classList.contains("hidden")),
+            rows,
+            text,
+            cls,
+            fallbackVisible: Boolean(document.getElementById("nvrFallback") && !document.getElementById("nvrFallback").classList.contains("hidden")),
+          };
+        })()`);
+        if (!raw) return null;
+        if (raw.recordsVisible || raw.cls.includes("alert-error")) return raw;
+        return null;
+      }, 20000, "NVR 已保存录像查询");
+      assert(
+        nvrQueryResult.recordsVisible ||
+          nvrQueryResult.cls.includes("alert-error"),
+        `NVR 查询未展示结果或错误：${JSON.stringify(nvrQueryResult)}`
+      );
+      assert(
+        nvrQueryResult.recordsVisible
+          ? nvrQueryResult.rows > 0
+          : nvrQueryResult.text.includes("查询 NVR 已保存录像失败") && nvrQueryResult.fallbackVisible,
+        `NVR 查询结果异常：${JSON.stringify(nvrQueryResult)}`
+      );
+    }
 
     // 静态资源版本与缓存头
     assert(appScriptUrl.includes("/static/app.js?v="), `app.js 未带缓存破坏版本号：${appScriptUrl}`);
@@ -303,6 +379,10 @@ async function main() {
       gbChannelSample: snapshot.gbChannelSample,
       gbChannelsHint: snapshot.gbChannelsHint,
       gbText: snapshot.gbText,
+      nvrStartValue: snapshot.nvrStartValue,
+      nvrEndValue: snapshot.nvrEndValue,
+      nvrRangeHours: snapshot.nvrRangeHours,
+      nvrQueryResult,
       appScriptUrl,
       appCacheControl,
       indexCacheControl,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -48,6 +49,36 @@ def validate_identifier(value: Any, label: str = "ID") -> str:
     text = str(value or "").strip()
     if not text or not _IDENTIFIER_RE.match(text):
         raise ValueError(f"{label} 格式非法")
+    return text
+
+
+def parse_rfc3339(value: Any, label: str = "时间") -> datetime:
+    """解析带时区的 RFC3339 时间并转换为 UTC。"""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{label}不能为空")
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label}必须是 RFC3339 格式（带时区，例如 2026-12-28T03:00:00Z）"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise ValueError(
+            f"{label}必须包含时区（RFC3339），例如 2026-12-28T03:00:00Z 或 +08:00"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def format_rfc3339(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_fetch_mode(mode: Any) -> str:
+    text = str(mode or "playback").strip().lower()
+    if text not in {"playback", "download"}:
+        raise ValueError("拉取方式仅支持 playback（回放）或 download（下载）")
     return text
 
 
@@ -103,6 +134,46 @@ def _normalize_recording(raw: dict[str, Any]) -> dict[str, Any]:
         "file_size": _safe_int(raw.get("file_size", raw.get("FileSize"))),
         "format": str(raw.get("format") or raw.get("Format") or ""),
         "merge_status": str(raw.get("merge_status") or raw.get("MergeStatus") or ""),
+    }
+
+
+def _normalize_device_record(raw: dict[str, Any]) -> dict[str, Any]:
+    name = str(raw.get("name") or raw.get("Name") or "").strip()
+    start_raw = str(raw.get("start_time") or raw.get("StartTime") or "").strip()
+    end_raw = str(raw.get("end_time") or raw.get("EndTime") or "").strip()
+    duration = 0.0
+    try:
+        start_dt = parse_rfc3339(start_raw, "开始时间")
+        end_dt = parse_rfc3339(end_raw, "结束时间")
+        if end_dt > start_dt:
+            duration = round((end_dt - start_dt).total_seconds(), 3)
+    except ValueError:
+        pass
+    # 不回传设备侧 file_path（可能暴露 VPS 本地目录结构）
+    return {
+        "name": name,
+        "start_time": start_raw,
+        "end_time": end_raw,
+        "duration_sec": duration,
+    }
+
+
+def _normalize_fetch_status(
+    raw: dict[str, Any], *, channel_id: str, mode: str
+) -> dict[str, Any]:
+    return {
+        "active": bool(raw.get("active")),
+        "kind": str(raw.get("kind") or mode),
+        "channel_id": str(raw.get("channel_id") or channel_id),
+        "device_id": str(raw.get("device_id") or ""),
+        "camera_id": str(raw.get("camera_id") or ""),
+        "start": str(raw.get("start") or ""),
+        "end": str(raw.get("end") or ""),
+        "frames": _safe_int(raw.get("frames"), 0),
+        "last_pts_ticks": _safe_int(raw.get("last_pts_ticks"), 0),
+        "started_at": str(raw.get("started_at") or ""),
+        "paused": bool(raw.get("paused")),
+        "scale": _safe_float(raw.get("scale"), 0.0),
     }
 
 
@@ -314,6 +385,97 @@ class MiBeeNvrClient:
             json={"recording_enabled": bool(enabled)},
         )
         return data if isinstance(data, dict) else {}
+
+    # ---------------- NVR 已保存录像（设备 RecordInfo + 回放/下载拉取） ----------------
+
+    def list_channel_records(
+        self, channel_id: str, start: Any, end: Any
+    ) -> list[dict[str, Any]]:
+        """查询设备侧（NVR）在指定时间范围内的已保存录像索引。"""
+        channel = validate_identifier(channel_id, "通道 ID")
+        start_dt = parse_rfc3339(start, "开始时间")
+        end_dt = parse_rfc3339(end, "结束时间")
+        if end_dt <= start_dt:
+            raise ValueError("结束时间必须晚于开始时间")
+        if end_dt - start_dt > timedelta(days=7):
+            raise ValueError("查询时间范围不能超过 7 天")
+        data = self._get_json(
+            f"/api/gb28181/channels/{quote(channel, safe='')}/records",
+            params={
+                "start": format_rfc3339(start_dt),
+                "end": format_rfc3339(end_dt),
+            },
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+            raise MiBeeNvrError("MiBeeNvr 历史录像查询响应格式异常")
+        return [
+            _normalize_device_record(raw)
+            for raw in data["records"]
+            if isinstance(raw, dict)
+        ]
+
+    def start_channel_fetch(
+        self,
+        channel_id: str,
+        start: Any,
+        end: Any,
+        *,
+        mode: str = "playback",
+    ) -> dict[str, Any]:
+        """启动设备侧历史录像拉取（playback 回放/下载或 download 文件级下载）。"""
+        channel = validate_identifier(channel_id, "通道 ID")
+        fetch_mode = validate_fetch_mode(mode)
+        start_dt = parse_rfc3339(start, "开始时间")
+        end_dt = parse_rfc3339(end, "结束时间")
+        if end_dt <= start_dt:
+            raise ValueError("结束时间必须晚于开始时间")
+        limit = timedelta(hours=24) if fetch_mode == "playback" else timedelta(days=7)
+        if end_dt - start_dt > limit:
+            label = "24 小时" if fetch_mode == "playback" else "7 天"
+            raise ValueError(f"单次 {fetch_mode} 拉取时间范围不能超过 {label}")
+        data = self._get_json(
+            f"/api/gb28181/channels/{quote(channel, safe='')}/{fetch_mode}",
+            method="POST",
+            json={
+                "start": format_rfc3339(start_dt),
+                "end": format_rfc3339(end_dt),
+            },
+        )
+        if not isinstance(data, dict):
+            raise MiBeeNvrError("MiBeeNvr 历史录像拉取响应格式异常")
+        return {
+            "status": str(data.get("status") or f"{fetch_mode}_started"),
+            "channel_id": str(data.get("channel_id") or channel),
+            "mode": fetch_mode,
+        }
+
+    def get_channel_fetch_status(
+        self, channel_id: str, *, mode: str = "playback"
+    ) -> dict[str, Any]:
+        channel = validate_identifier(channel_id, "通道 ID")
+        fetch_mode = validate_fetch_mode(mode)
+        data = self._get_json(
+            f"/api/gb28181/channels/{quote(channel, safe='')}/{fetch_mode}"
+        )
+        if not isinstance(data, dict):
+            raise MiBeeNvrError("MiBeeNvr 历史录像拉取状态响应格式异常")
+        return _normalize_fetch_status(data, channel_id=channel, mode=fetch_mode)
+
+    def stop_channel_fetch(
+        self, channel_id: str, *, mode: str = "playback"
+    ) -> dict[str, Any]:
+        channel = validate_identifier(channel_id, "通道 ID")
+        fetch_mode = validate_fetch_mode(mode)
+        data = self._get_json(
+            f"/api/gb28181/channels/{quote(channel, safe='')}/{fetch_mode}",
+            method="DELETE",
+        )
+        if not isinstance(data, dict):
+            return {"status": "playback_stopped", "channel_id": channel}
+        return {
+            "status": str(data.get("status") or "playback_stopped"),
+            "channel_id": str(data.get("channel_id") or channel),
+        }
 
     # ---------------- 录制列表 / 下载 ----------------
 

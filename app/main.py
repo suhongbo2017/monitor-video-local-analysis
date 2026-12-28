@@ -1,4 +1,4 @@
-"""FastAPI 应用：本地视频导入、GB28181 国标取流/录制、分析任务、结果导出与中文 Web 页面。"""
+"""FastAPI 应用：本地视频导入、GB28181 国标取流/录制、NVR 历史录像拉取、分析任务、结果导出与中文 Web 页面。"""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ from .mibeenvr import (
     MiBeeNvrClient,
     MiBeeNvrError,
     MiBeeNvrNotConfiguredError,
+    format_rfc3339,
+    parse_rfc3339,
     validate_identifier,
 )
 from .pipeline import VideoPipeline
@@ -34,6 +36,7 @@ from .redact import redact_text
 from .schemas import (
     AnalyzeRequest,
     GbCaptureRequest,
+    GbHistoryFetchRequest,
     GbImportRequest,
     LocalImportRequest,
     dump_model,
@@ -227,7 +230,7 @@ def create_app(
 
     app = FastAPI(
         title="监控视频分析",
-        description="本地视频导入、GB28181 国标取流/录制、下载导入与人形检测",
+        description="本地视频导入、GB28181 国标取流/录制、NVR 已保存录像拉取导入与人形检测",
         version=__version__,
         lifespan=lifespan,
     )
@@ -262,6 +265,8 @@ def create_app(
             "max_record_seconds": settings.mibeenvr_max_record_seconds,
             "recording_wait_sec": settings.mibeenvr_recording_wait_sec,
             "timeout_sec": settings.mibeenvr_timeout_sec,
+            "history_timeout_sec": settings.mibeenvr_history_timeout_sec,
+            "history_max_fetch_sec": settings.mibeenvr_history_max_fetch_sec,
             "missing": missing,
             "message": None
             if configured
@@ -721,10 +726,11 @@ def create_app(
             "analysis",
             "gb28181_capture",
             "gb28181_import",
+            "gb28181_history",
         }:
             raise HTTPException(
                 status_code=400,
-                detail="type 仅支持 analysis、gb28181_capture 或 gb28181_import",
+                detail="type 仅支持 analysis、gb28181_capture、gb28181_import 或 gb28181_history",
             )
         return {"items": [_task_public(t) for t in db.list_tasks(limit, type)]}
 
@@ -820,6 +826,58 @@ def create_app(
         try:
             payload = dump_model(req) if req is not None else {}
             task = pipeline.submit_gb_capture(payload, channel_id=channel_id)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        public = _task_public(task)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task": public,
+                "task_id": task["id"],
+                "status": task["status"],
+            },
+        )
+
+    @app.get("/api/gb28181/channels/{channel_id}/records")
+    def gb28181_channel_records(
+        channel_id: str,
+        start: str = Query(""),
+        end: str = Query(""),
+    ) -> dict[str, Any]:
+        try:
+            channel = validate_identifier(channel_id, "通道 ID")
+            start_dt = parse_rfc3339(start, "开始时间")
+            end_dt = parse_rfc3339(end, "结束时间")
+            if end_dt <= start_dt:
+                raise ValueError("结束时间必须晚于开始时间")
+            if (end_dt - start_dt).total_seconds() > 7 * 24 * 3600:
+                raise ValueError("查询时间范围不能超过 7 天")
+            info = mibee_client.get_channel(channel)
+            records = mibee_client.list_channel_records(
+                channel, format_rfc3339(start_dt), format_rfc3339(end_dt)
+            )
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        return {
+            "channel_id": channel,
+            "channel_name": (info or {}).get("name") or "",
+            "start": format_rfc3339(start_dt),
+            "end": format_rfc3339(end_dt),
+            "count": len(records),
+            "records": records,
+        }
+
+    @app.post(
+        "/api/gb28181/channels/{channel_id}/records/fetch",
+        status_code=202,
+    )
+    def gb28181_fetch_history(
+        channel_id: str,
+        req: GbHistoryFetchRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        try:
+            payload = dump_model(req) if req is not None else {}
+            task = pipeline.submit_gb_history(payload, channel_id=channel_id)
         except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
             raise_gb_error(exc)
         public = _task_public(task)

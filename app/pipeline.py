@@ -7,6 +7,7 @@ import math
 import re
 import shutil
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -20,6 +21,9 @@ from .media import extract_frames, resolve_ffmpeg
 from .mibeenvr import (
     MiBeeNvrClient,
     MiBeeNvrNotConfiguredError,
+    format_rfc3339,
+    parse_rfc3339,
+    validate_fetch_mode,
     validate_identifier,
 )
 from .redact import redact_text
@@ -43,6 +47,13 @@ class AnalysisError(PipelineError):
 
 class Gb28181Error(PipelineError):
     """GB28181 取流/录制/下载导入失败。"""
+
+
+_HISTORY_FALLBACK_HINT = (
+    "如需继续分析，请在 MiBeeNvr 管理界面或客户端导出该时段录像文件，"
+    "再通过页面“导入本地视频”上传/填写本地路径（或调用 /api/videos/upload、"
+    "/api/videos/import-local）并勾选自动分析。"
+)
 
 
 def _to_float(value: Any, label: str) -> float:
@@ -191,6 +202,42 @@ def normalize_gb_import_options(
     return {
         "channel_id": channel,
         "recording_id": recording,
+        "auto_analyze": auto_analyze,
+        "analysis_options": analysis_options,
+    }
+
+
+def normalize_gb_history_options(
+    settings: Settings,
+    channel_id: str,
+    payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """校验 NVR 历史录像拉取参数，并把拉取时长截断到单次上限。"""
+    channel = validate_identifier(channel_id, "通道 ID")
+    data = dict(payload or {})
+    mode = validate_fetch_mode(data.get("mode", "playback"))
+    start_dt = parse_rfc3339(data.get("start"), "开始时间")
+    end_dt = parse_rfc3339(data.get("end"), "结束时间")
+    if end_dt <= start_dt:
+        raise ValueError("结束时间必须晚于开始时间")
+    if end_dt - start_dt > timedelta(days=7):
+        raise ValueError("拉取时间范围不能超过 7 天")
+    max_span = timedelta(seconds=settings.mibeenvr_history_max_fetch_sec)
+    clamped = (end_dt - start_dt) > max_span
+    fetch_end_dt = start_dt + max_span if clamped else end_dt
+    auto_analyze = _parse_bool(data.get("auto_analyze", data.get("analyze", True)))
+    analysis_options = (
+        normalize_analysis_options(settings, data) if auto_analyze else None
+    )
+    return {
+        "channel_id": channel,
+        "mode": mode,
+        "requested_start": format_rfc3339(start_dt),
+        "requested_end": format_rfc3339(end_dt),
+        "start": format_rfc3339(start_dt),
+        "end": format_rfc3339(fetch_end_dt),
+        "fetch_clamped": clamped,
+        "max_fetch_sec": settings.mibeenvr_history_max_fetch_sec,
         "auto_analyze": auto_analyze,
         "analysis_options": analysis_options,
     }
@@ -583,6 +630,326 @@ class VideoPipeline:
         assert task is not None
         return task
 
+    def submit_gb_history(
+        self, payload: dict[str, Any] | None, *, channel_id: str
+    ) -> dict[str, Any]:
+        if not self.mibee.configured:
+            raise MiBeeNvrNotConfiguredError(self.mibee.missing_environment())
+        normalized = normalize_gb_history_options(
+            self.settings, channel_id, payload or {}
+        )
+        task_id = uuid4().hex
+        self.db.create_task(
+            task_id=task_id,
+            task_type="gb28181_history",
+            params=normalized,
+            message="排队中",
+        )
+        self.tasks.submit(task_id, lambda: self.run_gb_history_task(task_id))
+        task = self.db.get_task(task_id)
+        assert task is not None
+        return task
+
+    def run_gb_history_task(self, task_id: str) -> None:
+        task = self.db.get_task(task_id)
+        if task is None:
+            return
+        params = task.get("params") or {}
+        self.db.update_task(
+            task_id,
+            status="running",
+            started_at=utc_now(),
+            progress=1,
+            message="开始拉取 NVR 历史录像...",
+        )
+        try:
+            result = self._execute_gb_history(
+                task_id,
+                params,
+                progress_cb=lambda p, m: self.db.update_task(
+                    task_id, progress=max(1, min(99, int(p))), message=m
+                ),
+            )
+            videos = result.get("videos") or []
+            errors = result.get("errors") or []
+            message = (
+                "NVR 历史录像拉取并人形分析完成"
+                if any(v.get("analysis_id") for v in videos)
+                else "NVR 历史录像拉取并导入完成（未自动分析）"
+            )
+            if errors:
+                message += f"，{len(errors)} 项失败"
+            self.db.update_task(
+                task_id,
+                status="succeeded",
+                progress=100,
+                message=message,
+                result=result,
+                error=None,
+                finished_at=utc_now(),
+            )
+        except Exception as exc:
+            message = self.error_text(exc)
+            logger.error("gb28181 history task %s failed: %s", task_id, message)
+            self.db.update_task(
+                task_id,
+                status="failed",
+                error=message,
+                message=message,
+                finished_at=utc_now(),
+            )
+
+    def _execute_gb_history(
+        self,
+        task_id: str,
+        params: dict[str, Any],
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        def report(percent: int, message: str) -> None:
+            if progress_cb is not None:
+                progress_cb(max(0, min(100, int(percent))), message)
+
+        client = self.mibee
+        if not client.configured:
+            raise MiBeeNvrNotConfiguredError(client.missing_environment())
+        channel_id = validate_identifier(params.get("channel_id"), "通道 ID")
+        mode = validate_fetch_mode(params.get("mode", "playback"))
+        start_dt = parse_rfc3339(params.get("start"), "开始时间")
+        fetch_end_dt = parse_rfc3339(params.get("end"), "结束时间")
+        if fetch_end_dt <= start_dt:
+            raise Gb28181Error("结束时间必须晚于开始时间")
+        fetch_start = format_rfc3339(start_dt)
+        fetch_end = format_rfc3339(fetch_end_dt)
+        requested_start = str(params.get("requested_start") or fetch_start)
+        requested_end = str(params.get("requested_end") or fetch_end)
+        fetch_clamped = bool(params.get("fetch_clamped"))
+        mode_label = "回放" if mode == "playback" else "下载"
+
+        report(2, f"读取通道信息：{channel_id}")
+        try:
+            channel = client.get_channel(channel_id)
+        except Exception as exc:
+            raise Gb28181Error(
+                f"读取 MiBeeNvr 通道信息失败：{self.error_text(exc)}。"
+                f"{_HISTORY_FALLBACK_HINT}"
+            ) from exc
+        if channel is None:
+            raise Gb28181Error(
+                f"MiBeeNvr 中未找到通道 {channel_id}（请刷新通道列表并确认设备在线）"
+            )
+        camera_id = str(channel.get("camera_id") or f"gb-{channel_id}")
+        display = str(channel.get("name") or channel_id)
+
+        report(5, f"查询拉取前已有录制列表：{display}")
+        try:
+            baseline = client.list_recordings(camera_id, limit=100)
+        except Exception as exc:
+            raise Gb28181Error(
+                f"查询 MiBeeNvr 录制列表失败：{self.error_text(exc)}。"
+                f"{_HISTORY_FALLBACK_HINT}"
+            ) from exc
+        baseline_ids = {
+            str(rec.get("id"))
+            for rec in baseline.get("recordings", [])
+            if rec.get("id")
+        }
+
+        report(
+            8,
+            f"请求 NVR 历史录像{mode_label}：{display}（{fetch_start} ~ {fetch_end}）...",
+        )
+        try:
+            client.start_channel_fetch(channel_id, fetch_start, fetch_end, mode=mode)
+        except Exception as exc:
+            raise Gb28181Error(
+                f"启动 NVR 历史录像{mode_label}失败：{self.error_text(exc)}。"
+                f"{_HISTORY_FALLBACK_HINT}"
+            ) from exc
+
+        timeout_sec = float(self.settings.mibeenvr_history_timeout_sec)
+        poll = max(
+            0.05,
+            min(2.0, float(self.settings.mibeenvr_poll_interval_sec)),
+        )
+        started_at = time.monotonic()
+        deadline = started_at + timeout_sec
+        active = True
+        timed_out = False
+        max_frames = 0
+        last_status: dict[str, Any] = {}
+        status_error: Exception | None = None
+        cleanup_errors: list[str] = []
+        last_percent = -1
+
+        try:
+            while True:
+                try:
+                    status = client.get_channel_fetch_status(channel_id, mode=mode)
+                except Exception as exc:
+                    status_error = exc
+                    break
+                last_status = status
+                frames = max(0, int(status.get("frames") or 0))
+                if frames > max_frames:
+                    max_frames = frames
+                active = bool(status.get("active"))
+                if not active:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                elapsed = time.monotonic() - started_at
+                percent = 10 + int(
+                    55 * min(1.0, elapsed / max(timeout_sec, 0.001))
+                )
+                if percent != last_percent:
+                    report(
+                        percent,
+                        f"NVR 历史录像{mode_label}中：{display}，已收到 {frames} 帧，"
+                        f"已等待 {int(elapsed)} 秒...",
+                    )
+                    last_percent = percent
+                time.sleep(min(poll, remaining))
+        finally:
+            if active:
+                try:
+                    client.stop_channel_fetch(channel_id, mode=mode)
+                except Exception as exc:
+                    cleanup_errors.append(f"停止拉取失败：{self.error_text(exc)}")
+                active = False
+
+        if status_error is not None:
+            suffix = (
+                "；清理步骤异常：" + "；".join(cleanup_errors)
+                if cleanup_errors
+                else ""
+            )
+            raise Gb28181Error(
+                f"查询 NVR 历史录像{mode_label}状态失败："
+                f"{self.error_text(status_error)}{suffix}。{_HISTORY_FALLBACK_HINT}"
+            )
+
+        if timed_out and max_frames <= 0:
+            suffix = (
+                "；清理步骤异常：" + "；".join(cleanup_errors)
+                if cleanup_errors
+                else ""
+            )
+            raise Gb28181Error(
+                f"NVR 历史录像{mode_label}失败：等待 {timeout_sec:g} 秒后仍为 0 帧，"
+                "已停止拉取（设备未推流，或 MiBeeNvr 因无媒体回收/BYE）。"
+                f"{_HISTORY_FALLBACK_HINT}{suffix}"
+            )
+        if max_frames <= 0:
+            raise Gb28181Error(
+                f"NVR 历史录像{mode_label}失败：拉取会话在产生任何媒体前已结束"
+                "（0 帧，可能设备 200 OK 后立即 BYE，或 MiBeeNvr 无媒体回收）。"
+                f"{_HISTORY_FALLBACK_HINT}"
+            )
+
+        if timed_out:
+            report(
+                67,
+                f"等待超时但已收到 {max_frames} 帧，已停止拉取并等待录像落盘...",
+            )
+        else:
+            report(67, f"拉取会话已结束（共 {max_frames} 帧），等待录像文件落盘...")
+
+        wait_sec = float(self.settings.mibeenvr_recording_wait_sec)
+        finalize_deadline = time.monotonic() + wait_sec
+        new_records: list[dict[str, Any]] = []
+        last_percent = -1
+        while True:
+            listing = client.list_recordings(camera_id, limit=100)
+            new_records = [
+                rec
+                for rec in listing.get("recordings", [])
+                if rec.get("id")
+                and str(rec["id"]) not in baseline_ids
+                and int(rec.get("file_size") or 0) > 0
+            ]
+            if new_records:
+                break
+            remaining = finalize_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            elapsed_wait = wait_sec - max(0.0, remaining)
+            percent = 67 + int(8 * min(1.0, elapsed_wait / max(wait_sec, 0.001)))
+            if percent != last_percent:
+                report(
+                    percent,
+                    f"等待录像文件落盘：{display}（最多再等 {max(0, math.ceil(remaining))} 秒）...",
+                )
+                last_percent = percent
+            time.sleep(min(poll, remaining))
+
+        if not new_records:
+            suffix = (
+                "；清理步骤异常：" + "；".join(cleanup_errors)
+                if cleanup_errors
+                else ""
+            )
+            raise Gb28181Error(
+                f"NVR 历史录像{mode_label}已结束（观测到 {max_frames} 帧），但 "
+                f"{self.settings.mibeenvr_recording_wait_sec} 秒内未在 MiBeeNvr "
+                f"录制列表中发现新的可下载片段。{_HISTORY_FALLBACK_HINT}{suffix}"
+            )
+
+        new_records.sort(
+            key=lambda rec: (
+                str(rec.get("started_at") or ""),
+                str(rec.get("id") or ""),
+            )
+        )
+        usable = [rec for rec in new_records if _recording_duration(rec) >= 1.0]
+        selected = usable or [
+            max(new_records, key=lambda rec: int(rec.get("file_size") or 0))
+        ]
+        report(
+            75,
+            f"发现 {len(new_records)} 个新录制片段，准备下载并导入（{len(selected)} 个）...",
+        )
+        source_extra = {
+            "origin": "nvr_history",
+            "fetch_mode": mode,
+            "requested_start": requested_start,
+            "requested_end": requested_end,
+            "fetch_start": fetch_start,
+            "fetch_end": fetch_end,
+            "fetch_clamped": fetch_clamped,
+            "frames_seen": max_frames,
+        }
+        processed = self._process_gb_recordings(
+            task_id,
+            params,
+            channel,
+            selected,
+            progress_cb=progress_cb,
+            start_percent=75,
+            source_extra=source_extra,
+        )
+        result: dict[str, Any] = {
+            "channel_id": channel_id,
+            "channel_name": display,
+            "device_id": str(channel.get("device_id") or ""),
+            "camera_id": camera_id,
+            "mode": mode,
+            "requested_start": requested_start,
+            "requested_end": requested_end,
+            "fetch_start": fetch_start,
+            "fetch_end": fetch_end,
+            "fetch_clamped": fetch_clamped,
+            "frames_seen": max_frames,
+            "recordings_found": len(new_records),
+            "videos": processed["videos"],
+            "errors": processed["errors"],
+        }
+        if cleanup_errors:
+            result["warnings"] = cleanup_errors
+        return result
+
     def run_gb_capture_task(self, task_id: str) -> None:
         task = self.db.get_task(task_id)
         if task is None:
@@ -932,6 +1299,7 @@ class VideoPipeline:
         *,
         progress_cb: ProgressCallback | None = None,
         start_percent: int = 65,
+        source_extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         def report(percent: int, message: str) -> None:
             if progress_cb is not None:
@@ -978,6 +1346,8 @@ class VideoPipeline:
                     "duration_sec": record.get("duration"),
                     "file_size": record.get("file_size"),
                 }
+                if source_extra:
+                    source_ref.update(source_extra)
                 video = self.importer.register_existing_in_place(
                     stored_abs, original_name, "gb28181", source_ref
                 )

@@ -181,6 +181,8 @@ h1, h2, h3, p { margin: 0; }
 .alert-error { background: var(--err-bg); color: var(--err); border-color: #f1c0bc; }
 .alert-ok { background: var(--ok-bg); color: var(--ok); border-color: #bfe3cf; }
 .alert-info { background: #eef4ff; color: #1f4e9c; border-color: #cadcf9; }
+.alert .actions { margin-top: 8px; }
+.alert strong { font-weight: 700; }
 
 .videos-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
 

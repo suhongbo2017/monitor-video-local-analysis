@@ -30,6 +30,13 @@ class GbImportRequest(AnalyzeRequest):
     auto_analyze: bool = True
 
 
+class GbHistoryFetchRequest(AnalyzeRequest):
+    start: str = ""
+    end: str = ""
+    mode: str = "playback"
+    auto_analyze: bool = True
+
+
 def dump_model(model: BaseModel | None) -> dict[str, Any]:
     if model is None:
         return {}
