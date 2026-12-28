@@ -37,6 +37,23 @@ class GbHistoryFetchRequest(AnalyzeRequest):
     auto_analyze: bool = True
 
 
+class ActivityScanRequest(BaseModel):
+    channel_id: str = ""
+    start: str = ""
+    end: str = ""
+
+
+class ActivityPlayRequest(BaseModel):
+    channel_id: str = ""
+    start: str = ""
+    end: str = ""
+
+
+class NvrDownloadRequest(BaseModel):
+    start: str = ""
+    end: str = ""
+
+
 def dump_model(model: BaseModel | None) -> dict[str, Any]:
     if model is None:
         return {}

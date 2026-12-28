@@ -252,6 +252,22 @@ def generate_thumbnail(
     raise MediaError(f"生成视频缩略图失败：{last_detail}")
 
 
+def probe_video_codec(video_path: str | Path, exe: str) -> str:
+    """返回视频流编码名（如 h264 / hevc）；无法识别时返回空串。不做任何转码。"""
+    path = Path(video_path)
+    if not path.is_file():
+        raise MediaError("视频文件不存在")
+    proc = _run_ffmpeg(
+        [exe, "-hide_banner", "-nostdin", "-i", str(path)],
+        timeout=30,
+        label="读取视频编码",
+    )
+    text = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")
+    video_line = next((line for line in text.splitlines() if "Video:" in line), "")
+    match = re.search(r"Video:\s*([A-Za-z0-9_]+)", video_line)
+    return match.group(1).lower() if match else ""
+
+
 def extract_frames(
     video_path: str | Path,
     out_dir: str | Path,

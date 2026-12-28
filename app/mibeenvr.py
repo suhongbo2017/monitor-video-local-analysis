@@ -518,6 +518,7 @@ class MiBeeNvrClient:
         dest_path: str | Path,
         *,
         timeout_sec: float | None = None,
+        max_bytes: int | None = None,
     ) -> Path:
         self._require_configured()
         recording = validate_identifier(recording_id, "录像 ID")
@@ -530,6 +531,7 @@ class MiBeeNvrClient:
             connect=self._timeout_sec,
         )
         total = 0
+        limit = int(max_bytes) if max_bytes is not None and int(max_bytes) > 0 else None
         try:
             with self._http.stream(
                 "GET",
@@ -547,8 +549,13 @@ class MiBeeNvrClient:
                     for chunk in response.iter_bytes(1024 * 1024):
                         if not chunk:
                             continue
-                        handle.write(chunk)
                         total += len(chunk)
+                        if limit is not None and total > limit:
+                            raise MiBeeNvrError(
+                                f"下载录像 {recording} 超过大小上限"
+                                f"（{limit // (1024 * 1024)} MB），已中止"
+                            )
+                        handle.write(chunk)
             if total <= 0:
                 raise MiBeeNvrError(
                     f"下载录像 {recording} 失败：MiBeeNvr 返回空文件"

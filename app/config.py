@@ -106,6 +106,19 @@ class Settings:
     mibeenvr_history_timeout_sec: int = 45
     mibeenvr_history_max_fetch_sec: int = 120
 
+    # 人形活动索引扫描（固定 1fps 采样；分块时长；单次扫描最大窗口≤24 小时）
+    activity_chunk_sec: int = 60
+    activity_scan_max_hours: int = 24
+    # 活动片段浏览器播放（原样 H.265 不转码；超长按时长上限截断并提示；临时文件 TTL 自动清理）
+    playback_max_sec: int = 600
+    playback_ttl_sec: int = 300
+    # 任意时间段 NVR 下载（原样 H.265 不转码；单次最长 10 分钟；大小上限；完成后/超时清理）
+    download_max_sec: int = 600
+    download_max_mb: int = 200
+    download_ttl_sec: int = 600
+    # 临时播放/下载文件过期清理线程的运行间隔（秒）
+    cleanup_interval_sec: int = 30
+
     # MiBeeNvr SSH 隧道：默认自动建立/复用 127.0.0.1:<port> -> VPS 127.0.0.1:<port>
     mibeenvr_tunnel_enabled: bool = True
     mibeenvr_tunnel_host: str = "47.116.199.150"
@@ -165,6 +178,22 @@ class Settings:
             raise ConfigError("MIBEENVR_HISTORY_TIMEOUT_SEC 必须在 1 到 600 之间")
         if not (1 <= self.mibeenvr_history_max_fetch_sec <= 3600):
             raise ConfigError("MIBEENVR_HISTORY_MAX_FETCH_SEC 必须在 1 到 3600 之间")
+        if not (2 <= self.activity_chunk_sec <= 600):
+            raise ConfigError("ACTIVITY_CHUNK_SEC 必须在 2 到 600 之间")
+        if not (1 <= self.activity_scan_max_hours <= 24):
+            raise ConfigError("ACTIVITY_SCAN_MAX_HOURS 必须在 1 到 24 之间（单次扫描最长 24 小时）")
+        if not (5 <= self.playback_max_sec <= 600):
+            raise ConfigError("PLAYBACK_MAX_SEC 必须在 5 到 600 之间（单次播放最长 10 分钟）")
+        if not (1 <= self.playback_ttl_sec <= 86400):
+            raise ConfigError("PLAYBACK_TTL_SEC 必须在 1 到 86400 之间")
+        if not (5 <= self.download_max_sec <= 600):
+            raise ConfigError("DOWNLOAD_MAX_SEC 必须在 5 到 600 之间（单次下载最长 10 分钟）")
+        if not (1 <= self.download_max_mb <= 2048):
+            raise ConfigError("DOWNLOAD_MAX_MB 必须在 1 到 2048 之间")
+        if not (1 <= self.download_ttl_sec <= 86400):
+            raise ConfigError("DOWNLOAD_TTL_SEC 必须在 1 到 86400 之间")
+        if not (1 <= self.cleanup_interval_sec <= 3600):
+            raise ConfigError("CLEANUP_INTERVAL_SEC 必须在 1 到 3600 之间")
         if not _SAFE_SSH_TOKEN_RE.fullmatch(self.mibeenvr_tunnel_host):
             raise ConfigError(
                 "MIBEENVR_TUNNEL_HOST 只能包含字母、数字、点、下划线和连字符"
@@ -219,6 +248,18 @@ class Settings:
         return self.data_dir / "tmp"
 
     @property
+    def playback_dir(self) -> Path:
+        return self.data_dir / "playback"
+
+    @property
+    def downloads_dir(self) -> Path:
+        return self.data_dir / "downloads"
+
+    @property
+    def download_max_bytes(self) -> int:
+        return int(self.download_max_mb) * 1024 * 1024
+
+    @property
     def db_path(self) -> Path:
         return self.data_dir / "app.db"
 
@@ -252,6 +293,8 @@ class Settings:
             self.annotated_dir,
             self.thumbnails_dir,
             self.tmp_dir,
+            self.playback_dir,
+            self.downloads_dir,
             self.model_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
@@ -393,6 +436,14 @@ class Settings:
             mibeenvr_history_max_fetch_sec=_env_int(
                 merged, "MIBEENVR_HISTORY_MAX_FETCH_SEC", 120
             ),
+            activity_chunk_sec=_env_int(merged, "ACTIVITY_CHUNK_SEC", 60),
+            activity_scan_max_hours=_env_int(merged, "ACTIVITY_SCAN_MAX_HOURS", 24),
+            playback_max_sec=_env_int(merged, "PLAYBACK_MAX_SEC", 600),
+            playback_ttl_sec=_env_int(merged, "PLAYBACK_TTL_SEC", 300),
+            download_max_sec=_env_int(merged, "DOWNLOAD_MAX_SEC", 600),
+            download_max_mb=_env_int(merged, "DOWNLOAD_MAX_MB", 200),
+            download_ttl_sec=_env_int(merged, "DOWNLOAD_TTL_SEC", 600),
+            cleanup_interval_sec=_env_int(merged, "CLEANUP_INTERVAL_SEC", 30),
             mibeenvr_tunnel_enabled=_env_bool(
                 merged, "MIBEENVR_TUNNEL_ENABLED", True
             ),

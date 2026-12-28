@@ -226,6 +226,18 @@ async function main() {
         const nvrMode = document.getElementById("nvrMode");
         const nvrFallback = document.getElementById("nvrFallback");
         if (!nvrBlock || !nvrStart || !nvrEnd || !nvrQuery || !nvrMode || !nvrFallback) return null;
+        const activityCard = document.getElementById("activityCard");
+        const actScan = document.getElementById("actScan");
+        const actDlBtn = document.getElementById("actDlBtn");
+        const actStart = document.getElementById("actStart");
+        const actEnd = document.getElementById("actEnd");
+        const actDlStart = document.getElementById("actDlStart");
+        const actDlEnd = document.getElementById("actDlEnd");
+        const actTrafficNote = normalize(document.getElementById("actTrafficNote")?.textContent);
+        const actDlLimits = normalize(document.getElementById("actDlLimits")?.textContent);
+        const actChannel = document.getElementById("actChannel");
+        const actPlayer = document.getElementById("actPlayer");
+        if (!activityCard || !actScan || !actDlBtn || !actStart || !actEnd || !actDlStart || !actDlEnd || !actTrafficNote || !actDlLimits || !actChannel || !actPlayer) return null;
         if (analyzedId) {
           const card = cards.find((item) => item.dataset.videoId === analyzedId);
           if (!card || !resultsVisible || !title.includes(analyzedName) || frameCards === 0) return null;
@@ -256,6 +268,14 @@ async function main() {
           nvrFallbackGoImport: Boolean(document.getElementById("nvrGoImport")),
            nvrRecordsVisible: Boolean(!document.getElementById("nvrRecordsWrap")?.classList.contains("hidden")),
            storageUsage,
+           activityVisible: Boolean(activityCard && activityCard.offsetParent !== null),
+           actScanVisible: Boolean(actScan && actScan.offsetParent !== null),
+           actTrafficNote,
+           actDlLimits,
+           actChannelOptions: actChannel ? actChannel.options.length : 0,
+           actScanDisabled: Boolean(actScan && actScan.disabled),
+           actPlayerControls: Boolean(actPlayer && actPlayer.controls),
+           actProgressHidden: Boolean(document.getElementById("actProgressWrap")?.classList.contains("hidden")),
         };
       })()`);
       return raw || null;
@@ -268,6 +288,24 @@ async function main() {
 
     assert(snapshot.cards === expectedCards, `视频卡片数量应为 ${expectedCards}，实际 ${snapshot.cards}`);
      assert(snapshot.gbCardVisible, "GB28181 区块不可见");
+    assert(snapshot.activityVisible, "人形活动索引/播放/下载区块不可见");
+    assert(snapshot.actScanVisible, "活动扫描按钮不可见");
+    assert(snapshot.actPlayerControls, "活动播放器 <video controls> 缺失");
+    assert(
+      snapshot.actTrafficNote.includes("不调用乐橙云") &&
+        snapshot.actTrafficNote.includes("MiBeeNvr") &&
+        snapshot.actTrafficNote.includes("47.116.199.150"),
+      `活动区块流量说明不完整：${snapshot.actTrafficNote}`
+    );
+    assert(
+      snapshot.actDlLimits.includes("10 分钟") &&
+        snapshot.actDlLimits.includes("上限") &&
+        snapshot.actDlLimits.includes("不转码"),
+      `下载上限/不转码提示不完整：${snapshot.actDlLimits}`
+    );
+    if (snapshot.gbConfiguredVisible) {
+      assert(snapshot.actChannelOptions >= 2, `活动区块通道下拉框未同步：${snapshot.actChannelOptions}`);
+    }
      assert(
        snapshot.storageUsage && snapshot.storageUsage.includes("本地视频存储") && snapshot.storageUsage.includes("MB"),
        `页面未展示本地存储占用：${snapshot.storageUsage || "空"}`
@@ -390,6 +428,11 @@ async function main() {
       nvrRangeHours: snapshot.nvrRangeHours,
        nvrQueryResult,
        storageUsage: snapshot.storageUsage,
+       activityVisible: snapshot.activityVisible,
+       actScanVisible: snapshot.actScanVisible,
+       actTrafficNote: snapshot.actTrafficNote,
+       actDlLimits: snapshot.actDlLimits,
+       actChannelOptions: snapshot.actChannelOptions,
        appScriptUrl,
       appCacheControl,
       indexCacheControl,

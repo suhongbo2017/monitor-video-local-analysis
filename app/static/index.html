@@ -201,6 +201,99 @@
       </div>
     </section>
 
+    <section class="card" id="activityCard">
+      <div class="section-head">
+        <div>
+          <h2>人形活动索引 · 片段播放 · 录像下载</h2>
+          <span class="hint" id="actTrafficNote">所有视频流量只经 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云；固定 1 fps 采样，相邻检出 ≤30 秒合并为同一段。</span>
+        </div>
+        <button id="actRefreshConfig" class="btn btn-ghost" type="button">刷新限制</button>
+      </div>
+      <div id="actBanner" class="alert" role="status">加载中…</div>
+      <div class="form-grid">
+        <label class="field">
+          <span>通道（与上方设备/通道列表同步）</span>
+          <select id="actChannel"><option value="">请先刷新上方设备与通道</option></select>
+        </label>
+        <label class="field">
+          <span>扫描/查询开始时间（本地时间）</span>
+          <input id="actStart" type="datetime-local" step="1">
+        </label>
+        <label class="field">
+          <span>扫描/查询结束时间（本地时间）</span>
+          <input id="actEnd" type="datetime-local" step="1">
+        </label>
+      </div>
+      <div class="actions">
+        <button id="actScan" class="btn btn-primary" type="button">扫描所选时间段人形活动</button>
+        <button id="actLoadSegments" class="btn" type="button">查询活动时间段</button>
+        <button id="actUseLastHour" class="btn" type="button">最近 1 小时</button>
+        <button id="actScanCancel" class="btn btn-ghost hidden" type="button">取消扫描</button>
+      </div>
+      <div id="actScanStatus" class="alert hidden" role="status"></div>
+      <div id="actProgressWrap" class="hidden">
+        <div class="progress"><span id="actProgressBar" style="width:0%"></span></div>
+        <div class="hint" id="actProgressText"></div>
+      </div>
+      <p class="hint" id="actLimitsHint">单次扫描最多 24 小时（1 fps 采样，相邻检出 ≤30 秒合并）；扫描按需触发、按分块串行拉流，已完成分块复用缓存，可断点续扫。</p>
+      <div id="actSegmentsWrap" class="hidden">
+        <div class="section-head compact">
+          <h3>活动时间段 <span class="hint" id="actSegmentsCount"></span></h3>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>开始</th>
+                <th>结束</th>
+                <th>时长</th>
+                <th>最大人数</th>
+                <th>平均人数</th>
+                <th>最大置信度</th>
+                <th>采样</th>
+                <th>缓存复用</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="actSegmentsBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="actPlayerWrap" class="hidden stack">
+        <div class="divider"><span>活动片段播放（原样拉取原始 MP4，H.265 不转码）</span></div>
+        <div id="actPlayerInfo" class="hint"></div>
+        <video id="actPlayer" class="activity-player" controls preload="metadata" playsinline></video>
+        <div id="actPlayerError" class="alert alert-error hidden" role="alert"></div>
+        <div class="actions">
+          <a id="actPlayerDownloadLink" class="btn hidden" href="#" download>下载该文件（原始 MP4，不转码）</a>
+          <button id="actPlayerClose" class="btn btn-ghost" type="button">关闭播放并清理临时文件</button>
+        </div>
+        <p class="hint">临时播放文件在播放结束、点击关闭或闲置超时后自动删除。浏览器无法解码 H.265 时，请点击“下载该文件”用本地播放器（VLC / PotPlayer 等）打开。</p>
+      </div>
+      <div id="actDownloadWrap" class="stack">
+        <div class="divider"><span>任意时间段下载录像（原始 MP4，H.265 不转码）</span></div>
+        <div class="form-grid">
+          <label class="field">
+            <span>下载开始时间（本地时间）</span>
+            <input id="actDlStart" type="datetime-local" step="1">
+          </label>
+          <label class="field">
+            <span>下载结束时间（本地时间）</span>
+            <input id="actDlEnd" type="datetime-local" step="1">
+          </label>
+        </div>
+        <div class="row-between wrap">
+          <span class="hint" id="actDlLimits">单次下载最长 10 分钟（600 秒），文件大小上限 200 MB；超出会给出中文错误提示。</span>
+          <button id="actDlBtn" class="btn btn-primary" type="button">下载所选时间段</button>
+        </div>
+        <div id="actDlStatus" class="alert hidden" role="status"></div>
+        <div class="actions">
+          <a id="actDlLink" class="btn hidden" href="#" download>保存录像到本机</a>
+        </div>
+        <p class="hint">下载完成后服务端临时文件自动清理（失败/取消/闲置由 TTL 清理）；VPS 上本次拉取产生的录像会立即删除并复核，不留存 mp4。</p>
+      </div>
+    </section>
+
     <section class="card" id="videosCard">
       <div class="section-head">
         <div>

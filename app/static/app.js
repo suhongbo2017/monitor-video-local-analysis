@@ -26,6 +26,18 @@
     nvrRecords: [],
     nvrQuery: null,
     storage: null,
+    activity: null,
+    actScanTaskId: null,
+    actScanTimer: null,
+    actScanSeq: 0,
+    actSegments: [],
+    actPlaybackId: null,
+    actPlaybackTaskId: null,
+    actPlaybackTimer: null,
+    actPlaybackSeq: 0,
+    actDownloadTaskId: null,
+    actDownloadTimer: null,
+    actDownloadSeq: 0,
   };
 
   const NVR_FALLBACK_TEXT =
@@ -105,6 +117,7 @@
       queued: "排队中",
       running: "运行中",
       succeeded: "已完成",
+      cancelled: "已取消",
     }[status] || status || "未知";
   }
 
@@ -112,6 +125,7 @@
     if (status === "succeeded" || status === "analyzed") return "pill-ok";
     if (status === "running" || status === "analyzing" || status === "queued") return "pill-info";
     if (status === "failed") return "pill-err";
+    if (status === "cancelled") return "pill-warn";
     return "";
   }
 
@@ -268,6 +282,7 @@
       `允许的本地导入目录：${roots}。上传/导入会把文件复制到 data/videos；单文件上限 ${d.max_upload_mb} MB；` +
       `本地源视频总量上限 ${d.video_storage_max_mb ?? 1024} MB，超限时自动删除最旧的已完成分析视频源文件。`;
     renderGbStatus(config.gb28181 || {});
+    renderActivityConfig(config);
   }
 
   async function loadStorage() {
@@ -340,6 +355,7 @@
         select.innerHTML = `<option value="">未获取到通道</option>`;
         hint.textContent = "MiBeeNvr 返回 0 个通道，请确认设备已注册在线。";
         $("gbRecordsWrap").classList.add("hidden");
+        syncActivityChannels();
         return;
       }
       select.innerHTML = state.gbChannels
@@ -354,6 +370,7 @@
       }
       const deviceCount = (data.devices || []).length;
       hint.textContent = `已获取 ${deviceCount} 台设备、${state.gbChannels.length} 个通道。默认只单路 INVITE，录完立即 BYE。`;
+      syncActivityChannels();
       await loadGbRecords();
     } catch (err) {
       state.gbChannels = [];
@@ -361,6 +378,7 @@
       hint.textContent = "获取通道失败：" + err.message;
       setGbResult(`获取设备/通道失败：${esc(err.message)}`, "error");
       toast("获取国标通道失败：" + err.message, "error");
+      syncActivityChannels();
     } finally {
       button.disabled = false;
     }
@@ -900,6 +918,608 @@
     }
   }
 
+  // ---------------- 人形活动索引 / 播放 / 下载 ----------------
+
+  function toIsoFromInput(id, label) {
+    const raw = $(id).value;
+    if (!raw) throw new Error(`${label}不能为空`);
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) throw new Error(`${label}格式无效`);
+    return date.toISOString();
+  }
+
+  function actLimits() {
+    const cfg = (state.config && state.config.activity) || state.activity || {};
+    return {
+      sampleFps: Number(cfg.sample_fps ?? 1),
+      mergeGap: Number(cfg.merge_gap_sec ?? 30),
+      chunkSec: Number(cfg.chunk_sec ?? 60),
+      scanMaxHours: Number(cfg.scan_max_hours ?? 24),
+      scanMaxSec: Number(cfg.scan_max_sec ?? (cfg.scan_max_hours ?? 24) * 3600),
+      playbackMaxSec: Number(cfg.playback_max_sec ?? 600),
+      playbackTtlSec: Number(cfg.playback_ttl_sec ?? 300),
+      downloadMaxSec: Number(cfg.download_max_sec ?? 600),
+      downloadMaxMb: Number(cfg.download_max_mb ?? 200),
+      downloadTtlSec: Number(cfg.download_ttl_sec ?? 600),
+    };
+  }
+
+  function renderActivityConfig(config) {
+    if (!$("actBanner")) return;
+    const cfg = (config && config.activity) || {};
+    state.activity = cfg;
+    const lim = actLimits();
+    const gb = (config && config.gb28181) || {};
+    const banner = $("actBanner");
+    if (gb.configured === false) {
+      banner.className = "alert alert-error";
+      banner.textContent =
+        "未配置 MiBeeNvr 国标接口：无法扫描/播放/下载。请在本机 .env 配置 MIBEENVR_* 后重启服务（所有视频流量只走 VPS MiBeeNvr 国标平台，不调用乐橙云）。";
+    } else {
+      banner.className = "alert alert-ok";
+      banner.textContent =
+        `MiBeeNvr 国标接口已配置（${gb.base_url || "http://127.0.0.1:19090"}）；` +
+        "所有视频流量只走 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云。";
+    }
+    if ($("actLimitsHint")) {
+      $("actLimitsHint").textContent =
+        `单次扫描最多 ${lim.scanMaxHours} 小时；固定 ${lim.sampleFps} fps 采样，相邻检出 ≤${lim.mergeGap} 秒合并；` +
+        `按 ≤${lim.chunkSec} 秒分块串行拉流；已完成分块复用缓存，可断点续扫。`;
+    }
+    if ($("actDlLimits")) {
+      $("actDlLimits").textContent =
+        `单次播放/下载最长 ${Math.round(lim.playbackMaxSec / 60)} 分钟（${lim.playbackMaxSec} 秒），文件大小上限 ${lim.downloadMaxMb} MB；` +
+        `原始 MP4（H.265）不转码；临时文件闲置 ${lim.playbackTtlSec}/${lim.downloadTtlSec} 秒自动清理；超出上限会给出中文错误提示。`;
+    }
+    if ($("actTrafficNote")) {
+      $("actTrafficNote").textContent =
+        `所有视频流量只经 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云；` +
+        `固定 ${lim.sampleFps} fps 采样，相邻检出 ≤${lim.mergeGap} 秒合并为同一段。`;
+    }
+  }
+
+  function resetActivityScanRange() {
+    const end = new Date();
+    end.setMilliseconds(0);
+    const start = new Date(end.getTime() - 3600 * 1000);
+    $("actStart").value = toLocalInputValue(start);
+    $("actEnd").value = toLocalInputValue(end);
+  }
+
+  function resetActivityDownloadRange() {
+    const end = new Date();
+    end.setMilliseconds(0);
+    const start = new Date(end.getTime() - 600 * 1000);
+    $("actDlStart").value = toLocalInputValue(start);
+    $("actDlEnd").value = toLocalInputValue(end);
+  }
+
+  function initActivityDefaults() {
+    if (!$("actStart").value || !$("actEnd").value) resetActivityScanRange();
+    if (!$("actDlStart").value || !$("actDlEnd").value) resetActivityDownloadRange();
+  }
+
+  function syncActivityChannels() {
+    const select = $("actChannel");
+    if (!select) return;
+    const previous = select.value;
+    if (!state.gbChannels.length) {
+      select.innerHTML = `<option value="">未获取到通道（请先在上方刷新设备与通道）</option>`;
+      return;
+    }
+    select.innerHTML = state.gbChannels
+      .map((ch) => `<option value="${esc(ch.id)}">${esc(ch.name || ch.id)}（${esc(ch.id)}）</option>`)
+      .join("");
+    if (previous && state.gbChannels.some((ch) => String(ch.id) === String(previous))) {
+      select.value = previous;
+    }
+  }
+
+  function selectedActivityChannel() {
+    const select = $("actChannel");
+    const channelId = select.value;
+    if (!channelId) throw new Error("请先在上方刷新设备与通道，并在本区块选择通道");
+    const channel = state.gbChannels.find((item) => String(item.id) === String(channelId));
+    return {
+      channelId,
+      label: channel ? `${channel.name || channel.id}（${channel.id}）` : channelId,
+    };
+  }
+
+  function showActAlert(id, text, kind) {
+    const box = $(id);
+    if (!box) return;
+    box.className =
+      "alert " + (kind === "ok" ? "alert-ok" : kind === "error" ? "alert-error" : "alert-info");
+    box.textContent = text;
+    box.classList.remove("hidden");
+  }
+
+  function setActProgress(percent, text) {
+    const wrap = $("actProgressWrap");
+    if (!wrap) return;
+    wrap.classList.remove("hidden");
+    const value = Math.max(0, Math.min(100, Number(percent || 0)));
+    $("actProgressBar").style.width = value.toFixed(1) + "%";
+    $("actProgressText").textContent = text || "";
+  }
+
+  function stopActScanPoll() {
+    if (state.actScanTimer) {
+      clearTimeout(state.actScanTimer);
+      state.actScanTimer = null;
+    }
+  }
+
+  async function startActivityScan() {
+    let channel;
+    let startIso;
+    let endIso;
+    try {
+      channel = selectedActivityChannel();
+      startIso = toIsoFromInput("actStart", "扫描开始时间");
+      endIso = toIsoFromInput("actEnd", "扫描结束时间");
+      const duration = (Date.parse(endIso) - Date.parse(startIso)) / 1000;
+      if (!(duration > 0)) throw new Error("扫描结束时间必须晚于开始时间");
+      const lim = actLimits();
+      if (duration > lim.scanMaxSec) {
+        throw new Error(
+          `单次扫描最多 ${lim.scanMaxHours} 小时（当前 ${(duration / 3600).toFixed(1)} 小时），请缩小时间范围后分多次扫描`
+        );
+      }
+    } catch (err) {
+      showActAlert("actScanStatus", err.message, "error");
+      toast(err.message, "error");
+      return;
+    }
+    stopActScanPoll();
+    state.actScanSeq += 1;
+    const seq = state.actScanSeq;
+    const button = $("actScan");
+    button.disabled = true;
+    $("actScanCancel").classList.remove("hidden");
+    $("actSegmentsWrap").classList.add("hidden");
+    setActProgress(1, "正在提交扫描任务…");
+    showActAlert("actScanStatus", `正在扫描：${channel.label}（${fmtIso(startIso)} ~ ${fmtIso(endIso)}）…`, "info");
+    try {
+      const data = await api("/api/activity/scans", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel_id: channel.channelId, start: startIso, end: endIso }),
+      });
+      if (seq !== state.actScanSeq) return;
+      state.actScanTaskId = data.task_id;
+      setActProgress(Number(data.task && data.task.progress) || 0, "扫描任务已提交，等待开始…");
+      pollActivityScan(data.task_id, seq);
+    } catch (err) {
+      if (seq !== state.actScanSeq) return;
+      state.actScanTaskId = null;
+      button.disabled = false;
+      $("actScanCancel").classList.add("hidden");
+      showActAlert("actScanStatus", `提交扫描失败：${err.message}`, "error");
+      toast("提交扫描失败：" + err.message, "error");
+    }
+  }
+
+  async function pollActivityScan(taskId, seq) {
+    if (seq !== state.actScanSeq || state.actScanTaskId !== taskId) return;
+    try {
+      const data = await api(`/api/activity/scans/${encodeURIComponent(taskId)}`);
+      if (seq !== state.actScanSeq) return;
+      const task = data.task || {};
+      const progress = Math.max(0, Math.min(100, Number(data.progress ?? task.progress ?? 0)));
+      const chunks = data.chunks || [];
+      const done = chunks.filter((c) => ["succeeded", "failed", "cancelled"].includes(c.status)).length;
+      const reused = chunks.filter((c) => c.reused).length;
+      const cov = data.coverage
+        ? `；覆盖 ${data.coverage.covered_percent}%（${fmtSeconds(data.coverage.covered_seconds)}）`
+        : "";
+      setActProgress(
+        progress,
+        `${task.message || "扫描中…"}（分块已完成 ${done}/${chunks.length || "?"}，复用 ${reused}${cov}）`
+      );
+      if (["succeeded", "failed", "cancelled"].includes(task.status)) {
+        finishActivityScan(task, data);
+        return;
+      }
+      state.actScanTimer = setTimeout(() => pollActivityScan(taskId, seq), 1000);
+    } catch (err) {
+      if (seq !== state.actScanSeq) return;
+      finishActivityScan({ status: "failed", error: err.message, message: err.message }, null);
+    }
+  }
+
+  function finishActivityScan(task, data) {
+    stopActScanPoll();
+    state.actScanTaskId = null;
+    if ($("actScanCancel")) $("actScanCancel").classList.add("hidden");
+    if ($("actScan")) $("actScan").disabled = false;
+    if (task.status === "succeeded") {
+      showActAlert("actScanStatus", `扫描完成：${task.message || ""}`, "ok");
+      if (data && data.coverage) {
+        setActProgress(
+          100,
+          `已扫描覆盖 ${data.coverage.covered_percent}%（${fmtSeconds(data.coverage.covered_seconds)} / ${fmtSeconds(data.coverage.total_seconds)}）`
+        );
+      }
+      loadActivitySegments();
+    } else if (task.status === "cancelled") {
+      showActAlert("actScanStatus", `扫描已取消：${task.message || task.error || "用户取消"}`, "info");
+      loadActivitySegments();
+    } else {
+      const message = task.error || task.message || "未知错误";
+      showActAlert("actScanStatus", `扫描失败：${message}`, "error");
+      toast("人形活动扫描失败：" + message, "error");
+      loadActivitySegments();
+    }
+  }
+
+  async function cancelActivityScan() {
+    const taskId = state.actScanTaskId;
+    if (!taskId) {
+      toast("当前没有进行中的扫描任务", "error");
+      return;
+    }
+    try {
+      const data = await api(`/api/activity/scans/${encodeURIComponent(taskId)}/cancel`, {
+        method: "POST",
+      });
+      showActAlert("actScanStatus", data.message || "已请求取消扫描…", "info");
+    } catch (err) {
+      showActAlert("actScanStatus", `取消扫描失败：${err.message}`, "error");
+    }
+  }
+
+  function renderActivitySegments(data, channel) {
+    const segments = Array.isArray(data.segments) ? data.segments : [];
+    state.actSegments = segments;
+    const wrap = $("actSegmentsWrap");
+    const body = $("actSegmentsBody");
+    wrap.classList.remove("hidden");
+    const cov = data.coverage || {};
+    $("actSegmentsCount").textContent =
+      `共 ${data.count ?? segments.length} 段 · ${channel.label} · ${fmtIso(data.start)} ~ ${fmtIso(data.end)}` +
+      ` · 已覆盖 ${cov.covered_percent ?? 0}%（${fmtSeconds(cov.covered_seconds ?? 0)}）`;
+    if (!segments.length) {
+      body.innerHTML = `<tr><td colspan="9" class="hint">该时间范围内没有已索引的人形活动时间段。可点击“扫描所选时间段人形活动”生成索引；扫描按需拉取 NVR 录像并复用已完成分块。</td></tr>`;
+      return;
+    }
+    body.innerHTML = segments
+      .map((seg, index) => {
+        return `<tr>
+          <td>${esc(fmtIso(seg.start_time))}</td>
+          <td>${esc(fmtIso(seg.end_time))}</td>
+          <td>${esc(fmtSeconds(seg.duration_sec))}</td>
+          <td>${esc(seg.max_persons)}</td>
+          <td>${esc(fmtNum(seg.avg_persons, 1))}</td>
+          <td>${esc(fmtNum(seg.max_confidence, 2))}</td>
+          <td>${esc(seg.samples)} 帧 @${esc(seg.sample_fps)}fps</td>
+          <td>${seg.reused ? '<span class="pill pill-info">复用缓存</span>' : '<span class="pill pill-muted">新检出</span>'}</td>
+          <td>
+            <div class="actions">
+              <button class="btn btn-sm btn-primary" type="button" data-act="play" data-index="${index}">播放</button>
+              <button class="btn btn-sm" type="button" data-act="download-seg" data-index="${index}">填入下载</button>
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  async function loadActivitySegments() {
+    let channel;
+    let startIso;
+    let endIso;
+    try {
+      channel = selectedActivityChannel();
+      startIso = toIsoFromInput("actStart", "查询开始时间");
+      endIso = toIsoFromInput("actEnd", "查询结束时间");
+      if (!(Date.parse(endIso) > Date.parse(startIso))) {
+        throw new Error("查询结束时间必须晚于开始时间");
+      }
+    } catch (err) {
+      showActAlert("actScanStatus", `查询活动时间段失败：${err.message}`, "error");
+      return;
+    }
+    try {
+      const params = new URLSearchParams({
+        channel_id: channel.channelId,
+        start: startIso,
+        end: endIso,
+      });
+      const data = await api(`/api/activity/segments?${params.toString()}`);
+      renderActivitySegments(data, channel);
+    } catch (err) {
+      showActAlert("actScanStatus", `查询活动时间段失败：${err.message}`, "error");
+      toast("查询活动时间段失败：" + err.message, "error");
+    }
+  }
+
+  function stopActPlaybackPoll() {
+    if (state.actPlaybackTimer) {
+      clearTimeout(state.actPlaybackTimer);
+      state.actPlaybackTimer = null;
+    }
+  }
+
+  function showPlayerError(message) {
+    const box = $("actPlayerError");
+    box.textContent = message;
+    box.classList.remove("hidden");
+  }
+
+  function videoErrorMessage(video) {
+    const err = video.error;
+    if (!err) return "视频无法播放";
+    if (err.code === 1) return "视频加载被中止";
+    if (err.code === 2) return "网络错误，视频加载失败";
+    if (err.code === 3) {
+      return "浏览器无法解码该视频（活动片段为原始 H.265/HEVC 时不支持）。请点击“下载该文件（原始 MP4，不转码）”用本地播放器（VLC / PotPlayer 等）打开。";
+    }
+    if (err.code === 4) {
+      return "浏览器不支持该视频格式（活动片段为原始 H.265/HEVC 时不支持）。请点击“下载该文件（原始 MP4，不转码）”用本地播放器（VLC / PotPlayer 等）打开。";
+    }
+    return "视频播放失败";
+  }
+
+  async function deletePlaybackTemp(playbackId) {
+    if (!playbackId) return;
+    try {
+      await api(`/api/activity/play/${encodeURIComponent(playbackId)}`, { method: "DELETE" });
+    } catch (err) {
+      // 文件可能已被 TTL 清理；忽略
+    }
+  }
+
+  async function closeActivityPlayback() {
+    state.actPlaybackSeq += 1;
+    stopActPlaybackPoll();
+    const playbackId = state.actPlaybackId;
+    state.actPlaybackId = null;
+    state.actPlaybackTaskId = null;
+    const video = $("actPlayer");
+    if (video) {
+      try {
+        video.pause();
+      } catch (err) {
+        // ignore
+      }
+      video.removeAttribute("src");
+      try {
+        video.load();
+      } catch (err) {
+        // ignore
+      }
+    }
+    const link = $("actPlayerDownloadLink");
+    if (link) {
+      link.classList.add("hidden");
+      link.setAttribute("href", "#");
+    }
+    if ($("actPlayerError")) $("actPlayerError").classList.add("hidden");
+    if (playbackId) await deletePlaybackTemp(playbackId);
+  }
+
+  async function closeActivityPlaybackPanel() {
+    await closeActivityPlayback();
+    $("actPlayerWrap").classList.add("hidden");
+    $("actPlayerInfo").textContent = "";
+  }
+
+  async function startActivityPlayback(segment) {
+    let channel;
+    try {
+      channel = selectedActivityChannel();
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    await closeActivityPlayback();
+    state.actPlaybackSeq += 1;
+    const seq = state.actPlaybackSeq;
+    $("actPlayerWrap").classList.remove("hidden");
+    $("actPlayerError").classList.add("hidden");
+    $("actPlayerDownloadLink").classList.add("hidden");
+    $("actPlayerInfo").textContent =
+      `正在拉取活动片段：${channel.label} ${fmtIso(segment.start_time)} ~ ${fmtIso(segment.end_time)}（原始 MP4，不转码）…`;
+    try {
+      const data = await api("/api/activity/play", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channel_id: channel.channelId,
+          start: segment.start_time,
+          end: segment.end_time,
+        }),
+      });
+      if (seq !== state.actPlaybackSeq) return;
+      state.actPlaybackTaskId = data.task_id;
+      if (data.notice) showActAlert("actScanStatus", data.notice, "info");
+      pollActivityPlayback(data.task_id, seq, channel, segment);
+    } catch (err) {
+      if (seq !== state.actPlaybackSeq) return;
+      $("actPlayerInfo").textContent = "拉取活动片段失败";
+      showPlayerError(err.message);
+      toast("拉取活动片段失败：" + err.message, "error");
+    }
+  }
+
+  async function pollActivityPlayback(taskId, seq, channel, segment) {
+    if (seq !== state.actPlaybackSeq) return;
+    try {
+      const task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (seq !== state.actPlaybackSeq) return;
+      if (task.status === "queued" || task.status === "running") {
+        $("actPlayerInfo").textContent = `正在拉取原始 MP4（不转码）：${task.message || "处理中…"}`;
+        state.actPlaybackTimer = setTimeout(
+          () => pollActivityPlayback(taskId, seq, channel, segment),
+          1000
+        );
+        return;
+      }
+      if (task.status !== "succeeded") {
+        $("actPlayerInfo").textContent = "拉取活动片段失败";
+        showPlayerError(task.error || task.message || "未知错误");
+        toast("拉取活动片段失败：" + (task.error || task.message || "未知错误"), "error");
+        return;
+      }
+      const result = task.result || {};
+      state.actPlaybackId = result.playback_id || null;
+      const source = result.file_url || "";
+      if (!source) {
+        showPlayerError("任务完成但未返回播放地址");
+        return;
+      }
+      const link = $("actPlayerDownloadLink");
+      link.href = result.download_url || source;
+      link.setAttribute("download", result.filename || "playback.mp4");
+      link.classList.remove("hidden");
+      $("actPlayerInfo").textContent =
+        `片段：${channel.label} · ${fmtIso(result.start)} ~ ${fmtIso(result.end)} · 时长 ${fmtSeconds(result.duration_sec)}` +
+        ` · 原始 ${result.video_codec || "MP4"}（未转码） · ${fmtSize(result.size_bytes)}` +
+        `${result.clamped ? " · 已按时长上限截断" : ""} · 临时文件有效至 ${fmtIso(result.expires_at)}（闲置自动清理）`;
+      if (result.notice) showActAlert("actScanStatus", result.notice, "info");
+      $("actPlayerError").classList.add("hidden");
+      const video = $("actPlayer");
+      video.src = source;
+      video.load();
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          // 自动播放可能被浏览器策略拦截；用户可点击播放器播放
+        });
+      }
+    } catch (err) {
+      if (seq !== state.actPlaybackSeq) return;
+      $("actPlayerInfo").textContent = "查询播放任务失败";
+      showPlayerError(err.message);
+    }
+  }
+
+  function stopActDownloadPoll() {
+    if (state.actDownloadTimer) {
+      clearTimeout(state.actDownloadTimer);
+      state.actDownloadTimer = null;
+    }
+  }
+
+  async function startActivityDownload() {
+    let channel;
+    let startIso;
+    let endIso;
+    try {
+      channel = selectedActivityChannel();
+      startIso = toIsoFromInput("actDlStart", "下载开始时间");
+      endIso = toIsoFromInput("actDlEnd", "下载结束时间");
+      const duration = (Date.parse(endIso) - Date.parse(startIso)) / 1000;
+      if (!(duration > 0)) throw new Error("下载结束时间必须晚于开始时间");
+      const lim = actLimits();
+      if (duration > lim.downloadMaxSec) {
+        throw new Error(
+          `下载时长 ${duration.toFixed(0)} 秒超过单次上限 ${lim.downloadMaxSec} 秒（10 分钟），请缩短时间段后重试`
+        );
+      }
+    } catch (err) {
+      showActAlert("actDlStatus", err.message, "error");
+      toast(err.message, "error");
+      return;
+    }
+    stopActDownloadPoll();
+    state.actDownloadSeq += 1;
+    const seq = state.actDownloadSeq;
+    const button = $("actDlBtn");
+    button.disabled = true;
+    const link = $("actDlLink");
+    link.classList.add("hidden");
+    link.setAttribute("href", "#");
+    const lim = actLimits();
+    showActAlert(
+      "actDlStatus",
+      `已提交下载任务：${channel.label}（${fmtIso(startIso)} ~ ${fmtIso(endIso)}，原始 MP4 不转码，大小上限 ${lim.downloadMaxMb} MB）…`,
+      "info"
+    );
+    try {
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/download`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start: startIso, end: endIso }),
+        }
+      );
+      if (seq !== state.actDownloadSeq) return;
+      state.actDownloadTaskId = data.task_id;
+      pollActivityDownload(data.task_id, seq);
+    } catch (err) {
+      if (seq !== state.actDownloadSeq) return;
+      button.disabled = false;
+      showActAlert("actDlStatus", `提交下载失败：${err.message}`, "error");
+      toast("提交下载失败：" + err.message, "error");
+    }
+  }
+
+  async function pollActivityDownload(taskId, seq) {
+    if (seq !== state.actDownloadSeq) return;
+    try {
+      const task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (seq !== state.actDownloadSeq) return;
+      if (task.status === "queued" || task.status === "running") {
+        showActAlert("actDlStatus", `下载任务进行中：${task.message || "处理中…"}`, "info");
+        state.actDownloadTimer = setTimeout(() => pollActivityDownload(taskId, seq), 1000);
+        return;
+      }
+      const button = $("actDlBtn");
+      if (button) button.disabled = false;
+      if (task.status !== "succeeded") {
+        const message = task.error || task.message || "未知错误";
+        showActAlert("actDlStatus", `下载失败：${message}`, "error");
+        toast("下载失败：" + message, "error");
+        return;
+      }
+      const result = task.result || {};
+      const link = $("actDlLink");
+      link.href = result.download_url || "#";
+      link.setAttribute("download", result.filename || "nvr.mp4");
+      link.classList.remove("hidden");
+      showActAlert(
+        "actDlStatus",
+        `录像已就绪：${result.filename || "nvr.mp4"} · ${fmtSize(result.size_bytes)} · ${fmtSeconds(result.duration_sec)}` +
+          ` · 原始 ${result.video_codec || "MP4"}（未转码）；已开始保存到本机，也可点击下方按钮重试；` +
+          "服务端临时文件会在下载完成/过期后自动清理。",
+        "ok"
+      );
+      try {
+        link.click();
+      } catch (err) {
+        // 浏览器可能拦截自动触发；保留下载链接供手动点击
+      }
+    } catch (err) {
+      if (seq !== state.actDownloadSeq) return;
+      const button = $("actDlBtn");
+      if (button) button.disabled = false;
+      showActAlert("actDlStatus", `查询下载任务失败：${err.message}`, "error");
+    }
+  }
+
+  function handleActivitySegmentsClick(event) {
+    const button = event.target.closest("button[data-act]");
+    if (!button) return;
+    const segment = state.actSegments[Number(button.dataset.index)];
+    if (!segment) return;
+    if (button.dataset.act === "play") {
+      startActivityPlayback(segment);
+    } else if (button.dataset.act === "download-seg") {
+      $("actDlStart").value = toLocalInputValue(new Date(segment.start_time));
+      $("actDlEnd").value = toLocalInputValue(new Date(segment.end_time));
+      showActAlert(
+        "actDlStatus",
+        `已填入活动时间段（${fmtIso(segment.start_time)} ~ ${fmtIso(segment.end_time)}），点击“下载所选时间段”开始下载原始 MP4。`,
+        "info"
+      );
+      $("actDownloadWrap").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
   // ---------------- 视频列表 / 分析 ----------------
 
   function analysisOptions() {
@@ -1269,6 +1889,9 @@
             gb28181_capture: "国标录制取流",
             gb28181_import: "国标录像下载导入",
             gb28181_history: "NVR 已保存录像拉取",
+            activity_scan: "人形活动扫描",
+            activity_playback: "活动片段播放拉取",
+            nvr_download: "NVR 时间段下载",
           }[task.type] || task.type || "任务";
           const timeText = fmtIso(task.finished_at || task.started_at || task.created_at);
           let extra = "";
@@ -1288,6 +1911,13 @@
             }
           } else if (task.type === "analysis" && task.result && task.result.analysis_id) {
             extra = ` · 分析 #${task.result.analysis_id}`;
+          } else if (task.type === "activity_scan" && task.result && typeof task.result === "object") {
+            const r = task.result;
+            if (r.chunks_total) {
+              extra = ` · 分块 ${r.chunks_scanned || 0} 新扫 / ${r.chunks_reused || 0} 复用 · 活动段 ${r.segments_found ?? 0} 个`;
+            }
+          } else if (task.result && typeof task.result === "object" && task.result.size_bytes) {
+            extra = ` · ${fmtSize(task.result.size_bytes)} · ${fmtSeconds(task.result.duration_sec || 0)}`;
           }
           const message = task.error || task.message || "";
           return `
@@ -1492,6 +2122,40 @@
       if (!img) return;
       window.open(img.dataset.zoom, "_blank", "noopener");
     });
+
+    // 人形活动索引 / 播放 / 下载
+    $("actScan").addEventListener("click", startActivityScan);
+    $("actLoadSegments").addEventListener("click", loadActivitySegments);
+    $("actScanCancel").addEventListener("click", cancelActivityScan);
+    $("actUseLastHour").addEventListener("click", () => {
+      resetActivityScanRange();
+      showActAlert("actScanStatus", "已将扫描/查询范围重置为最近 1 小时（本地时间）。", "info");
+    });
+    $("actRefreshConfig").addEventListener("click", async () => {
+      try {
+        await loadConfig();
+        toast("活动索引/播放/下载限制已刷新", "ok");
+      } catch (err) {
+        toast("刷新限制失败：" + err.message, "error");
+      }
+    });
+    $("actSegmentsBody").addEventListener("click", handleActivitySegmentsClick);
+    $("actPlayerClose").addEventListener("click", closeActivityPlaybackPanel);
+    $("actDlBtn").addEventListener("click", startActivityDownload);
+    $("actPlayer").addEventListener("error", () => {
+      const video = $("actPlayer");
+      if (!video.getAttribute("src")) return;
+      showPlayerError(videoErrorMessage(video));
+    });
+    $("actPlayer").addEventListener("ended", async () => {
+      const playbackId = state.actPlaybackId;
+      state.actPlaybackId = null;
+      state.actPlaybackTaskId = null;
+      $("actPlayerInfo").textContent = "播放结束，临时播放文件已自动清理。";
+      $("actPlayerDownloadLink").classList.add("hidden");
+      $("actPlayerError").classList.add("hidden");
+      if (playbackId) await deletePlaybackTemp(playbackId);
+    });
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -1508,6 +2172,7 @@
   document.addEventListener("DOMContentLoaded", async () => {
     bindEvents();
     initNvrHistoryDefaults();
+    initActivityDefaults();
     try {
       await loadConfig();
     } catch (err) {

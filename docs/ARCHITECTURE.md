@@ -9,6 +9,10 @@
 2. GB28181 国标：VPS 上 MiBeeNvr API 单路取流 → 临时录制 → BYE → 录制列表 → 下载 → 登记视频 → 删除 MiBeeNvr 上该录像并复核（VPS 不保存录像）→ 本地人形检测；
 3. NVR 已保存录像：按通道 + 起止时间查询设备侧 `RecordInfo` → 单路回放/下载拉取 → 等待新录制落盘 → 下载 → 登记视频（`source_ref.origin=nvr_history`）→ 删除 MiBeeNvr 上该录像并复核 → 同一人形检测流水线；设备 0 帧/BYE/超时则停止拉取并返回明确错误与手动兜底。
 4. 本地存储：`data/videos/` 源视频总量硬上限 1GB，超限淘汰最旧已完成分析视频；分析成功后立即删除源视频，保留 DB 结果、缩略图、抽帧与标注图；页面/API 展示占用。
+5. 人形活动索引（按需扫描）：按通道+起止时间分块串行经 MiBeeNvr 回放拉取 NVR 已保存录像，固定 1 fps 采样人形检测，相邻检出间隔 ≤30 秒合并为活动段，结果/分块覆盖写 SQLite；已完成分块复用缓存、支持增量与断点续扫/取消；单次扫描范围 ≤24 小时。
+6. 活动片段播放：按活动段起止时间经 MiBeeNvr 原样拉取原始 MP4（H.265 不转码）到 `data/playback/`，提供 inline `<video>` 文件（支持 Range）与原始文件下载；浏览器不支持 H.265 时页面提示并引导下载原文件；播完/关闭 DELETE + TTL 清理。
+7. 任意时间段下载：按通道+任意起止时间（单次 ≤10 分钟、默认大小上限 200 MB）原样拉取原始 MP4 到 `data/downloads/` 并提供附件下载；完整下载响应完成后立即清理本地临时文件，失败/取消/闲置由 TTL 清理；所有新拉取产生的 VPS 录像下载后立即删除并复核。
+8. **流量边界**：所有视频流量只走本机 FastAPI 与 VPS `47.116.199.150` 的 MiBeeNvr 国标平台（SSH 隧道 `127.0.0.1:19090`），**不调用乐橙云**；不得修改 VPS 配置/端口/auto-INVITE/安全组。新功能与现有路径共用全局串行操作锁，同一时刻只允许 1 路 NVR 拉流/检测。
 
 ```text
 Browser (no CDN, vanilla JS)
@@ -26,6 +30,12 @@ FastAPI (app/main.py)
   │        ├─ 标注图：Pillow (app/detector.py)
   │        ├─ 结果：SQLite analyses / frames / detections
   │        └─ 存储：VideoStorage (app/storage.py) 上限淘汰 + 分析后删源视频
+  ├─ 人形活动 / 播放 / 下载 ── ActivityService (app/activity.py)
+  │        ├─ 扫描：分块覆盖计划（activity_scan_chunks）→ NVR 窗口拉取（pipeline.fetch_nvr_window）
+  │        │        → 1fps 抽帧 + 本地人形检测 → 活动段合并（activity_segments，≤30s 间隔）
+  │        ├─ 播放：原样拉取原始 MP4 → data/playback/<id>.mp4（temp_media，不转码）
+  │        ├─ 下载：时间段校验/原始 MP4 → data/downloads/<id>.mp4（temp_media，不转码）
+  │        └─ 清理：DELETE 回调 + 清理线程 TTL（播放/下载/遗留 tmp 目录）+ 启动清理
   └─ GB28181 国标 ── MiBeeNvrClient (app/mibeenvr.py，HTTP Basic + httpx)
              ├─ DELETE /api/recordings/{id} + GET 复核（app/remote_files.py SSH 复核/兜底删文件）
              ├─ GET  /api/gb28181/devices、/devices/{id}/channels
@@ -55,8 +65,9 @@ FastAPI (app/main.py)
 | `app/remote_files.py` | 通过本机 SSH（沿用隧道 host/user/ssh 二进制）校验/兜底删除 VPS 录像文件；仅允许 `MIBEENVR_REMOTE_STORAGE_DIR` 下视频扩展名文件 |
 | `app/storage.py` | 本地 `data/videos/` 占用统计、1GB 硬上限淘汰、分析成功后删除源视频（保留结果/缩略图/帧/标注图） |
 | `app/main.py` | `create_app()` 工厂、lifespan 启动恢复/存储上限检查/关闭客户端、全部 API 路由（含 `/api/storage`）、响应序列化（`file_available/file_url`）、错误映射、媒体/静态文件 |
-| `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 恢复开关并校验 + 落盘轮询 + 下载导入 + VPS 删除复核 + 分析）、`run_gb_import`（已有录制下载导入 + VPS 删除复核）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + VPS 删除复核 + 分析） |
-| `app/db.py` | SQLite schema 与数据访问：videos（含 `file_deleted_at/file_deleted_reason`）、tasks、analyses、frames、detections；WAL + 每操作独立连接；启动恢复中断任务；存储淘汰候选查询 |
+| `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 恢复开关并校验 + 落盘轮询 + 下载导入 + VPS 删除复核 + 分析）、`run_gb_import`（已有录制下载导入 + VPS 删除复核）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + VPS 删除复核 + 分析）；`operation_lock` 全局串行锁；`resolve_gb_channel` / `fetch_nvr_window`（扫描/播放/下载共用单路窗口拉取：回放/下载、等待落盘、原始下载、立即删 VPS 录像并复核、取消/失败清理，不转码） |
+| `app/activity.py` | 人形活动索引（固定 1fps、≤30s 合并、分块覆盖/复用/断点续扫/取消、扫描任务）、活动片段播放（原样 MP4 不转码、Range 文件服务、DELETE 清理）、任意时间段下载（≤10min、时长/大小上限、完整下载后清理）、`temp_media` 生命周期与 TTL 清理线程 |
+| `app/db.py` | SQLite schema 与数据访问：videos（含 `file_deleted_at/file_deleted_reason`）、tasks、analyses、frames、detections、activity_segments、activity_scan_chunks、temp_media；WAL + 每操作独立连接；启动恢复中断任务（含扫描分块）；存储淘汰候选查询 |
 | `app/videos.py` | 上传/本地导入副本管理、容量预留与超限淘汰、托管文件登记、元数据与缩略图、失败清理（GB 下载复用登记能力） |
 | `app/media.py` | 定位 ffmpeg（`FFMPEG_BINARY` > `imageio-ffmpeg` > PATH）；`ffmpeg -i` 探测时长/分辨率/旋转；缩略图；按 fps 抽帧；中文错误 |
 | `app/detector.py` | 模型状态/下载校验、letterbox 预处理、ONNX Runtime CPU 推理、person 解码/NMS、坐标反变换、绘制标注图、检测器缓存 |
@@ -64,7 +75,7 @@ FastAPI (app/main.py)
 | `app/redact.py` | URL / Bearer / Authorization 头 / 密钥替换与 stderr 尾部提取 |
 | `app/security.py` | 上传文件名净化、扩展名白名单、本地导入根目录约束、`/media` 路径解析与目录穿越/符号链接越界防护 |
 | `app/timeutil.py` | `utc_now()` 统一 UTC ISO 时间 |
-| `app/static/` | 中文单页界面（无外部 CDN）：本地导入、GB28181 单路取流/录制、NVR 已保存录像查询/拉取、视频列表、检测结果、任务状态 |
+| `app/static/` | 中文单页界面（无外部 CDN）：本地导入、GB28181 单路取流/录制、NVR 已保存录像查询/拉取、人形活动索引/片段播放/时间段下载（独立 `#activityCard`）、视频列表、检测结果、任务状态 |
 | `scripts/download_model.py` | 独立下载/校验 YOLO11n ONNX 模型 |
 | `tests/` | pytest：配置、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke |
 
@@ -79,6 +90,9 @@ FastAPI (app/main.py)
 | `analyses` | `id`, `video_id`, `task_id`, `status`, `frame_fps`, `confidence_threshold`, `iou_threshold`, `input_size`, `max_frames`, `model_name`, `frames_total`, `frames_with_person`, `total_detections`, `max_persons`, `first_seen_sec`, `last_seen_sec`, `max_persons_sec`, `avg_inference_ms`, `total_elapsed_ms`, `error`, 时间戳 | 每次分析的配置与摘要；一个视频可多次分析，最新者用于详情/结果页 |
 | `frames` | `id`, `analysis_id`, `video_id`, `frame_index`, `timestamp_sec`, `image_path`, `annotated_path`, `width`, `height`, `person_count`, `inference_ms` | 抽帧记录、原帧/标注图相对路径；`frame_index` 从 0 开始，时间 = `frame_index / frame_fps` |
 | `detections` | `id`, `frame_id`, `analysis_id`, `video_id`, `class_id`（恒 0）, `class_name`（`person`）, `confidence`, `x1`, `y1`, `x2`, `y2`, `timestamp_sec` | 检测框（原图像素坐标） |
+| `activity_segments` | `id`, `channel_id`, `start_time`, `end_time`, `duration_sec`, `max_persons`, `avg_persons`, `max_confidence`, `avg_confidence`, `samples`, `sample_fps`, `model_name`, `source_task_id`, `reused`, `created_at`, `updated_at` | 人形活动时间段（按通道合并存储；固定 1fps，相邻检出时间戳差 ≤30s 合并；`reused=1` 表示最近一次覆盖该片段的扫描直接复用缓存） |
+| `activity_scan_chunks` | `id`, `task_id`, `channel_id`, `window_start`, `window_end`, `status`（`pending/running/succeeded/failed/cancelled`）, `reused`, `recordings_total`, `frames_total`, `frames_with_person`, `segments_count`, `sample_fps`, `error`, `created_at`, `updated_at` | 扫描分块与覆盖状态；仅 `succeeded` 计入覆盖率/续扫复用；重启时 running→failed、pending→cancelled |
+| `temp_media` | `id`, `kind`（`playback/download`）, `task_id`, `channel_id`, `start_time`, `end_time`, `file_path`, `filename`, `size_bytes`, `duration_sec`, `source_codec`, `created_at`, `expires_at`, `deleted_at`, `delete_reason` | 临时播放/下载文件登记与 TTL 清理；不占用 `data/videos` 1GB 统计 |
 
 外键：`tasks.video_id → videos.id`（SET NULL）、`analyses/frames/detections → videos/analyses/frames`（CASCADE）。索引覆盖 `analyses(video_id,id)`、`frames(analysis_id,frame_index)`、`detections(analysis_id,frame_id)`、`tasks(type,created_at)`。
 
@@ -120,6 +134,16 @@ FastAPI (app/main.py)
 | POST | `/api/gb28181/channels/{channel_id}/capture` | JSON `{duration_sec?, auto_analyze=true, ...分析选项}`；返回 202 任务 `gb28181_capture`；后台完成录制 → BYE → 下载 → 导入 → 分析 |
 | POST | `/api/gb28181/channels/{channel_id}/recordings/{recording_id}/import` | JSON `{auto_analyze=true, ...分析选项}`；返回 202 任务 `gb28181_import`；下载已有录制片段并导入/分析 |
 | GET | `/media/{rel_path}` | 受控媒体文件服务（安全解析，见第 4 节） |
+| GET | `/api/activity/config` | 活动索引/播放/下载限制与流量说明（不调用乐橙云；`transcode:false`） |
+| POST | `/api/activity/scans` | 创建 `activity_scan` 任务（`{channel_id,start,end}`；≤24h；已有活动扫描 409） |
+| GET | `/api/activity/scans`、`/api/activity/scans/{task_id}` | 扫描任务列表 / 状态、进度、分块与覆盖范围 |
+| POST | `/api/activity/scans/{task_id}/cancel` | 取消扫描（安全停止当前拉取/清理，已完成分块保留） |
+| GET | `/api/activity/segments` | 查询活动时间段（`start/end` 或 `date` 或 `start_date/end_date` + `tz_offset`；返回 `segments/coverage`） |
+| POST | `/api/activity/play` | 创建 `activity_playback` 任务（原始 MP4 不转码；>10min 截断并提示） |
+| GET/DELETE | `/api/activity/play/{id}/file`、`/download`、`/api/activity/play/{id}` | inline 播放文件（Range）、原文件下载（attachment）、结束/关闭清理临时文件 |
+| POST | `/api/gb28181/channels/{id}/download` | 创建 `nvr_download` 任务（任意时间段；≤10min/大小上限；超时长 400；不转码） |
+| GET/DELETE | `/api/gb28181/downloads/{id}/file`、`/api/gb28181/downloads/{id}` | 附件下载（Range；完整下载后自动删本地临时文件）/主动清理 |
+| GET | `/api/tasks?type=` | 新增 `activity_scan`/`activity_playback`/`nvr_download` |
 
 通用错误约定：参数/路径/导入问题 400；未配置 MiBeeNvr 503；MiBeeNvr 上游/网络/鉴权错误 502；资源不存在 404；上传超限 413；任务执行失败记录在任务 `status=failed` 与 `error`，不阻塞 HTTP 请求。
 
@@ -163,3 +187,10 @@ FastAPI (app/main.py)
 - 分析成功：立即删除源文件并标记 `file_deleted_reason=analysis_completed`；DB `videos/analyses/frames/detections`、缩略图、抽帧原图、标注图均保留，结果页/导出不依赖源视频。
 - 分析失败：保留源视频便于重试；未自动分析视频保留源视频。
 - 对外序列化 `file_available`（源文件存在且未标记删除）与 `file_url`（不可用时为 null）；`/api/storage` 与页面小字展示占用。
+
+### 8.3 活动索引 / 播放 / 下载临时文件
+- 活动扫描临时文件：`data/tmp/activity_<task>_<chunk>/`（原始下载片段 + 抽帧），分块结束即删；不写入 `data/videos/`、不建立 `videos` 记录。
+- 播放临时文件：`data/playback/<playback_id>.mp4`；下载临时文件：`data/downloads/<download_id>.mp4`；登记在 `temp_media`，不占用 `data/videos` 1GB 配额，`data/` 已忽略不提交。
+- 清理：播放结束/关闭 → `DELETE /api/activity/play/{id}`；下载完整 GET 完成 → BackgroundTask 立即删除本地临时文件（`delete_reason=download_completed`）；Range/取消/失败/闲置 → `DELETE` 或 TTL 清理线程（`CLEANUP_INTERVAL_SEC` 周期，`PLAYBACK_TTL_SEC`/`DOWNLOAD_TTL_SEC` 到期）与服务启动清理；遗留 `data/tmp/{activity_,play_,down_,nvr_}*` 由清理函数按 TTL/1 小时清理。
+- VPS 不留存：扫描/播放/下载每次拉取产生的录制片段在本地下载成功后立即调用 `delete_recording`（DELETE + 404 复核 + SSH 文件不存在确认）；超限/下载失败也会尽力删除本次 VPS 录像；删除失败任务失败并清理本地临时文件（不静默成功）。
+- 流量与串行：新任务与现有 GB 任务共用 `pipeline.operation_lock`，同一时刻只执行 1 路 NVR 拉流/检测；不调用乐橙云。

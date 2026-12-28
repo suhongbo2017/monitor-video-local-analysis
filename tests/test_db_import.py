@@ -64,7 +64,12 @@ def test_database_roundtrip_and_recovery(tmp_path: Path):
     db.update_video_status(video_id, "analyzing")
 
     recovered = db.recover_interrupted_tasks()
-    assert recovered == {"tasks": 1, "analyses": 1, "videos": 1}
+    assert recovered == {
+        "tasks": 1,
+        "analyses": 1,
+        "videos": 1,
+        "activity_chunks": 0,
+    }
     assert db.get_task("task-queued")["status"] == "failed"
     assert db.get_task("task-queued")["error"] == "服务重启，任务中断，请重新提交"
     assert db.get_analysis(analysis["id"])["status"] == "failed"

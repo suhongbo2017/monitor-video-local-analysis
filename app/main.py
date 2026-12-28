@@ -12,12 +12,14 @@ from typing import Any, NoReturn
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__
+from .activity import ActivityConflictError, ActivityService, ResourceNotFoundError
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .db import Database
 from .detector import DetectorManager, model_status
@@ -34,11 +36,14 @@ from .mibeenvr import (
 from .pipeline import VideoPipeline
 from .redact import redact_text
 from .schemas import (
+    ActivityPlayRequest,
+    ActivityScanRequest,
     AnalyzeRequest,
     GbCaptureRequest,
     GbHistoryFetchRequest,
     GbImportRequest,
     LocalImportRequest,
+    NvrDownloadRequest,
     dump_model,
 )
 from .security import (
@@ -207,6 +212,7 @@ def create_app(
         detector_factory=detector_factory,
     )
     importer: VideoImporter = pipeline.importer
+    activity = ActivityService(pipeline)
     tunnel: MiBeeNvrTunnel | None = None
     if settings.mibeenvr_tunnel_enabled:
         tunnel = MiBeeNvrTunnel(
@@ -233,11 +239,21 @@ def create_app(
                 len(storage_cleanup["deleted_video_ids"]),
                 storage_cleanup["deleted_video_ids"],
             )
+        try:
+            expired = activity.cleanup_expired()
+            if expired["removed"]:
+                logger.info(
+                    "服务启动：已清理 %s 个过期临时播放/下载文件", expired["removed"]
+                )
+        except Exception as exc:
+            logger.error("服务启动清理过期临时文件失败：%s", type(exc).__name__)
+        activity.start_cleanup_thread()
         if tunnel is not None:
             tunnel.start()
         try:
             yield
         finally:
+            activity.stop_cleanup_thread()
             task_manager.shutdown(wait=False)
             if tunnel is not None:
                 tunnel.stop()
@@ -252,6 +268,7 @@ def create_app(
     app.state.settings = settings
     app.state.db = db
     app.state.pipeline = pipeline
+    app.state.activity = activity
     app.state.mibee_client = mibee_client
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
@@ -472,6 +489,7 @@ def create_app(
             ],
             "model": model_status(settings, verify=False),
             "gb28181": gb28181_status(),
+            **activity.limits(),
         }
 
     # ---------------- 视频导入 ----------------
@@ -760,10 +778,16 @@ def create_app(
             "gb28181_capture",
             "gb28181_import",
             "gb28181_history",
+            "activity_scan",
+            "activity_playback",
+            "nvr_download",
         }:
             raise HTTPException(
                 status_code=400,
-                detail="type 仅支持 analysis、gb28181_capture、gb28181_import 或 gb28181_history",
+                detail=(
+                    "type 仅支持 analysis、gb28181_capture、gb28181_import、"
+                    "gb28181_history、activity_scan、activity_playback 或 nvr_download"
+                ),
             )
         return {"items": [_task_public(t) for t in db.list_tasks(limit, type)]}
 
@@ -950,6 +974,208 @@ def create_app(
                 "status": task["status"],
             },
         )
+
+    # ---------------- 人形活动索引 / 片段播放 / 任意时间段下载 ----------------
+
+    def _media_filename(row: dict[str, Any], fallback: str) -> str:
+        name = str(row.get("filename") or fallback)
+        name = name.replace('"', "").replace("\r", "").replace("\n", "")
+        return name or fallback
+
+    @app.get("/api/activity/config")
+    def activity_config() -> dict[str, Any]:
+        return activity.limits()
+
+    @app.post("/api/activity/scans", status_code=202)
+    def activity_scan_start(
+        req: ActivityScanRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        payload = dump_model(req) if req is not None else {}
+        try:
+            task = activity.submit_scan(payload)
+        except ActivityConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task": _task_public(task),
+                "task_id": task["id"],
+                "status": task["status"],
+                "params": task.get("params"),
+            },
+        )
+
+    @app.get("/api/activity/scans")
+    def activity_scan_list(
+        limit: int = Query(20, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return {
+            "items": [_task_public(t) for t in activity.list_scans(limit=limit)]
+        }
+
+    @app.get("/api/activity/scans/{task_id}")
+    def activity_scan_status(task_id: str) -> dict[str, Any]:
+        try:
+            status = activity.get_scan_status(task_id)
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        task = status["task"]
+        return {
+            "task": _task_public(task),
+            "chunks": status["chunks"],
+            "coverage": status["coverage"],
+            "progress": task.get("progress"),
+            "message": task.get("message"),
+            "error": task.get("error"),
+        }
+
+    @app.post("/api/activity/scans/{task_id}/cancel")
+    def activity_scan_cancel(task_id: str) -> dict[str, Any]:
+        try:
+            return activity.cancel_scan(task_id)
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/activity/segments")
+    def activity_segments(
+        channel_id: str = Query(""),
+        start: str = Query(""),
+        end: str = Query(""),
+        date: str = Query(""),
+        start_date: str = Query(""),
+        end_date: str = Query(""),
+        tz_offset: str = Query(""),
+    ) -> dict[str, Any]:
+        try:
+            return activity.query_segments(
+                channel_id=channel_id,
+                start=start,
+                end=end,
+                date_value=date,
+                start_date=start_date,
+                end_date=end_date,
+                tz_offset=tz_offset,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(str(exc), secrets=stats_secrets, limit=400),
+            ) from exc
+
+    @app.post("/api/activity/play", status_code=202)
+    def activity_play_start(
+        req: ActivityPlayRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        payload = dump_model(req) if req is not None else {}
+        try:
+            task, notice = activity.submit_playback(payload)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        params = task.get("params") or {}
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task": _task_public(task),
+                "task_id": task["id"],
+                "status": task["status"],
+                "playback_sec": params.get("duration_sec"),
+                "clamped": bool(params.get("clamped")),
+                "notice": notice,
+                "params": params,
+            },
+        )
+
+    @app.get("/api/activity/play/{playback_id}/file", include_in_schema=False)
+    def activity_play_file(playback_id: str) -> FileResponse:
+        try:
+            row, target = activity.resolve_media(playback_id, "playback")
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        filename = _media_filename(row, f"{playback_id}.mp4")
+        return FileResponse(
+            target,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "Accept-Ranges": "bytes",
+            },
+        )
+
+    @app.get("/api/activity/play/{playback_id}/download")
+    def activity_play_download(playback_id: str) -> FileResponse:
+        try:
+            row, target = activity.resolve_media(playback_id, "playback")
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        filename = _media_filename(row, f"{playback_id}.mp4")
+        return FileResponse(
+            target,
+            media_type="video/mp4",
+            filename=filename,
+            headers={"Accept-Ranges": "bytes"},
+        )
+
+    @app.delete("/api/activity/play/{playback_id}")
+    def activity_play_delete(playback_id: str) -> dict[str, Any]:
+        try:
+            return activity.delete_media(playback_id, "playback", reason="ended")
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/gb28181/channels/{channel_id}/download", status_code=202)
+    def gb28181_download_start(
+        channel_id: str,
+        req: NvrDownloadRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        payload = dump_model(req) if req is not None else {}
+        try:
+            task = activity.submit_download(channel_id, payload)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task": _task_public(task),
+                "task_id": task["id"],
+                "status": task["status"],
+                "max_download_sec": settings.download_max_sec,
+                "max_download_mb": settings.download_max_mb,
+                "params": task.get("params"),
+            },
+        )
+
+    @app.get("/api/gb28181/downloads/{download_id}/file")
+    def gb28181_download_file(
+        download_id: str, request: Request
+    ) -> FileResponse:
+        try:
+            row, target = activity.resolve_media(download_id, "download")
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        filename = _media_filename(row, f"{download_id}.mp4")
+        # 完整下载（非 Range 分段）响应发送完成后立即清理本地临时文件；
+        # Range/失败/取消场景由 TTL 清理线程或 DELETE 接口清理。
+        background = None
+        if request.method == "GET" and not request.headers.get("range"):
+            background = BackgroundTask(
+                activity.delete_media, download_id, "download", "download_completed"
+            )
+        return FileResponse(
+            target,
+            media_type="video/mp4",
+            filename=filename,
+            headers={"Accept-Ranges": "bytes"},
+            background=background,
+        )
+
+    @app.delete("/api/gb28181/downloads/{download_id}")
+    def gb28181_download_delete(download_id: str) -> dict[str, Any]:
+        try:
+            return activity.delete_media(download_id, "download", reason="cancelled")
+        except ResourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

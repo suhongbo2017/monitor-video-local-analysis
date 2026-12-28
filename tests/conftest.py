@@ -193,7 +193,7 @@ def wait_task() -> Callable[..., dict[str, Any]]:
             resp = client.get(f"/api/tasks/{task_id}")
             assert resp.status_code == 200, resp.text
             last = resp.json()
-            if last["status"] in {"succeeded", "failed"}:
+            if last["status"] in {"succeeded", "failed", "cancelled"}:
                 return last
             time.sleep(0.05)
         raise AssertionError(f"任务超时未结束：{task_id}，最后状态：{last}")
