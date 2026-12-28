@@ -354,7 +354,7 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
 $env:FRONTEND_E2E_URL="http://127.0.0.1:8010"; .\.venv\Scripts\python.exe -m pytest -q tests\test_frontend_browser.py
 ```
 
-结果：`37 passed, 2 skipped`（2 个 skip 为 Windows 当前权限不支持创建符号链接的路径安全用例）。覆盖配置校验、MiBeeNvr Mock HTTP 客户端、通道列表、手动 INVITE/BYE、录制下载导入/分析全流程与失败分支（INVITE 失败清理、BYE 后无新录制、下载失败脱敏、缺失片段等）、本地导入/分析、路径安全、检测器后处理、真实 headless Chrome 页面 smoke。
+结果：`45 passed, 2 skipped`（2 个 skip 为 Windows 当前权限不支持创建符号链接的路径安全用例）。覆盖配置校验、MiBeeNvr Mock HTTP 客户端、通道列表、手动 INVITE/BYE、录制下载导入/分析全流程与失败分支（INVITE 失败清理、BYE 后无新录制、下载失败脱敏、缺失片段等）、本地导入/分析、路径安全、检测器后处理、真实 headless Chrome 页面 smoke，以及 SSH 隧道端口复用/命令选项/断线重连退避（`tests/test_tunnel.py`）。真实隧道验证：已有手工隧道 `127.0.0.1:19090` 被应用启动直接复用（ssh 进程仍只有原手工进程），`127.0.0.1:8000` 重启后健康检查正常、通道接口返回 43 条、headless Chrome 页面 smoke 通过；另用本地端口 19091 -> VPS 19090 验证真实 ssh 自动建立、通道可加载并在停止后仅清理自身子进程。
 
 ### 6.2 真实 VPS / MiBeeNvr 30 秒链路验证
 
