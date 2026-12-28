@@ -119,7 +119,7 @@ FastAPI (app/main.py)
 | POST | `/api/videos/import-local` | JSON `{path, auto_analyze}`；返回 201 `{video, task}` |
 | GET | `/api/videos` | `limit`(1–200，默认 50)、`offset`；返回列表（含 `latest_analysis` 摘要）与 `total` |
 | PATCH | `/api/videos/{video_id}` | 重命名视频：JSON `{name}`；trim 后 1–120 字符、非空、拒绝控制字符；仅更新 `original_name`（不动磁盘文件/分析结果）；返回 `{video}`；400/404 |
-| DELETE | `/api/videos/{video_id}` | 删除视频及归属媒体文件/分析/帧/检测/任务记录；同步 `/api/storage`；存在 queued/running 任务或分析中返回 409；路径越界/非归属路径跳过；200 JSON / 404 |
+| DELETE | `/api/videos/{video_id}` | 删除视频及归属媒体文件/分析/帧/检测/任务记录；同步 `/api/storage`；存在 queued/running 任务或分析中 409；文件被占用时暂存/回滚并返回 409（未修改数据），短暂占用退避重试；路径越界/非归属/其它视频帧目录跳过；200 JSON（含 `deleted_files/skipped_paths/records/storage`）/ 404 |
 | GET | `/api/videos/{video_id}` | 视频详情、`latest_analysis`、`latest_task` |
 | POST | `/api/videos/{video_id}/analyze` | JSON：`frame_fps` / `frame_interval_seconds`（二选一）、`confidence_threshold`、`iou_threshold`、`max_frames`、`input_size`；返回 202 `{task, task_id, status}`；未知视频 404、参数非法 400 |
 | GET | `/api/videos/{video_id}/results` | `analysis_id`（可选，默认最新）、`only_with_person`；返回 `{video, analysis, frames[], counts}`；尚未分析 404 |
@@ -170,6 +170,7 @@ FastAPI (app/main.py)
 1. `GET /api/gb28181/channels/{id}/records?start=&end=` 校验 RFC3339/时区/范围（≤7 天）并调用 MiBeeNvr 设备侧 RecordInfo 查询（只读），归一化 `name/start_time/end_time/duration_sec`（不回传设备侧 `file_path`）。
 2. `POST /api/gb28181/channels/{id}/records/fetch` 校验参数、`mode`（playback/download），按 `MIBEENVR_HISTORY_MAX_FETCH_SEC` 从 start 截断窗口；创建 `gb28181_history` 后台任务。
 3. 后台任务读取通道/摄像头，记录拉取前录制 ID 基线；`POST /api/gb28181/channels/{id}/playback|download` 启动单路拉取。
+3.5 启动前先按请求窗口调用 `list_channel_records` 检查是否有已保存录像（无录像立即失败并提示，不启动回放/下载）；若该通道当前存在残留活动会话（上次进程异常退出等），先调用 `DELETE .../playback|download` 并确认 `active=false` 后继续。
 4. 按 `MIBEENVR_POLL_INTERVAL_SEC` 轮询 `GET .../playback|download` 的 `active/frames`，最长 `MIBEENVR_HISTORY_TIMEOUT_SEC`；超时/状态异常仍在活动时 `DELETE .../playback|download` 清理；0 帧结束或超时立即失败并返回中文错误 + 手动兜底提示（提示从 MiBeeNvr/客户端导出后本地导入）。
 5. 观测到帧且会话结束后，等待新录制 ID 落盘（`MIBEENVR_RECORDING_WAIT_SEC`）；未发现新可下载片段则失败。
 6. 复用 `_process_gb_recordings` 下载、登记（`source=gb28181`，`source_ref.origin=nvr_history`）、删除 VPS 上对应录像并复核、按需调用 `_execute_analysis`（成功后删除本地源视频）；结果写入任务 `result`。

@@ -56,10 +56,12 @@
     autoRefreshTimer: null,
     refreshInFlight: false,
     videosLoading: false,
+    videosReloadQueued: false,
     tasksLoading: false,
     videosSignature: "",
     tasksSignature: "",
     channelSignature: "",
+    channelsError: "",
     lib: { search: "", source: "", status: "", sort: "newest", menuOpenId: null, drawerVideoId: null },
     result: {
       videoId: null, data: null, loadingKey: null, retryKey: "", onlyPerson: false,
@@ -195,12 +197,30 @@
     el.textContent = "";
   }
 
+  function localServiceHint() {
+    const host = (typeof location !== "undefined" && location.host) ? location.host : "127.0.0.1:8000";
+    return `无法连接本地服务（${host}）：服务可能未启动或已退出，请确认 8000 常驻进程正常运行后重试`;
+  }
+
   async function api(url, options) {
     const opts = Object.assign({}, options || {});
-    const resp = await fetch(url, opts);
+    let resp;
+    try {
+      resp = await fetch(url, opts);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("请求超时，请稍后重试");
+      }
+      const netErr = new Error(localServiceHint());
+      netErr.network = true;
+      netErr.cause = err;
+      throw netErr;
+    }
     const contentType = resp.headers.get("content-type") || "";
     let data = null;
-    if (contentType.includes("application/json")) {
+    if (resp.status === 204) {
+      data = null;
+    } else if (contentType.includes("application/json")) {
       data = await resp.json().catch(() => null);
     } else {
       data = await resp.text().catch(() => null);
@@ -211,6 +231,9 @@
         detail = detail.map((item) => (item && item.msg) || JSON.stringify(item)).join("；");
       } else if (detail && typeof detail === "object") {
         detail = JSON.stringify(detail);
+      }
+      if (resp.status === 502 && /MiBeeNvr|连接|超时|上游/.test(String(detail || ""))) {
+        detail = `${detail}（请检查本机 SSH 隧道 127.0.0.1:19090 与 VPS MiBeeNvr；应用会自动重连隧道，稍后可重试）`;
       }
       const err = new Error(detail || `请求失败（HTTP ${resp.status}）`);
       err.status = resp.status;
@@ -993,17 +1016,29 @@
         const name = raw.trim();
         if (!name) throw new Error("视频名称不能为空");
         if (name.length > 120) throw new Error("视频名称长度不能超过 120 个字符");
-        const data = await api(`/api/videos/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name }),
-        });
+        let data;
+        try {
+          data = await api(`/api/videos/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name }),
+          });
+        } catch (err) {
+          if (err.status === 404) {
+            closeModal();
+            toast(`视频 #${id} 已不存在（可能已在其它页面删除），已刷新视频列表与存储统计`, "err");
+            await Promise.all([loadVideos(true), loadStorage(), loadTasks()]);
+            return;
+          }
+          toast(`重命名视频失败：${err.message}`, "err");
+          throw err;
+        }
         const updated = (data && data.video) || {};
         closeModal();
         const local = findVideo(id);
         if (local) local.original_name = updated.original_name || name;
         toast(`已重命名视频 #${id}：「${oldName}」→「${updated.original_name || name}」`, "ok");
-        await loadVideos();
+        await Promise.all([loadVideos(true), loadStorage()]);
         if (state.result.data && Number(state.result.data.video && state.result.data.video.id) === id) {
           state.result.data.video.original_name = updated.original_name || name;
           renderResults();
@@ -1041,11 +1076,17 @@
       kv,
       api: `DELETE /api/videos/${id}`,
       onConfirm: async () => {
+        let alreadyGone = false;
         try {
           await api(`/api/videos/${encodeURIComponent(id)}`, { method: "DELETE" });
         } catch (err) {
-          toast(`删除视频失败：${err.message}`, "err");
-          throw err;
+          if (err.status === 404) {
+            alreadyGone = true;
+          } else {
+            toast(`删除视频失败：${err.message}`, "err");
+            if (err.status === 409) await Promise.all([loadVideos(true), loadTasks()]);
+            throw err;
+          }
         }
         closeModal();
         if (Number(state.lib.drawerVideoId) === id) closeDrawer();
@@ -1059,8 +1100,14 @@
         state.videosSignature = "";
         renderLibrary();
         renderOverview();
-        toast(`已删除视频 #${id}「${name}」及其媒体文件、检测结果与任务记录`, "ok");
-        await Promise.all([loadVideos(), loadStorage(), loadTasks(), loadHealth()]);
+        toast(
+          alreadyGone
+            ? `视频 #${id} 已不存在（可能已在其它页面删除），已刷新视频列表与存储统计`
+            : `已删除视频 #${id}「${name}」及其媒体文件、检测结果与任务记录`,
+          alreadyGone ? "info" : "ok"
+        );
+        const loaded = await Promise.allSettled([loadVideos(true), loadStorage(), loadTasks(), loadHealth()]);
+        if (loaded[0] && loaded[0].status === "rejected") toast("刷新视频列表失败：" + (loaded[0].reason && loaded[0].reason.message || "未知错误"), "err");
         renderTopStatus();
         if (state.view === "results") renderResults();
         if (state.view === "overview") renderOverview();
@@ -1104,8 +1151,11 @@
     return opts;
   }
 
-  async function loadVideos() {
-    if (state.videosLoading) return;
+  async function loadVideos(force) {
+    if (state.videosLoading) {
+      if (force) state.videosReloadQueued = true;
+      return;
+    }
     state.videosLoading = true;
     try {
       const data = await api("/api/videos?limit=100&offset=0");
@@ -1125,6 +1175,10 @@
       toast("加载视频列表失败：" + err.message, "err");
     } finally {
       state.videosLoading = false;
+      if (state.videosReloadQueued) {
+        state.videosReloadQueued = false;
+        await loadVideos();
+      }
     }
   }
 
@@ -1602,7 +1656,10 @@
   function selectedChannel(selectId, label) {
     const select = $(selectId);
     const channelId = select ? select.value : "";
-    if (!channelId) throw new Error("请先点击「刷新设备与通道」并选择通道");
+    if (!channelId) {
+      const suffix = state.channelsError ? `（获取通道失败：${state.channelsError}）` : "";
+      throw new Error(`请先点击「刷新设备与通道」并选择通道${suffix}`);
+    }
     const channel = state.channels.find((item) => String(item.id) === String(channelId));
     return {
       channelId,
@@ -1626,8 +1683,10 @@
     const ids = ["gbChannel", "nvrChannel", "actChannel"];
     const prev = {};
     ids.forEach((id) => { const el = $(id); prev[id] = el ? el.value : ""; });
+    const nvrHint = $("nvrChannelsHint");
+    if (nvrHint && !nvrHint.textContent) nvrHint.textContent = state.channelsError ? "获取失败" : "";
     if (!state.channels.length) {
-      const empty = `<option value="">未获取到通道（请先刷新设备与通道）</option>`;
+      const empty = `<option value="">未获取到通道（请点击「刷新设备与通道」重试）</option>`;
       ids.forEach((id) => { const el = $(id); if (el) el.innerHTML = empty; });
       return;
     }
@@ -1641,31 +1700,46 @@
 
   async function loadGbChannels() {
     const button = $("loadGbChannels");
+    const nvrButton = $("nvrLoadChannels");
     const hint = $("gbChannelsHint");
+    const nvrHint = $("nvrChannelsHint");
     if (button) button.disabled = true;
+    if (nvrButton) nvrButton.disabled = true;
     if (hint) hint.textContent = "正在读取 MiBeeNvr 设备与通道列表…";
+    if (nvrHint) nvrHint.textContent = "正在读取…";
     try {
       const data = await api("/api/gb28181/channels");
       state.channels = data.channels || [];
+      state.channelsError = "";
       renderChannelOptions();
       const count = state.channels.length;
       const deviceCount = (data.devices || []).length;
+      if (nvrHint) nvrHint.textContent = `已获取 ${count} 个通道`;
       if (!count) {
         if (hint) hint.textContent = "MiBeeNvr 返回 0 个通道，请确认设备已注册在线。";
         if ($("gbRecordsBody")) $("gbRecordsBody").innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;padding:16px">未获取到通道。</td></tr>`;
         return;
       }
       if (hint) hint.textContent = `已获取 ${deviceCount} 台设备、${count} 个通道。默认只单路 INVITE，录完立即 BYE。`;
+      hideNvrFallback();
+      if (state.view === "nvr") setNvrResult(`已重新获取 ${count} 个通道，请选择通道与时间后点击「查询 NVR 录像」。`, "info");
       await loadGbRecords();
       if (state.view === "activity") loadActivitySegments();
     } catch (err) {
       state.channels = [];
+      state.channelsError = err.message;
       renderChannelOptions();
       if (hint) hint.textContent = "获取通道失败：" + err.message;
+      if (nvrHint) nvrHint.textContent = "获取失败：" + err.message;
       setGbResult(`获取设备/通道失败：${esc(err.message)}`, "err");
+      if (state.view === "nvr") {
+        setNvrResult(`获取通道失败：${esc(err.message)}。请确认 127.0.0.1:19090 SSH 隧道与 VPS MiBeeNvr 可用后点击「刷新设备与通道」重试。`, "err");
+        showNvrFallback(err.message);
+      }
       toast("获取国标通道失败：" + err.message, "err");
     } finally {
       if (button) button.disabled = false;
+      if (nvrButton) nvrButton.disabled = false;
     }
   }
 
@@ -1928,7 +2002,14 @@
         $("nvrResult").classList.remove("hidden");
       }
     }
-    if (!r.query) return;
+    if ($("nvrChannelsHint") && state.channelsError) $("nvrChannelsHint").textContent = "获取失败：" + state.channelsError;
+    if (!r.query) {
+      if (state.channelsError && !r.loading) {
+        setNvrResult(`获取通道失败：${esc(state.channelsError)}。请确认 127.0.0.1:19090 SSH 隧道与 VPS MiBeeNvr 可用后点击「刷新设备与通道」重试。`, "err");
+        showNvrFallback(state.channelsError);
+      }
+      return;
+    }
     const q = r.query;
     const records = r.records || [];
     if ($("nvrRecordsCount")) $("nvrRecordsCount").textContent = `共 ${records.length} 段 · ${q.channelName || q.channelId} · ${fmtIso(q.start)} ~ ${fmtIso(q.end)}`;
@@ -1954,7 +2035,8 @@
       if (endMs <= startMs) throw new Error("结束时间必须晚于开始时间");
       if (endMs - startMs > 7 * 24 * 3600 * 1000) throw new Error("查询时间范围不能超过 7 天");
     } catch (err) {
-      setNvrResult(`查询参数错误：${esc(err.message)}`, "err");
+      const extra = state.channelsError ? `（最近一次获取通道失败：${state.channelsError}；请确认 127.0.0.1:19090 SSH 隧道与 VPS MiBeeNvr 可用后点击「刷新设备与通道」重试）` : "";
+      setNvrResult(`查询参数错误：${esc(err.message)}${esc(extra)}`, "err");
       toast(err.message, "err");
       return;
     }
@@ -3490,6 +3572,7 @@
     if ($("gbBye")) $("gbBye").addEventListener("click", manualGbBye);
     if ($("gbRefreshRecords")) $("gbRefreshRecords").addEventListener("click", loadGbRecords);
     if ($("nvrQuery")) $("nvrQuery").addEventListener("click", queryNvrRecords);
+    if ($("nvrLoadChannels")) $("nvrLoadChannels").addEventListener("click", loadGbChannels);
     if ($("nvrUseLast24h")) $("nvrUseLast24h").addEventListener("click", () => {
       resetNvrRange();
       toast("已重置为近 24 小时", "ok");

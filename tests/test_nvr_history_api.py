@@ -447,6 +447,82 @@ def _make_app(
     return app, settings, backend, detector
 
 
+def test_history_fetch_without_indexed_records_fails_fast_without_stream(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, _, backend, detector = _make_app(tmp_path, sample_video)
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH2}/records/fetch",
+            json={"start": QUERY_START, "end": "2026-12-28T03:00:30Z"},
+        )
+        assert submitted.status_code == 202, submitted.text
+        task = wait_task(client, submitted.json()["task_id"], timeout=10)
+        assert task["status"] == "failed"
+        error = task["error"]
+        assert "没有已保存录像" in error
+        assert "未启动设备回放/下载" in error
+        assert "导入本地视频" in error
+        assert backend.fetch_posts == []
+        assert backend.stop_calls == []
+        assert backend.downloads == []
+        assert detector.calls == 0
+
+
+def test_history_fetch_stops_stale_active_session_before_starting(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, _, backend, detector = _make_app(tmp_path, sample_video)
+    backend.fetch_state = {
+        "active": True,
+        "mode": "playback",
+        "channel": CH1,
+        "frames": 4,
+        "polls": 0,
+        "start": QUERY_START,
+        "end": "2026-12-28T03:00:30Z",
+    }
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/records/fetch",
+            json={
+                "start": QUERY_START,
+                "end": "2026-12-28T03:00:30Z",
+                "mode": "playback",
+                "auto_analyze": False,
+            },
+        )
+        assert submitted.status_code == 202, submitted.text
+        task = wait_task(client, submitted.json()["task_id"], timeout=15)
+        assert task["status"] == "succeeded", task
+        assert backend.stop_calls == [("playback", CH1)]
+        assert len(backend.fetch_posts) == 1
+        assert backend.fetch_state["active"] is False
+        warnings = task["result"].get("warnings") or []
+        assert any("残留" in item and "已停止" in item for item in warnings), warnings
+        assert detector.calls == 0
+
+
+def test_history_fetch_records_index_error_is_readable_and_redacted(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, _, backend, _ = _make_app(tmp_path, sample_video)
+    backend.record_query_error = (500, f"records boom {PASSWORD} http://leak.test/x")
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/records/fetch",
+            json={"start": QUERY_START, "end": "2026-12-28T03:00:30Z"},
+        )
+        assert submitted.status_code == 202, submitted.text
+        task = wait_task(client, submitted.json()["task_id"], timeout=10)
+        assert task["status"] == "failed"
+        error = task["error"]
+        assert "查询 NVR 录像索引失败" in error
+        assert "HTTP 500" in error and "records boom" in error
+        assert PASSWORD not in error and "leak.test" not in error
+        assert backend.fetch_posts == []
+
+
 QUERY_START = "2026-12-28T03:00:00Z"
 QUERY_END = "2026-12-28T03:10:00Z"
 

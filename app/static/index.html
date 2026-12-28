@@ -270,7 +270,7 @@
     <div class="card stack">
       <div class="card-head"><h3>查询条件</h3><span class="hint">时间范围最多 7 天 · 本地时间输入，前端转 ISO 发送 · 只读 RecordInfo</span></div>
       <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
-        <label class="field"><span class="lbl">通道</span><select id="nvrChannel"><option value="">请先刷新设备与通道</option></select></label>
+        <label class="field"><span class="lbl">通道 <span class="hint" id="nvrChannelsHint"></span></span><select id="nvrChannel"><option value="">请先刷新设备与通道</option></select></label>
         <label class="field"><span class="lbl">开始时间（本地时间）</span><input id="nvrStart" type="datetime-local" step="1"></label>
         <label class="field"><span class="lbl">结束时间（本地时间）</span><input id="nvrEnd" type="datetime-local" step="1"></label>
         <label class="field"><span class="lbl">拉取方式</span><select id="nvrMode"><option value="playback">回放（playback）</option><option value="download">下载（download）</option></select></label>
@@ -279,6 +279,7 @@
         <label class="check"><input id="nvrAutoAnalyze" type="checkbox" checked> 拉取后自动人形检测（使用「导入检测」中的分析设置）</label>
         <div class="row">
           <button class="btn btn-primary" type="button" id="nvrQuery">查询 NVR 录像</button>
+          <button class="btn" type="button" id="nvrLoadChannels">刷新设备与通道</button>
           <button class="btn" type="button" id="nvrUseLast24h">重置为近 24 小时</button>
         </div>
       </div>

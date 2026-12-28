@@ -54,7 +54,7 @@ from .security import (
     sanitize_original_name,
     validate_video_extension,
 )
-from .storage import VideoDeleteError
+from .storage import VideoDeleteBusyError, VideoDeleteError
 from .tasks import TaskManager
 from .timeutil import utc_now
 from .tunnel import MiBeeNvrTunnel, TunnelConfig
@@ -252,6 +252,16 @@ def create_app(
                 )
         except Exception as exc:
             logger.error("服务启动清理过期临时文件失败：%s", type(exc).__name__)
+        try:
+            stale = pipeline.storage.cleanup_pending_deletions()
+            if stale["removed"] or stale["failed"]:
+                logger.info(
+                    "服务启动：清理删除暂存目录 removed=%s failed=%s",
+                    len(stale["removed"]),
+                    len(stale["failed"]),
+                )
+        except Exception as exc:
+            logger.error("服务启动清理删除暂存目录失败：%s", type(exc).__name__)
         activity.start_cleanup_thread()
         if tunnel is not None:
             tunnel.start()
@@ -707,6 +717,8 @@ def create_app(
                 raise conflict
             try:
                 result = pipeline.storage.delete_video_completely(video_id)
+            except VideoDeleteBusyError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except VideoDeleteError as exc:
                 raise HTTPException(status_code=500, detail=str(exc)) from exc
         if not result.get("deleted"):

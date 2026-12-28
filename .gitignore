@@ -6,7 +6,6 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-
 # 本机密钥与运行时数据（绝不提交）
 .env
 .env.*
@@ -15,6 +14,9 @@ data/
 .cache/
 logs/
 *.log
+*.pid
+scripts/start.log
+daemon.stop
 
 # 模型权重与大文件（通过 scripts/download_model.py 获取）
 models/

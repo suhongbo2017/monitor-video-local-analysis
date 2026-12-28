@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
+import app.storage as storage_module
 from app.db import Database
 from app.main import create_app
 from conftest import build_settings, copy_sample
@@ -490,3 +493,181 @@ def test_delete_video_path_safety_skips_foreign_paths_and_keeps_other_files(
         assert outside_source.is_file() and outside_thumb.is_file()
         assert outside_frame.is_file()
         assert stray_thumb.is_file()
+
+
+def test_delete_video_skips_frame_files_outside_own_video_directory(
+    tmp_path: Path, sample_video: Path
+):
+    app, settings = _make_app(tmp_path, sample_video)
+    with TestClient(app) as client:
+        imported = _import(client)
+        video = imported["video"]
+        video_id = video["id"]
+        other_frames_dir = settings.frames_dir / "999999" / "analysis_1"
+        other_frames_dir.mkdir(parents=True, exist_ok=True)
+        other_file = other_frames_dir / "frame_000001.jpg"
+        other_file.write_bytes(b"other-video-frame")
+
+        db = Database(settings.db_path)
+        analysis = db.create_analysis(
+            video_id=video_id,
+            task_id=None,
+            frame_fps=1.0,
+            confidence_threshold=0.35,
+            iou_threshold=0.45,
+            input_size=640,
+            max_frames=10,
+            model_name="FakePersonDetector",
+        )
+        db.save_analysis_result(
+            analysis["id"],
+            [
+                {
+                    "video_id": video_id,
+                    "frame_index": 0,
+                    "timestamp_sec": 0.0,
+                    "image_path": "frames/999999/analysis_1/frame_000001.jpg",
+                    "annotated_path": None,
+                    "width": 100,
+                    "height": 100,
+                    "person_count": 0,
+                    "inference_ms": 1.0,
+                    "detections": [],
+                }
+            ],
+            {
+                "frames_total": 1,
+                "frames_with_person": 0,
+                "total_detections": 0,
+                "max_persons": 0,
+                "first_seen_sec": None,
+                "last_seen_sec": None,
+                "max_persons_sec": None,
+                "avg_inference_ms": 1.0,
+                "total_elapsed_ms": 1.0,
+            },
+        )
+        resp = client.delete(f"/api/videos/{video_id}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert "frames/999999/analysis_1/frame_000001.jpg" in body["skipped_paths"]
+        assert other_file.is_file()
+        assert client.get(f"/api/videos/{video_id}").status_code == 404
+
+
+def test_delete_video_busy_file_rolls_back_and_returns_409(
+    tmp_path: Path, sample_video: Path, monkeypatch: pytest.MonkeyPatch
+):
+    app, settings = _make_app(tmp_path, sample_video)
+    monkeypatch.setattr(storage_module, "_DELETE_RETRY_DELAYS", (0.0, 0.0))
+    with TestClient(app) as client:
+        imported = _import(client)
+        video = imported["video"]
+        video_id = video["id"]
+        stored_abs = settings.data_dir / video["stored_path"]
+        thumb_abs = settings.data_dir / video["thumbnail_path"]
+        assert stored_abs.is_file() and thumb_abs.is_file()
+        counts_before = _row_counts(settings.db_path, video_id)
+        storage_before = client.get("/api/storage").json()
+
+        real_move = storage_module._move_path
+        calls = {"n": 0}
+
+        def flaky_move(source: Path, destination: Path) -> None:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise PermissionError(13, "模拟文件被占用", str(source))
+            real_move(source, destination)
+
+        monkeypatch.setattr(storage_module, "_move_path", flaky_move)
+        resp = client.delete(f"/api/videos/{video_id}")
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert "占用" in detail and "未修改任何数据" in detail
+
+        # 第一个已暂存的文件必须回滚，DB 与存储统计保持不变
+        assert stored_abs.is_file() and thumb_abs.is_file()
+        assert _row_counts(settings.db_path, video_id) == counts_before
+        assert client.get("/api/storage").json() == storage_before
+        assert client.get(f"/api/videos/{video_id}").status_code == 200
+        assert list(settings.tmp_dir.glob("delete_*")) == []
+
+        monkeypatch.setattr(storage_module, "_move_path", real_move)
+        ok = client.delete(f"/api/videos/{video_id}")
+        assert ok.status_code == 200, ok.text
+        assert not stored_abs.exists() and not thumb_abs.exists()
+        assert client.get(f"/api/videos/{video_id}").status_code == 404
+        assert list(settings.tmp_dir.glob("delete_*")) == []
+
+
+def test_delete_video_retries_transient_busy_then_succeeds(
+    tmp_path: Path, sample_video: Path, monkeypatch: pytest.MonkeyPatch
+):
+    app, settings = _make_app(tmp_path, sample_video)
+    monkeypatch.setattr(storage_module, "_DELETE_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    with TestClient(app) as client:
+        imported = _import(client)
+        video = imported["video"]
+        video_id = video["id"]
+        stored_abs = settings.data_dir / video["stored_path"]
+        thumb_abs = settings.data_dir / video["thumbnail_path"]
+
+        real_replace = storage_module.os.replace
+        attempts = {"n": 0}
+
+        def transient_busy(source, destination) -> None:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise PermissionError(32, "模拟瞬时占用", str(source))
+            real_replace(source, destination)
+
+        monkeypatch.setattr(storage_module.os, "replace", transient_busy)
+        resp = client.delete(f"/api/videos/{video_id}")
+        assert resp.status_code == 200, resp.text
+        assert attempts["n"] >= 2
+        assert resp.json()["deleted"] is True
+        assert not stored_abs.exists() and not thumb_abs.exists()
+        assert client.get(f"/api/videos/{video_id}").status_code == 404
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="仅 Windows 文件占用语义可复现")
+def test_delete_video_windows_open_handle_returns_409_until_closed(
+    tmp_path: Path, sample_video: Path, monkeypatch: pytest.MonkeyPatch
+):
+    app, settings = _make_app(tmp_path, sample_video)
+    monkeypatch.setattr(storage_module, "_DELETE_RETRY_DELAYS", (0.0, 0.0))
+    with TestClient(app) as client:
+        imported = _import(client)
+        video = imported["video"]
+        video_id = video["id"]
+        stored_abs = settings.data_dir / video["stored_path"]
+        thumb_abs = settings.data_dir / video["thumbnail_path"]
+        handle = open(stored_abs, "rb")
+        try:
+            resp = client.delete(f"/api/videos/{video_id}")
+            assert resp.status_code == 409, resp.text
+            assert "占用" in resp.json()["detail"]
+            assert thumb_abs.is_file() and stored_abs.is_file()
+            assert client.get(f"/api/videos/{video_id}").status_code == 200
+        finally:
+            handle.close()
+        ok = client.delete(f"/api/videos/{video_id}")
+        assert ok.status_code == 200, ok.text
+        assert not stored_abs.exists() and not thumb_abs.exists()
+
+
+def test_delete_video_cleans_pending_staging_dirs_only(
+    tmp_path: Path, sample_video: Path
+):
+    app, settings = _make_app(tmp_path, sample_video)
+    with TestClient(app) as client:
+        stale = settings.tmp_dir / "delete_1_abcdef"
+        stale.mkdir(parents=True, exist_ok=True)
+        (stale / "x.mp4").write_bytes(b"stale")
+        keep = settings.tmp_dir / "playback_keep.mp4"
+        keep.write_bytes(b"keep")
+        storage = app.state.storage
+        result = storage.cleanup_pending_deletions()
+        assert "delete_1_abcdef" in result["removed"]
+        assert not stale.exists()
+        assert keep.is_file()

@@ -347,26 +347,28 @@ class VideoPipeline:
     def submit_analysis(
         self, video_id: int, options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        video = self.db.get_video(int(video_id))
-        if video is None:
-            raise LookupError("视频不存在")
-        if not self.storage.video_file_available(video):
-            raise ValueError(
-                "源视频已删除（分析完成后自动清理或超过存储上限已淘汰），无法重新分析；请重新导入视频"
+        # 与删除接口共用存储锁：避免“删除检查通过后又创建分析任务”的竞态
+        with self.storage.lock:
+            video = self.db.get_video(int(video_id))
+            if video is None:
+                raise LookupError("视频不存在")
+            if not self.storage.video_file_available(video):
+                raise ValueError(
+                    "源视频已删除（分析完成后自动清理或超过存储上限已淘汰），无法重新分析；请重新导入视频"
+                )
+            normalized = normalize_analysis_options(self.settings, options or {})
+            task_id = uuid4().hex
+            self.db.create_task(
+                task_id=task_id,
+                task_type="analysis",
+                params=normalized,
+                video_id=int(video_id),
+                message="排队中",
             )
-        normalized = normalize_analysis_options(self.settings, options or {})
-        task_id = uuid4().hex
-        self.db.create_task(
-            task_id=task_id,
-            task_type="analysis",
-            params=normalized,
-            video_id=int(video_id),
-            message="排队中",
-        )
-        self.tasks.submit(task_id, lambda: self.run_analysis_task(task_id))
-        task = self.db.get_task(task_id)
-        assert task is not None
-        return task
+            self.tasks.submit(task_id, lambda: self.run_analysis_task(task_id))
+            task = self.db.get_task(task_id)
+            assert task is not None
+            return task
 
     def run_analysis_task(self, task_id: str) -> None:
         task = self.db.get_task(task_id)
@@ -1111,6 +1113,48 @@ class VideoPipeline:
             )
         camera_id = str(channel.get("camera_id") or f"gb-{channel_id}")
         display = str(channel.get("name") or channel_id)
+        preflight_warnings: list[str] = []
+
+        report(3, f"检查 NVR 录像索引：{display}（{fetch_start} ~ {fetch_end}）...")
+        try:
+            indexed = client.list_channel_records(channel_id, fetch_start, fetch_end)
+        except Exception as exc:
+            raise Gb28181Error(
+                f"查询 NVR 录像索引失败：{self.error_text(exc)}。"
+                f"{_HISTORY_FALLBACK_HINT}"
+            ) from exc
+        if not indexed:
+            raise Gb28181Error(
+                f"所选时间段内 NVR 没有已保存录像（{fetch_start} ~ {fetch_end}），"
+                "已取消拉取，未启动设备回放/下载；请先点击「查询 NVR 录像」"
+                f"并选择有记录的时段后重试。{_HISTORY_FALLBACK_HINT}"
+            )
+
+        # 若上一个进程异常退出留下活动拉取会话，先停止它，避免新拉取被上游拒绝/串流
+        try:
+            active_status = client.get_channel_fetch_status(channel_id, mode=mode)
+        except Exception:
+            active_status = {"active": False}
+        if active_status.get("active"):
+            try:
+                client.stop_channel_fetch(channel_id, mode=mode)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    check = client.get_channel_fetch_status(channel_id, mode=mode)
+                    if not check.get("active"):
+                        preflight_warnings.append(
+                            f"已停止通道 {channel_id} 残留的 NVR {mode_label}会话"
+                        )
+                        break
+                else:
+                    preflight_warnings.append(
+                        f"通道 {channel_id} 仍有残留的 NVR {mode_label}会话，未能确认停止"
+                    )
+            except Exception as exc:
+                preflight_warnings.append(
+                    f"停止残留 NVR {mode_label}会话失败：{self.error_text(exc)}"
+                )
 
         report(5, f"查询拉取前已有录制列表：{display}")
         try:
@@ -1317,8 +1361,8 @@ class VideoPipeline:
             "videos": processed["videos"],
             "errors": processed["errors"],
         }
-        if cleanup_errors:
-            result["warnings"] = cleanup_errors
+        if cleanup_errors or preflight_warnings:
+            result["warnings"] = cleanup_errors + preflight_warnings
         return result
 
     def run_gb_capture_task(self, task_id: str) -> None:

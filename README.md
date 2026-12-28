@@ -3,7 +3,7 @@
 本地化的视频人形检测应用：支持**本地视频上传/导入**、**GB28181 国标取流/录制**与**NVR 已保存录像查询/拉取**（均对接 VPS 上的 MiBeeNvr API），使用 `ffmpeg + 本地 YOLO11n ONNX 模型（CPU）` 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
 
 - 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：顶部 8 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / NVR 录像 / 活动回放 / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义。
-- **视频重命名 / 删除**（item 59）：`PATCH /api/videos/{id}` 仅修改展示名称 `original_name`；`DELETE /api/videos/{id}` 删除视频归属源文件（若仍在）、缩略图、抽帧/标注图、检测结果与任务记录并同步存储统计；分析中/进行中任务返回 409。
+- **视频重命名 / 删除**（item 59）：`PATCH /api/videos/{id}` 仅修改展示名称 `original_name`；`DELETE /api/videos/{id}` 删除视频归属源文件（若仍在）、缩略图、抽帧/标注图、检测结果与任务记录并同步存储统计；分析中/进行中任务或 Windows 文件被占用返回 409（占用时整体回滚、不产生半删除状态；短暂占用自动退避重试）；前端对 200/204/400/404/409/500 与网络不可达均给出中文可读提示，并在删除/重命名后刷新列表与 `/api/storage` 统计。
 - GB28181 默认**只单路 INVITE**，录完立即 **BYE**，不自动 INVITE、不自动拉流；录制开关只在本次录制期间临时开启，结束后（含异常路径）恢复原值并校验。
 - **VPS 不保存录像**：每次从 MiBeeNvr 下载并登记录像到本地后，立即调用 MiBeeNvr 删除录像 API（`DELETE /api/recordings/{id}`）并复核录像记录 404；再通过 SSH 复核 VPS 上录像文件确实不存在（必要/API 不可用时用 SSH `rm -f` 兜底删除并再次复核）。删除失败明确写入任务 `errors` 与日志，不静默成功。
 - **本地存储策略**：`data/videos/` 源视频总量硬上限 1GB（`VIDEO_STORAGE_MAX_MB=1024`）；超限时从最旧的「已完成分析」视频开始删除源视频并重新核算直到不超限（正在分析/录制/下载、未分析视频不删；空间不足时拒绝新导入）。**分析成功后立即删除对应源视频文件**，保留 DB 记录、缩略图、抽帧原图与标注图；页面提供当前存储占用小字展示（`GET /api/storage`）。
@@ -70,6 +70,31 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCount
 - Swagger 接口文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/api/health>
 
+### 常驻运行（推荐；避免服务随终端/Orca 会话退出）
+
+直接在前台运行 `python -m app` 会在终端/终端所属会话结束时被一起回收，导致浏览器出现 `Failed to fetch`（8000 无监听）。推荐使用仓库根目录的 `start.cmd`（调用 `scripts/start.ps1` + `scripts/server_daemon.py`）：
+
+```powershell
+# 启动/复用 8000 常驻服务：已有健康实例时直接复用，不启动第二实例
+.\start.cmd
+# 查看端口/健康/PID/日志路径
+.\start.cmd -Status
+# 停止受管服务（只停止本项目的守护/`python -m app` 监听进程）
+.\start.cmd -Stop
+# 安装/移除当前用户登录自启动（保证重启登录后自动恢复 8000）
+.\start.cmd -InstallAutostart
+.\start.cmd -UninstallAutostart
+```
+
+工作方式与文件（运行文件全部被 `.gitignore` 忽略，不提交）：
+
+- `scripts/start.ps1` 先检查 `http://127.0.0.1:8000/api/health` 与端口监听；已有健康实例直接退出；端口被占但健康检查失败时拒绝再起第二个实例。
+- 未运行时通过 WMI `Win32_Process.Create` 启动 `scripts/server_daemon.py`：父进程是系统 `WmiPrvSE.exe`，不隶属于当前 PowerShell/Orca 会话，关闭终端后继续常驻。
+- 守护进程用文件锁保证单实例，启动 `.venv\Scripts\python.exe -m app`，子进程异常退出后 3 秒自动重启；收到 `-Stop` 标记后停止子进程并退出。
+- 日志：`logs/server.out.log`、`logs/server.err.log`、`logs/daemon.log`（超 5 MB 启动时轮转为 `.prev`）；PID：`logs/daemon.pid`、`logs/server.pid`；单实例锁/停止标记：`logs/daemon.lock`、`logs/daemon.stop`。
+- 登录自启动写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ImouVideoServer` 值（登录后隐藏运行 `scripts/start.ps1`），无需管理员权限；卸载用 `-UninstallAutostart`。
+- 手动排查仍可用前台命令 `.\.venv\Scripts\python.exe -m app`（请确认先 `.\start.cmd -Stop`，否则端口冲突）。
+
 说明：
 
 - 当前 VPS 约定：MiBeeNvr 监听 `127.0.0.1:19090`、SIP 单路、媒体端口仅开放 TCP 30000、auto-INVITE 关闭。**不要修改 VPS 上的 MiBeeNvr 配置、端口、安全组或 auto-INVITE 设置**；本机只用 SSH 隧道访问 API。
@@ -116,6 +141,9 @@ project-root/
 │   ├── redact.py        # URL / Bearer / Authorization / 密钥脱敏
 │   ├── schemas.py       # 请求体模型
 │   └── static/          # index.html / app.css / app.js（无 CDN）
+├── start.cmd            # 常驻启动/查看/停止/登录自启动入口（调用 scripts/start.ps1）
+├── scripts/start.ps1    # 端口/健康检查 + WMI 脱离会话启动守护 + 状态/停止/自启动
+├── scripts/server_daemon.py # 常驻守护进程（单实例、日志、异常重启、停止标记）
 ├── scripts/download_model.py
 ├── tests/               # pytest 测试（含真实 headless Chrome 前端 smoke）
 ├── docs/ARCHITECTURE.md # 架构、数据表、接口与 GB28181 流程
@@ -244,8 +272,8 @@ project-root/
 4. **NVR 已保存录像分析**（独立「NVR 录像」标签，复用同一组通道）：
    - 开始时间 / 结束时间默认**近 24 小时**（本地时间，可修改；支持最近 7 天内查询）；选择通道后点击 **查询 NVR 录像**，调用 MiBeeNvr `GET /api/gb28181/channels/{id}/records?start=<RFC3339>&end=<RFC3339>` 只读查询设备侧 `RecordInfo` 索引。
    - 结果列表显示每段录像的名称、开始/结束时间、时长；该时段无录像时显示空状态提示与手动兜底说明，不报错。
-   - 点击某段 **拉取并分析**（可选“回放 `playback`”或“下载 `download`”方式；勾选“拉取后自动人形检测”）：前端把所选片段与你查询的起止时间取交集，后端再按 `MIBEENVR_HISTORY_MAX_FETCH_SEC`（默认 120 秒）从开始时间截断，提交 `gb28181_history` 后台任务：单路启动设备回放/下载 → 轮询状态与帧数 → 会话结束或超时后确认停止（避免残留活动流）→ 等待新录制片段落盘 → 下载到 `data/videos/` → 登记为 `source=gb28181` 视频（`source_ref.origin=nvr_history`）并立即删除 MiBeeNvr 上该录像且复核文件消失 → 进入现有人形检测流水线并自动展示结果（分析成功后删除本地源视频）。
-   - 失败处理：上游不可达/鉴权失败、参数错误、无录像、拉取启动失败、设备 0 帧/BYE、等待超时、落盘超时都会显示明确中文状态与错误；回放/下载失败时页面高亮显示手动兜底说明与 **去导入本地视频** 入口（从 MiBeeNvr 管理界面或客户端导出该时段录像文件后，用本地视频上传/本地路径导入即可继续分析；也可尝试已有“录制片段”的“下载并分析”）。
+   - 点击某段 **拉取并分析**（可选“回放 `playback`”或“下载 `download`”方式；勾选“拉取后自动人形检测”）：前端把所选片段与你查询的起止时间取交集，后端再按 `MIBEENVR_HISTORY_MAX_FETCH_SEC`（默认 120 秒）从开始时间截断，提交 `gb28181_history` 后台任务：先按请求窗口查询 `RecordInfo` 索引（无录像直接失败并提示，不启动设备回放/下载）、如通道存在上次异常退出遗留的活动会话先 `DELETE` 停止确认 → 单路启动设备回放/下载 → 轮询状态与帧数 → 会话结束或超时后确认停止（避免残留活动流）→ 等待新录制片段落盘 → 下载到 `data/videos/` → 登记为 `source=gb28181` 视频（`source_ref.origin=nvr_history`）并立即删除 MiBeeNvr 上该录像且复核文件消失 → 进入现有人形检测流水线并自动展示结果（分析成功后删除本地源视频）。
+   - 失败处理：上游不可达/鉴权失败、参数错误、无录像、拉取启动失败、设备 0 帧/BYE、等待超时、落盘超时都会显示明确中文状态与错误；NVR 页面提供 **刷新设备与通道** 按钮并在通道获取失败时显示具体原因与“检查 127.0.0.1:19090 SSH 隧道/MiBeeNvr”提示；502/上游错误会附加隧道与重连说明，回放/下载失败时页面高亮显示手动兜底说明与 **去导入本地视频** 入口（从 MiBeeNvr 管理界面或客户端导出该时段录像文件后，用本地视频上传/本地路径导入即可继续分析；也可尝试已有“录制片段”的“下载并分析”）。
    - 约束：同一时间只拉一路；不修改 VPS 配置、端口、安全组或连续录像开关；不产生乐橙云费用。
 5. **活动回放**（独立「活动回放」标签：按需扫描 / 活动段 24 小时时间线+按天列表 / 页内播放 / 任意时间段下载）：
    - 页面明确提示：**所有视频流量只走 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云**。
@@ -476,9 +504,10 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
   - 缩略图：`data/thumbnails/...`；
   - 抽帧原图与标注图：DB 中该视频 `frames.image_path/annotated_path` 指向的文件 + `data/frames/{video_id}/`、`data/annotated/{video_id}/` 整个目录；
   - DB（单事务）：`videos` 记录、该视频全部 `analyses` / `frames` / `detections` 以及 `tasks` 中 `video_id=该视频` 的任务记录；其它视频与全局任务（如 `activity_scan` / `activity_playback` / `nvr_download` 的 `video_id=null` 记录）不受影响。
-- 路径安全：仅删除解析后位于上述四个 `data/` 子目录内、且属于该视频的路径；`..`、绝对路径、盘符、指向 `data/` 外或指向其它目录（例如把 `thumbnail_path` 篡改成 `videos/other.mp4`）的路径会被跳过并在响应 `skipped_paths` 中列出，不会误删外部/其它视频文件。文件删除失败返回 `500` 中文错误且不提交 DB 删除（可重试）；不存在的文件跳过。
-- 安全策略（进行中任务）：若该视频存在 `queued/running` 任务（analysis / gb28181_* 等 `tasks.video_id=video_id` 且状态进行中）、或存在 `analyses.status=running`、或 `videos.status=analyzing`，返回 `409` 中文错误（含任务 ID 前缀），不删除任何文件与 DB 记录，避免后台任务写回/报错；请等待任务结束后再删除。
-- 响应：`200 {"deleted": true, "video_id": id, "deleted_files": [...相对 data 的路径], "skipped_paths": [...], "records": {"videos":1,"analyses":N,"frames":N,"detections":N,"tasks":N}, "storage": {...最新 GET /api/storage 摘要...}}`。删除后立即重新扫描目录计算存储统计（`used_bytes / video_files / remaining_bytes / usage_percent` 同步准确；不出现负数）。视频不存在返回 `404 {"detail": "视频不存在"}`。
+- 路径安全：仅删除解析后位于上述四个 `data/` 子目录内、且属于该视频的路径（帧/标注图还必须在 `data/frames/{video_id}/`、`data/annotated/{video_id}/` 专属目录内）；`..`、绝对路径、盘符、指向 `data/` 外、指向其它视频/目录（例如把 `thumbnail_path` 篡改成 `videos/other.mp4` 或把帧路径指向其它视频目录）的路径会被跳过并在响应 `skipped_paths` 中列出，不会误删外部/其它视频文件；不存在的文件跳过。
+- Windows 文件占用与一致性：待删文件/目录先整体移动到 `data/tmp/delete_<video_id>_*` 暂存目录（遇到 `PermissionError`/WinError 5/32/33 按 0.05/0.15/0.3/0.5 秒退避重试），全部成功后才单事务删除 DB 记录，最后清理暂存目录；任一文件被长效占用时把已移动文件全部回滚，返回 `409 {"detail":"视频文件正在被其它程序占用，无法删除（...）；未修改任何数据，请关闭占用程序后重试"}`，DB、磁盘与存储统计均保持原状。其它文件操作异常返回 `500` 中文错误且同样回滚/不提交 DB 删除。服务启动时会清理遗留的 `data/tmp/delete_*` 暂存目录。
+- 安全策略（进行中任务）：若该视频存在 `queued/running` 任务（analysis / gb28181_* 等 `tasks.video_id=video_id` 且状态进行中）、或存在 `analyses.status=running`、或 `videos.status=analyzing`，返回 `409` 中文错误（含任务 ID 前缀），不删除任何文件与 DB 记录，避免后台任务写回/报错；请等待任务结束后再删除。`POST /api/videos/{id}/analyze` 创建任务与删除共用同一存储锁，避免“删除检查通过后又创建任务”的竞态。
+- 响应：`200 {"deleted": true, "video_id": id, "deleted_files": [...相对 data 的路径], "skipped_paths": [...], "records": {"videos":1,"analyses":N,"frames":N,"detections":N,"tasks":N}, "storage": {...最新 GET /api/storage 摘要...}}`（暂存清理失败时附带 `cleanup_pending`）。删除后立即重新扫描目录计算存储统计（`used_bytes / video_files / remaining_bytes / usage_percent` 同步准确；不出现负数）。视频不存在返回 `404 {"detail": "视频不存在"}`；前端把 DELETE 404 视为“已在其它页面删除”，清理失效卡片并刷新列表与存储统计。
 - 限制：不可恢复；删除后 `GET /api/videos/{id}`、`/results`、`/export` 返回 `404`，`/media/...` 对已删文件返回 `404`；不删除不属于该视频的文件；删除不影响 `data/imports/` 原文件与 `data/playback/`、`data/downloads/` 临时文件（分别由 TTL/DELETE 管理）。
 
 #### 活动索引 / 播放 / 下载临时文件（item 61）
@@ -507,7 +536,7 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
 $env:FRONTEND_E2E_URL="http://127.0.0.1:8010"; .\.venv\Scripts\python.exe -m pytest -q tests\test_frontend_browser.py
 ```
 
-结果（item 59 / item 63 后最新）：`82 passed, 3 skipped`（2 个 skip 为 Windows 当前权限不支持创建符号链接的路径安全用例；第 3 个 skip 为需设置 `ACTIVITY_E2E=1` 的真实浏览器活动回归包装用例，真实浏览器活动回归已通过 `node tests/browser_activity.mjs` 直接执行，见 6.6）。新增 `tests/test_video_management.py` 6 个用例覆盖重命名成功/校验/404、删除源文件+缩略图+抽帧/标注图+DB 记录+任务记录清理、`GET /api/storage` 同步、`file_available=false` 删除、关联结果不可查、路径越界/绝对路径/指向其它视频路径跳过、进行中任务/分析中 409 策略、其它视频不受影响；更新 `tests/browser_smoke.mjs` 覆盖 8 模块切换、卡片菜单视口、重命名（校验/真实 PATCH/XSS 转义）、删除取消/确认真实 DELETE + 存储刷新、结果筛选/分页/帧抽屉、自动轮询无重叠、移动端无溢出、0 console/page/log 错误、0 外部请求；`tests/browser_activity.mjs` 按新 UI 更新为真实短窗口扫描/播放/下载/清理回归。原 `tests/test_activity_api.py` 等 item 61 覆盖继续通过。
+结果（本次删除/NVR 修复后最新）：`90 passed, 3 skipped`（2 个 skip 为 Windows 当前权限不支持创建符号链接的路径安全用例；第 3 个 skip 为需设置 `ACTIVITY_E2E=1` 的真实浏览器活动回归包装用例，真实浏览器活动回归已通过 `node tests/browser_activity.mjs` 直接执行，见 6.6）。`tests/test_video_management.py` 11 个用例覆盖重命名成功/校验/404、删除源文件+缩略图+抽帧/标注图+DB 记录+任务记录清理、`GET /api/storage` 同步、`file_available=false` 删除、关联结果不可查、路径越界/绝对路径/指向其它视频/其它视频帧目录跳过、进行中任务/分析中 409 策略、Windows 文件占用 409 回滚、瞬时占用重试成功、真实文件占用释放后重试成功、启动清理暂存目录、其它视频不受影响；更新 `tests/browser_smoke.mjs` 覆盖 8 模块切换、卡片菜单视口、重命名（校验/真实 PATCH/XSS 转义）、删除取消/确认真实 DELETE + 存储刷新、结果筛选/分页/帧抽屉、自动轮询无重叠、移动端无溢出、0 console/page/log 错误、0 外部请求；`tests/browser_activity.mjs` 按新 UI 更新为真实短窗口扫描/播放/下载/清理回归。原 `tests/test_activity_api.py` 等 item 61 覆盖继续通过。
 
 原覆盖范围：配置校验、MiBeeNvr Mock HTTP 客户端（含 `DELETE /api/recordings/{id}` + GET 复核、SSH 兜底删除/失败报错；`tests/test_mibeenvr.py`）、通道列表、手动 INVITE/BYE、录制下载导入/分析全流程与失败分支（INVITE 失败清理、开启开关异常仍恢复原值、BYE 失败仍恢复开关、BYE 后无新录制、下载失败脱敏、缺失片段、VPS 删除失败明确记录与 SSH 兜底复核等）、**NVR 已保存录像**（录像索引查询/校验/脱敏、回放/下载两种拉取方式成功并自动分析、区间截断、0 帧/BYE 立即结束、0 帧超时停止清理、观测到帧但无新录制、启动/状态/下载上游失败、未配置 503；`tests/test_nvr_history_api.py`）、**本地存储策略**（分析成功后删源视频但保留 DB/缩略图/抽帧/标注图、结果/导出可查看、失败分析保留源视频、1GB 上限仅淘汰最旧已完成分析视频并重新核算、正在分析/有运行中任务/未分析视频受保护、空间不足拒绝导入、`/api/storage` 与旧库迁移；`tests/test_storage.py`）、本地导入/分析、路径安全、检测器后处理、真实 headless Chrome 页面 smoke（含 NVR 区块结构、只读查询交互与存储占用小字），以及 SSH 隧道端口复用/命令选项/断线重连退避（`tests/test_tunnel.py`）。真实隧道验证：已有手工隧道 `127.0.0.1:19090` 被应用启动直接复用（ssh 进程仍只有原手工进程），`127.0.0.1:8000` 重启后健康检查正常、通道接口返回 43 条、headless Chrome 页面 smoke 通过；另用本地端口 19091 -> VPS 19090 验证真实 ssh 自动建立、通道可加载并在停止后仅清理自身子进程。
 
@@ -601,7 +630,7 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 
 环境：本机服务 `127.0.0.1:8000` 重启后加载当前代码（`python -m app`，日志 `logs/app-out.log` / `logs/app-err.log`），`/api/health` 返回 `status=ok`；验证脚本与截图位于仓库外 `C:/Users/42220/.orca/bots/bot-10/proposals/imou-video-ui/impl-verify/`（不提交）。
 
-- **后端与前端自动化**：`.venv/Scripts/python.exe -m pytest -q` → `82 passed, 3 skipped`（含新增 `tests/test_video_management.py` 6 项、更新后的真实 Chrome `test_frontend_browser`、原有全部用例）。
+- **后端与前端自动化（本次修复）**：`.venv/Scripts/python.exe -m pytest -q` → `90 passed, 3 skipped`（新增 `test_video_management.py` 的帧越界跳过、Windows 占用 409 回滚、瞬时占用重试成功、真实打开文件占用释放后删除成功、暂存目录启动清理 5 项，以及 `test_nvr_history_api.py` 的“无索引录像不拉流”“残留活动会话先停止再拉取”“索引查询失败脱敏”3 项；`tests/test_frontend_browser.py` 运行更新后的真实 Chrome `browser_smoke.mjs`，覆盖 409/500/断网/404 错误提示与 NVR 查询/拉取 Mock 流程）。
 - **浏览器 smoke（真实 headless Chrome，`node tests/browser_smoke.mjs`）**：8 模块切换、概览 KPI/健康/存储真实数据、卡片「⋯」菜单 fixed 定位与 1440/390 视口内约束（390 视口 rect `left=22,right=322,bottom=836.5 <= 844`）、重命名空名校验 + XSS 名称 `<img src=x onerror=...>` 转义（`window.__xss=0`、卡片/概览无注入 img）、抽屉重命名同步、删除取消不请求后端、确认删除真实 DELETE（API 404、卡片移除、`video_files 7→6`、`used_bytes - size_bytes`）、结果筛选/分页/帧抽屉上一帧下一帧、移动端 8 模块横向溢出均为 `0`、0 console error / 0 pageerror / 0 资源错误 / 0 外部请求、自动轮询无重叠、`app.js?v=` 缓存破坏与 `no-cache` 头、磁盘与服务端 app.js 哈希一致。
 - **浏览器活动回放（真实短窗口，`node tests/browser_activity.mjs`）**：通道 `34020000001310000001`，窗口 `2026-12-28T03:02:59Z ~ 03:03:19Z`；扫描命中已有覆盖复用缓存（1/1 分块，覆盖 100%）并显示 1 个活动段；点击活动段真实拉取原始 H.265 MP4（14.5 秒 / 1.9 MB / hevc，`vps_deleted=true`），Chrome headless 报 `error.code=4`，页面显示明确中文 H.265/HEVC 提示与 `/download` 下载按钮；关闭播放器后临时文件 GET 404（DELETE 生效）。任意时间段下载（同窗口）经确认弹窗 → `nvr_download` 任务成功（20.5 秒 / 2.6 MB / hevc，`download_url=/api/gb28181/downloads/<id>/file`），点「删除临时文件（DELETE）」后 `delete_reason=cancelled`、未进入视频库；下载前后视频总数均为 15；无 console/page/log 错误。
 - **截图与 end-to-end 汇总脚本（`verify_shots.mjs` / `verification-summary.txt`）**：18 张截图覆盖 8 模块、视频库卡片菜单/重命名弹窗/重命名后/删除确认/删除后、检测结果与帧抽屉、NVR 查询结果、活动段时间线/列表/播放器（H.265 提示+下载兜底）/下载确认与就绪/清理、任务中心、390 移动端概览与视频库；`verification-summary.txt` 记录 0 console error / 0 page error / 0 资源错误 / 0 外部请求；UI 真实重命名自建视频 `运营中台_待重命名测试.mp4 → 运营中台_真实重命名测试.mp4` 后删除，DELETE 返回 404 后卡片移除，存储回到基线 `used_bytes=82,534,606 / video_files=6 / videos=15`。
@@ -611,6 +640,14 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
   - 手动 INVITE / BYE：`POST .../invite` 返回 `invite_sent`，1.5 秒后 `POST .../bye` 返回 `bye_sent`，录制列表仍 `total=0`、无新流/新录像。
   - NVR 已保存录像查询与短拉取：近 24h 查询 `count=26`；取最新录像内 8 秒窗口 `2026-12-28T09:00:02Z ~ 09:00:10Z`、`mode=playback`、`auto_analyze=false`，任务 `b8ab69c3b34a453284ab16933c5368d2` `succeeded`（`recordings_found=1`、`frames_seen=124`、新录制 20.47 秒 / 1,142,555 字节、`vps_deleted=true`），视频 #23 经新 DELETE 清理（源文件/缩略图删除、任务记录删除、storage 回基线）。
   - 证据文件：`e2e_item59_report.json`、`e2e_gb_nvr_report.json`、`verification-summary.txt`、`verification-summary.json` 与全部截图都在 `impl-verify/`；`data/videos` 仍 6 个既有源文件、`data/playback` / `data/downloads` / `data/tmp` 均为空、`/api/storage` 仍为基线 82,534,606 字节 / 6 文件。
+
+### 6.7 删除/NVR 拉取修复与 8000 常驻真实验证（2026-12-28 18:00–18:25 +08:00）
+
+- **8000 原实例退出原因**：旧实例日志 `logs/app-out.log` / `logs/app-err.log` 止于 `17:52:13` 且无 traceback、无 shutdown 日志，随后端口无监听；属随启动终端/会话被回收的外部终止。改为 `start.cmd`（WMI → `scripts/server_daemon.py` 父进程 `WmiPrvSE.exe` → `.venv\Scripts\python.exe -m app`，守护进程 PID 常驻）后，`127.0.0.1:8000` 在工作者会话关闭后仍存活；重复执行 `start.cmd` 输出“服务已在运行…不重复启动”，不会起第二个实例；`logs/daemon.log`、`logs/server.err.log`、`logs/server.out.log` 可查。
+- **浏览器回归（真实 headless Chrome，`node tests/browser_smoke.mjs`）**：mock 上游模式下 `ok=true`、0 console error / 0 pageerror / 0 未预期资源错误；覆盖删除 409/500/断网在弹窗内显示中文错误并保留卡片、DELETE 404 失效卡片清理、重命名 500 错误与卡片保持、删除成功后的卡片移除/`/api/storage` 与概览存储同步、NVR 502 隧道提示 + 手动兜底、NVR 查询列表与拉取任务（校验提交 `mode/start/end/auto_analyze` 与完成文案）。
+- **真实 NVR 页面拉取（`NVR_REAL_E2E=1 node tests/browser_smoke.mjs`）**：真实通道 `34020000001310000001` 页面查询最近录像窗口 → 点击“拉取并分析”（`playback`、不自动分析）→ 任务 `053c5b49ac78427f8b0544af21600a6a` `succeeded`，页面显示“NVR 历史录像回放完成：生成 1 个视频片段。视频 #49 已导入”；测试视频已通过真实 `DELETE /api/videos/49` 清理，卡片刷新移除；`nvrFlow.mode=real`、0 console error / 0 pageerror / 0 未预期资源错误。
+- **截图（不提交，`D:/PI/imou-video/_tmp_verify/`）**：`page-after.png`、`delete-error-409.png`、`nvr-error.png`、`nvr-records.png`、`nvr-success.png`、`nvr-real-records.png`、`nvr-real-success.png`、`page-after-real.png`。
+- **本地/服务验证**：`scripts/start.ps1 -Status` 端口监听与 `/api/health=ok`；`-InstallAutostart` 写入当前用户 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\ImouVideoServer` 登录自启动；守护进程父进程为 `WmiPrvSE.exe`（脱离 Orca/终端会话）。
 
 ---
 
@@ -659,6 +696,9 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 | 下载任务失败“删除 MiBeeNvr 服务端录像 … 失败” | 任务不会静默成功：检查 SSH（复核文件）与 MiBeeNvr 删除接口；确认 VPS 无本次残留 mp4、摄像头 `recording_enabled=false` 后重试 |
 | 活动扫描/播放/下载全程未调用乐橙云 | 设计约束：所有视频流量只走 VPS MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090）；若怀疑有旧进程/旧日志，确认服务重启加载当前代码并检查 `app/` 无乐橙接口调用 |
 | 页面看起来还是旧样式 | 浏览器强制刷新；静态资源已带 mtime 版本号并返回 `Cache-Control: no-cache` |
+| 页面删除/重命名报 `Failed to fetch` 或“无法连接本地服务” | 先看 `.\start.cmd -Status`；服务未监听则执行 `.\start.cmd` 恢复常驻，查看 `logs/daemon.log`、`logs/server.err.log`、`logs/server.out.log`；不要依赖前台终端运行 |
+| 删除视频返回 409 | 两种语义：①消息含“进行中任务/分析中”——等待任务结束；②消息含“文件正在被其它程序占用/未修改任何数据”——关闭正在播放/打开该视频或占用缩略图的程序后重试；重试前数据完整未变 |
+| NVR 页面提示获取通道失败/502 | 先确认 `127.0.0.1:19090` 隧道与 VPS MiBeeNvr 可用（8.1），在页面点击 **刷新设备与通道** 重试；应用隧道线程会自动重连；错误信息已附隧道提示并保留手动兜底 |
 
 ### 8.1 SSH 隧道（WinError 10061）排查
 
