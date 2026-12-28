@@ -3,15 +3,14 @@
  *
  * 运行命令（需要本机 127.0.0.1:8000 已启动包含当前代码的服务）：
  *   node tests/browser_smoke.mjs
- *   node tests/browser_smoke.mjs http://127.0.0.1:8000 D:/PI/imou-video/_tmp_verify/page-after.png
+ *   node tests/browser_smoke.mjs http://127.0.0.1:8000 <截图输出路径.png>
  *
  * 校验内容：
- *   1. 页面渲染 4 个视频卡片，id 4（clip_nvr_32s.mp4）已分析且结果按钮可用；
- *   2. 无需点击/手动刷新，页面自动展示 id 4 的检测汇总与帧列表；
- *   3. 页面打开后自动轮询 /api/videos（有 JS 存活标记、无整页刷新），且请求不重叠；
+ *   1. 页面渲染本地视频列表、GB28181 取流/录制区块与任务区块；
+ *   2. 若存在已分析视频，无需点击/手动刷新，自动展示最新已分析视频的检测汇总与帧列表；
+ *   3. 页面打开后自动轮询 /api/videos（有 JS 存活标记、无整页刷新），请求不重叠；
  *   4. 无 console error / pageerror / 资源加载失败；
  *   5. 页面引用的 app.js 带缓存破坏版本号，服务端返回 Cache-Control: no-cache，且内容与磁盘一致。
- * 任一项失败退出码为 1。
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -25,7 +24,6 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const BASE_URL = (process.argv[2] || process.env.BASE_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 const DEFAULT_SHOT = resolve(REPO_ROOT, "..", "_tmp_verify", "page-after.png");
 const SCREENSHOT_PATH = process.argv[3] || process.env.PAGE_SCREENSHOT || DEFAULT_SHOT;
-const EXPECTED_CARDS = 4;
 
 function findChrome() {
   const candidates = [
@@ -66,8 +64,17 @@ async function waitFor(fn, timeoutMs, label) {
 }
 
 async function main() {
+  const videosResp = await fetch(`${BASE_URL}/api/videos?limit=100&offset=0`);
+  if (!videosResp.ok) throw new Error(`读取 /api/videos 失败：HTTP ${videosResp.status}`);
+  const videosData = await videosResp.json();
+  const expectedVideos = videosData.items || [];
+  const analyzedVideo = expectedVideos.find(
+    (video) => video.latest_analysis && video.latest_analysis.status === "succeeded"
+  );
+  const expectedCards = expectedVideos.length;
+
   const chromePath = findChrome();
-  const profileDir = mkdtempSync(join(tmpdir(), "imou-video-smoke-"));
+  const profileDir = mkdtempSync(join(tmpdir(), "monitor-video-smoke-"));
   const chrome = spawn(
     chromePath,
     [
@@ -112,7 +119,6 @@ async function main() {
     const pageErrors = [];
     const logErrors = [];
     const apiVideoRequests = [];
-    const requestUrls = new Map();
     const activeVideoRequests = new Set();
     let maxConcurrentVideoRequests = 0;
     let mainDocumentNavigations = 0;
@@ -147,7 +153,6 @@ async function main() {
         mainDocumentNavigations += 1;
       } else if (method === "Network.requestWillBeSent") {
         const { requestId, request } = params;
-        requestUrls.set(requestId, request.url);
         if (request.url.includes("/api/videos?")) {
           apiVideoRequests.push({ url: request.url, at: Date.now() });
           activeVideoRequests.add(requestId);
@@ -155,7 +160,6 @@ async function main() {
         }
       } else if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
         activeVideoRequests.delete(params.requestId);
-        requestUrls.delete(params.requestId);
       } else if (method === "Network.responseReceived") {
         const { response } = params;
         const url = response.url;
@@ -188,62 +192,81 @@ async function main() {
       return result.result.value;
     }
 
-    // 等待页面完成初始加载并自动展示已分析结果（不点击任何按钮、不手动刷新）
+    const analyzedId = analyzedVideo ? String(analyzedVideo.id) : "";
+    const analyzedName = analyzedVideo ? String(analyzedVideo.original_name) : "";
+
     const snapshot = await waitFor(async () => {
       const raw = await evaluate(`(() => {
         const normalize = (text) => (text || "").replace(/\\s+/g, " ").trim();
         const cards = Array.from(document.querySelectorAll("#videosGrid .video-card"));
-        const card4 = cards.find((card) => card.dataset.videoId === "4");
+        if (cards.length !== ${expectedCards}) return null;
+        const gbCard = document.getElementById("gbCard");
+        const gbChannel = document.getElementById("gbChannel");
+        const gbCapture = document.getElementById("gbCapture");
+        if (!gbCard || !gbChannel || !gbCapture) return null;
         const resultsSection = document.getElementById("resultsSection");
-        const resultsVisible = resultsSection && !resultsSection.classList.contains("hidden");
-        if (cards.length !== ${EXPECTED_CARDS} || !card4 || !resultsVisible) return null;
-        const title = normalize(document.getElementById("resultsTitle")?.textContent);
-        const summary = normalize(document.getElementById("resultsSummary")?.innerText);
-        const frameCards = document.querySelectorAll("#framesGrid .frame-card").length;
-        if (!title.includes("clip_nvr_32s.mp4") || frameCards === 0) return null;
-        const resultsButton = card4.querySelector('button[data-action="results"]');
+        const analyzedId = "${analyzedId}";
+        const analyzedName = "${analyzedName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}";
+        let resultsVisible = resultsSection && !resultsSection.classList.contains("hidden");
+        let title = normalize(document.getElementById("resultsTitle")?.textContent);
+        let summary = normalize(document.getElementById("resultsSummary")?.innerText);
+        let frameCards = document.querySelectorAll("#framesGrid .frame-card").length;
+        const gbConfigured = document.getElementById("gbConfigured");
+        const gbConfiguredVisible = Boolean(gbConfigured && !gbConfigured.classList.contains("hidden"));
+        const gbHint = normalize(document.getElementById("gbChannelsHint")?.textContent);
+        const optionCount = gbChannel ? gbChannel.options.length : 0;
+        if (gbConfiguredVisible && optionCount < 2 && !gbHint.includes("失败") && !gbHint.includes("0 个通道")) {
+          return null;
+        }
+        if (analyzedId) {
+          const card = cards.find((item) => item.dataset.videoId === analyzedId);
+          if (!card || !resultsVisible || !title.includes(analyzedName) || frameCards === 0) return null;
+        }
         return {
           cards: cards.length,
           cardIds: cards.map((card) => card.dataset.videoId),
-          card4Text: normalize(card4.innerText),
-          resultsButtonDisabled: !resultsButton || resultsButton.disabled,
-          resultsVisible: true,
+          resultsVisible: Boolean(resultsVisible),
           title,
           summary,
           frameCards,
-          resultsHint: normalize(document.getElementById("resultsHint")?.textContent),
+          gbCardVisible: Boolean(gbCard && gbCard.offsetParent !== null),
+          gbConfiguredVisible,
+          gbChannelOptions: optionCount,
+          gbChannelSample: gbChannel && gbChannel.options.length ? gbChannel.options[0].textContent : "",
+          gbChannelsHint: gbHint,
+          gbText: normalize(gbCard?.innerText).slice(0, 240),
         };
       })()`);
       return raw || null;
-    }, 15000, "视频卡片与 id 4 自动展示的检测结果");
+    }, 15000, "页面渲染与自动展示检测结果");
 
     const failures = [];
     const assert = (condition, message) => {
       if (!condition) failures.push(message);
     };
 
-    assert(snapshot.cards === EXPECTED_CARDS, `视频卡片数量应为 ${EXPECTED_CARDS}，实际 ${snapshot.cards}`);
-    assert(snapshot.card4Text.includes("clip_nvr_32s.mp4"), "id 4 卡片缺少 clip_nvr_32s.mp4");
-    assert(snapshot.card4Text.includes("已分析"), "id 4 卡片未显示已分析");
-    assert(snapshot.card4Text.includes("检测到人形 32 / 32"), "id 4 卡片缺少 32/32 人形帧汇总");
-    assert(snapshot.resultsButtonDisabled === false, "id 4 卡片“查看结果”按钮不可用");
-    assert(snapshot.resultsVisible, "检测结果区域不可见（应自动展示）");
-    assert(snapshot.title.includes("clip_nvr_32s.mp4"), `检测结果标题错误：${snapshot.title}`);
-    assert(snapshot.summary.includes("抽帧总数 32"), `检测结果缺少抽帧总数 32：${snapshot.summary}`);
-    assert(snapshot.summary.includes("检测到人形的帧 32"), `检测结果缺少人形帧 32：${snapshot.summary}`);
-    assert(snapshot.summary.includes("检测框总数 54"), `检测结果缺少检测框总数 54：${snapshot.summary}`);
-    assert(snapshot.summary.includes("单帧最大人数 2"), `检测结果缺少单帧最大人数 2：${snapshot.summary}`);
-    assert(snapshot.frameCards > 0, "检测帧网格为空");
+    assert(snapshot.cards === expectedCards, `视频卡片数量应为 ${expectedCards}，实际 ${snapshot.cards}`);
+    assert(snapshot.gbCardVisible, "GB28181 区块不可见");
+    assert(
+      snapshot.gbChannelOptions >= (snapshot.gbConfiguredVisible ? 2 : 1),
+      `GB28181 通道下拉框选项数量异常：${snapshot.gbChannelOptions}（${snapshot.gbChannelsHint}）`
+    );
+    if (analyzedVideo) {
+      assert(snapshot.resultsVisible, "检测结果区域不可见（应自动展示）");
+      assert(snapshot.title.includes(analyzedName), `检测结果标题错误：${snapshot.title}`);
+      assert(snapshot.frameCards > 0, "检测帧网格为空");
+      assert(snapshot.summary.includes("抽帧总数"), "检测汇总缺少抽帧总数");
+    }
 
     // 证明自动轮询：设置 JS 标记后等待至少一次新的 /api/videos 请求，且未发生整页刷新
     const videosRequestsBefore = apiVideoRequests.length;
-    await evaluate(`window.__imouSmokeAlive = "${Date.now()}";`);
+    await evaluate(`window.__monitorSmokeAlive = "${Date.now()}";`);
     await waitFor(
       () => apiVideoRequests.length > videosRequestsBefore,
       10000,
       "页面自动轮询 /api/videos"
     );
-    const markerAlive = await evaluate("window.__imouSmokeAlive || ''");
+    const markerAlive = await evaluate("window.__monitorSmokeAlive || ''");
     assert(Boolean(markerAlive), "等待自动轮询期间页面发生了整页刷新");
     assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
     assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
@@ -273,8 +296,13 @@ async function main() {
       url: `${BASE_URL}/`,
       cards: snapshot.cards,
       cardIds: snapshot.cardIds,
+      analyzedId,
       title: snapshot.title,
       frameCards: snapshot.frameCards,
+      gbChannelOptions: snapshot.gbChannelOptions,
+      gbChannelSample: snapshot.gbChannelSample,
+      gbChannelsHint: snapshot.gbChannelsHint,
+      gbText: snapshot.gbText,
       appScriptUrl,
       appCacheControl,
       indexCacheControl,

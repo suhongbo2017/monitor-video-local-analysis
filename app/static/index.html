@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>乐橙视频分析</title>
+  <title>监控视频分析</title>
   <link rel="stylesheet" href="/static/app.css?v=__ASSET_VERSION__">
   <script src="/static/app.js?v=__ASSET_VERSION__" defer></script>
 </head>
@@ -12,8 +12,8 @@
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">人</div>
       <div>
-        <h1>乐橙视频分析</h1>
-        <p>本地视频导入 · 乐橙录像（云录像 / 设备本地录像）拉取 · NVR 直连（局域网/VPN）· 本地 CPU 人形检测</p>
+        <h1>监控视频分析</h1>
+        <p>本地视频导入 · GB28181 国标单路取流/录制 · 本地 CPU 人形检测</p>
       </div>
     </div>
     <div id="healthBadges" class="badges" aria-live="polite"></div>
@@ -23,7 +23,7 @@
     <div id="globalAlert" class="alert alert-error hidden" role="alert"></div>
 
     <section class="grid-two">
-      <article class="card">
+      <article class="card" id="localImportCard">
         <div class="section-head">
           <h2>导入本地视频</h2>
           <span class="pill pill-muted">mp4 / mov / avi / mkv 等</span>
@@ -52,7 +52,7 @@
         <p class="hint" id="importHint">加载中…</p>
       </article>
 
-      <article class="card">
+      <article class="card" id="settingsCard">
         <div class="section-head">
           <h2>本次分析设置</h2>
           <span class="pill pill-muted">CPU 推理</span>
@@ -79,6 +79,67 @@
       </article>
     </section>
 
+    <section class="card" id="gbCard">
+      <div class="section-head">
+        <div>
+          <h2>GB28181 国标取流 / 录制</h2>
+          <span class="hint" id="gbConfigInfo"></span>
+        </div>
+        <button id="refreshGbStatus" class="btn btn-ghost" type="button">刷新状态</button>
+      </div>
+      <div id="gbBanner" class="alert" role="status"></div>
+      <div id="gbConfigured" class="hidden stack">
+        <div class="toolbar">
+          <button id="loadGbChannels" class="btn" type="button">刷新设备与通道</button>
+          <span id="gbChannelsHint" class="hint">点击刷新获取 MiBeeNvr 设备/通道列表；页面不会自动 INVITE 或拉流。</span>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>通道（设备 / 通道名称与国标 ID）</span>
+            <select id="gbChannel"><option value="">请先刷新设备与通道</option></select>
+          </label>
+          <label class="field">
+            <span>录制时长（秒）</span>
+            <input id="gbDuration" type="number" min="1" max="300" step="1" value="30">
+          </label>
+        </div>
+        <div class="row-between wrap">
+          <label class="check"><input id="gbAutoAnalyze" type="checkbox" checked> 下载后自动人形检测（使用上方“本次分析设置”）</label>
+          <span class="hint" id="gbModeHint">流程：临时开启录制 → 单路 INVITE → 录制指定时长 → BYE → 恢复录制关闭 → 等待落盘 → 下载 → 导入 → 检测。一次只操作一路。</span>
+        </div>
+        <div class="actions">
+          <button id="gbCapture" class="btn btn-primary" type="button">录制并分析</button>
+          <button id="gbInvite" class="btn" type="button">手动 INVITE</button>
+          <button id="gbBye" class="btn" type="button">手动 BYE</button>
+          <button id="gbRefreshRecords" class="btn" type="button">刷新录制列表</button>
+        </div>
+        <div id="gbResult" class="alert hidden" role="status"></div>
+        <div id="gbRecordsWrap" class="hidden">
+          <div class="section-head compact">
+            <h3>录制片段 <span id="gbRecordsCount" class="hint"></span></h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>录制 ID</th>
+                  <th>开始时间</th>
+                  <th>结束时间</th>
+                  <th>时长</th>
+                  <th>大小</th>
+                  <th>格式</th>
+                  <th>状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="gbRecordsBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <p class="hint">默认只单路 INVITE，用完立即 BYE，不自动拉流、不自动 INVITE。凭证只从本机 <code>.env</code> 读取，页面只展示配置状态与地址，不展示用户名/密码。兜底：若 VPS 接口不可用，可手动从 MiBeeNvr 下载录像文件，再在上方“导入本地视频”上传分析。</p>
+      </div>
+    </section>
+
     <section class="card" id="videosCard">
       <div class="section-head">
         <div>
@@ -87,7 +148,7 @@
         </div>
         <button id="refreshVideos" class="btn btn-ghost" type="button">刷新列表</button>
       </div>
-      <div id="videosEmpty" class="empty hidden">还没有视频。上传文件或从允许的本地目录导入后即可开始分析。</div>
+      <div id="videosEmpty" class="empty hidden">还没有视频。上传文件、从允许的本地目录导入，或通过上方 GB28181 录制并下载后即可开始分析。</div>
       <div id="videosGrid" class="videos-grid"></div>
     </section>
 
@@ -113,141 +174,9 @@
       <div id="framesEmpty" class="empty hidden">没有符合条件的帧。</div>
     </section>
 
-    <section class="card" id="cloudCard">
-      <div class="section-head">
-        <div>
-          <h2>乐橙录像（云录像 / 设备本地录像）</h2>
-          <span class="hint" id="cloudConfigInfo"></span>
-        </div>
-        <button id="refreshCloudStatus" class="btn btn-ghost" type="button">刷新状态</button>
-      </div>
-      <div id="cloudBanner" class="alert" role="status"></div>
-      <div id="cloudConfigured" class="hidden stack">
-        <div class="toolbar">
-          <button id="loadDevices" class="btn" type="button">获取设备与通道</button>
-          <span id="cloudDevicesHint" class="hint">配置完成后，可先获取设备列表，也可手动填写设备序列号与通道号。</span>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>设备（自动获取）</span>
-            <select id="cloudDevice"><option value="">请先获取设备</option></select>
-          </label>
-          <label class="field">
-            <span>通道（自动获取）</span>
-            <select id="cloudChannel"><option value="">请先获取设备</option></select>
-          </label>
-          <label class="field">
-            <span>设备序列号 deviceId</span>
-            <input id="cloudDeviceId" type="text" placeholder="例如 TESTQWERXXXX" autocomplete="off">
-          </label>
-          <label class="field">
-            <span>通道号 channelId</span>
-            <input id="cloudChannelId" type="text" value="0" autocomplete="off">
-          </label>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>录像类型</span>
-            <select id="cloudRecordType">
-              <option value="cloud">云录像（已开通乐橙云存储）</option>
-              <option value="local">设备本地录像（NVR / SD 卡，无需云存储）</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>开始时间（设备本地时间）</span>
-            <input id="cloudBegin" type="datetime-local" step="1">
-          </label>
-          <label class="field">
-            <span>结束时间（设备本地时间）</span>
-            <input id="cloudEnd" type="datetime-local" step="1">
-          </label>
-          <label class="field" id="cloudMethodField">
-            <span>查询方式（仅云录像）</span>
-            <select id="cloudMethod">
-              <option value="queryCloudRecords">queryCloudRecords（正序分页）</option>
-              <option value="getCloudRecords">getCloudRecords（倒序分页）</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>最多拉取录像条数</span>
-            <input id="cloudMaxRecords" type="number" min="1" max="3" value="1" step="1">
-          </label>
-        </div>
-        <div class="row-between wrap">
-          <label class="check"><input id="cloudAnalyze" type="checkbox" checked> 拉取后立即分析（使用上方“本次分析设置”）</label>
-          <span class="hint" id="cloudModeHint">超过 24 小时自动拆段；优先 createDeviceFlvLive，同一天失败时回退 createDeviceRecordHls。</span>
-        </div>
-        <div class="actions">
-          <button id="queryCloud" class="btn" type="button">查询云录像片段</button>
-          <button id="pullCloud" class="btn btn-primary" type="button">拉取并分析</button>
-        </div>
-        <div id="cloudRecordsWrap" class="hidden">
-          <div class="section-head compact">
-            <h3>录像片段 <span id="cloudRecordsCount" class="hint"></span></h3>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>recordId</th>
-                  <th>开始时间</th>
-                  <th>结束时间</th>
-                  <th>类型</th>
-                  <th>大小</th>
-                  <th>加密</th>
-                </tr>
-              </thead>
-              <tbody id="cloudRecordsBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="card" id="nvrCard">
-      <div class="section-head">
-        <div>
-          <h2>NVR 直连（局域网/VPN，免云带宽）</h2>
-          <span class="hint" id="nvrConfigInfo"></span>
-        </div>
-        <button id="refreshNvrStatus" class="btn btn-ghost" type="button">刷新状态</button>
-      </div>
-      <div id="nvrBanner" class="alert" role="status"></div>
-      <p class="hint" id="nvrTopologyHint">
-        WireGuard 接入示例：本机 10.10.0.1 → 现场常驻电脑 10.10.0.20（局域网 192.168.16.2）→ NVR 192.168.16.1。
-        NVR_HOST 可填 10.10.0.20（现场电脑把 10.10.0.20:554/80 端口转发到 192.168.16.1:554/80），也可填 192.168.16.1（现场电脑开启 IP 转发并添加 192.168.16.0/24 子网路由）。
-        RTSP/HTTP 端口可独立配置；NVR 密码只放在本机 .env，不会显示在页面或写入日志。
-      </p>
-      <div id="nvrConfigured" class="hidden stack">
-        <div class="form-grid">
-          <label class="field">
-            <span>通道号（从 1 开始）</span>
-            <input id="nvrChannel" type="number" min="1" max="256" step="1" value="1">
-          </label>
-          <label class="field">
-            <span>开始时间（NVR 本地时间）</span>
-            <input id="nvrBegin" type="datetime-local" step="1">
-          </label>
-          <label class="field">
-            <span>结束时间（NVR 本地时间）</span>
-            <input id="nvrEnd" type="datetime-local" step="1">
-          </label>
-        </div>
-        <div class="row-between wrap">
-          <label class="check"><input id="nvrAutoAnalyze" type="checkbox" checked> 拉取后立即分析（使用上方“本次分析设置”）</label>
-          <span class="hint" id="nvrModeHint">直连大华 NVR RTSP 回放，不经过乐橙云、不产生云带宽费用。</span>
-        </div>
-        <div class="actions">
-          <button id="pullNvr" class="btn btn-primary" type="button">拉取并分析</button>
-          <a id="nvrResultsLink" class="btn hidden" href="#resultsSection">查看分析结果</a>
-        </div>
-        <div id="nvrResult" class="hidden"></div>
-      </div>
-    </section>
-
     <section class="card" id="tasksCard">
       <div class="section-head">
-        <h2>任务状态</h2>
+        <h2>任务状态与结果</h2>
         <button id="refreshTasks" class="btn btn-ghost" type="button">刷新任务</button>
       </div>
       <div id="activeTasks" class="task-list"></div>

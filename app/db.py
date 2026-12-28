@@ -114,24 +114,6 @@ CREATE INDEX IF NOT EXISTS idx_detections_analysis ON detections(analysis_id, fr
 CREATE INDEX IF NOT EXISTS idx_detections_frame ON detections(frame_id);
 CREATE INDEX IF NOT EXISTS idx_detections_video ON detections(video_id);
 
-CREATE TABLE IF NOT EXISTS cloud_records (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    device_id TEXT NOT NULL,
-    channel_id TEXT NOT NULL,
-    record_id TEXT NOT NULL,
-    begin_time TEXT NOT NULL,
-    end_time TEXT NOT NULL,
-    size TEXT,
-    thumb_url TEXT,
-    encrypt_mode INTEGER,
-    record_region_id TEXT,
-    type TEXT,
-    raw_json TEXT,
-    fetched_at TEXT NOT NULL,
-    UNIQUE(device_id, channel_id, record_id)
-);
-CREATE INDEX IF NOT EXISTS idx_cloud_records_time
-    ON cloud_records(device_id, channel_id, begin_time);
 """
 
 
@@ -594,52 +576,3 @@ class Database:
                 (int(analysis_id),),
             ).fetchall()
         return [dict(row) for row in rows]
-
-    # ---------------- cloud records ----------------
-
-    def upsert_cloud_records(self, records: Sequence[dict[str, Any]]) -> int:
-        if not records:
-            return 0
-        fetched_at = utc_now()
-        rows = []
-        for rec in records:
-            raw = rec.get("raw")
-            raw_json = raw if isinstance(raw, str) else _json_dumps(raw) if raw is not None else None
-            rows.append(
-                (
-                    str(rec.get("device_id", "")),
-                    str(rec.get("channel_id", "")),
-                    str(rec.get("record_id", "")),
-                    str(rec.get("begin_time", "")),
-                    str(rec.get("end_time", "")),
-                    None if rec.get("size") is None else str(rec.get("size")),
-                    rec.get("thumb_url"),
-                    None if rec.get("encrypt_mode") is None else int(rec["encrypt_mode"]),
-                    rec.get("record_region_id"),
-                    None if rec.get("type") is None else str(rec.get("type")),
-                    raw_json,
-                    fetched_at,
-                )
-            )
-        with self.connection() as conn:
-            conn.executemany(
-                """
-                INSERT INTO cloud_records (
-                    device_id, channel_id, record_id, begin_time, end_time,
-                    size, thumb_url, encrypt_mode, record_region_id, type,
-                    raw_json, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(device_id, channel_id, record_id) DO UPDATE SET
-                    begin_time = excluded.begin_time,
-                    end_time = excluded.end_time,
-                    size = excluded.size,
-                    thumb_url = excluded.thumb_url,
-                    encrypt_mode = excluded.encrypt_mode,
-                    record_region_id = excluded.record_region_id,
-                    type = excluded.type,
-                    raw_json = excluded.raw_json,
-                    fetched_at = excluded.fetched_at
-                """,
-                rows,
-            )
-        return len(rows)

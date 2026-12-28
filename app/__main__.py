@@ -17,7 +17,7 @@ def main() -> None:
     )
     settings = Settings.from_env()
     app = create_app(settings)
-    print(f"乐橙视频分析已启动：http://{settings.host}:{settings.port}")
+    print(f"监控视频分析已启动：http://{settings.host}:{settings.port}")
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
 
 

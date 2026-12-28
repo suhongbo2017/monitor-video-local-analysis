@@ -89,25 +89,15 @@ class Settings:
     ort_intra_op_threads: int = 4
     ffmpeg_binary: str = ""
 
-    imou_app_id: str = ""
-    imou_app_secret: str = ""
-    imou_api_base: str = "https://openapi.lechange.cn/openapi"
-    imou_http_timeout_sec: int = 30
-    imou_token_refresh_margin_sec: int = 300
-    cloud_query_page_size: int = 50
-    cloud_query_max_pages: int = 100
-    cloud_max_query_days: int = 31
-    cloud_pull_max_records: int = 3
-    cloud_download_timeout_sec: int = 600
-
-    nvr_host: str = ""
-    nvr_username: str = ""
-    nvr_password: str = field(default="", repr=False)
-    nvr_http_port: int = 80
-    nvr_rtsp_port: int = 554
-    nvr_default_channel: int = 1
-    nvr_timeout_sec: int = 30
-    nvr_max_clip_minutes: int = 30
+    mibeenvr_base_url: str = "http://127.0.0.1:19090"
+    mibeenvr_username: str = field(default="", repr=False)
+    mibeenvr_password: str = field(default="", repr=False)
+    mibeenvr_timeout_sec: int = 30
+    mibeenvr_download_timeout_sec: int = 300
+    mibeenvr_record_seconds: int = 30
+    mibeenvr_max_record_seconds: int = 300
+    mibeenvr_recording_wait_sec: int = 30
+    mibeenvr_poll_interval_sec: float = 1.0
 
     def __post_init__(self) -> None:
         if not (0.05 <= self.frame_fps <= 10.0):
@@ -130,31 +120,28 @@ class Settings:
             raise ConfigError("TASK_WORKERS 必须在 1 到 16 之间")
         if self.ort_intra_op_threads < 0:
             raise ConfigError("ORT_INTRA_OP_THREADS 不能为负数")
-        if not (1 <= self.cloud_query_page_size <= 100):
-            raise ConfigError("CLOUD_QUERY_PAGE_SIZE 必须在 1 到 100 之间")
-        if not (1 <= self.cloud_pull_max_records <= 20):
-            raise ConfigError("CLOUD_PULL_MAX_RECORDS 必须在 1 到 20 之间")
-        if not (1 <= self.cloud_max_query_days <= 366):
-            raise ConfigError("CLOUD_MAX_QUERY_DAYS 必须在 1 到 366 之间")
-        if self.nvr_host and (
-            "://" in self.nvr_host
-            or "/" in self.nvr_host
-            or "\\" in self.nvr_host
-            or any(ch.isspace() for ch in self.nvr_host)
+        if self.mibeenvr_base_url and (
+            not self.mibeenvr_base_url.startswith(("http://", "https://"))
+            or any(ch.isspace() for ch in self.mibeenvr_base_url)
+            or "@" in self.mibeenvr_base_url
         ):
             raise ConfigError(
-                "NVR_HOST 只填写 NVR 的局域网 IP 或主机名（不要包含 rtsp://、用户名密码或路径）"
+                "MIBEENVR_BASE_URL 必须是 http:// 或 https:// 地址，且不能包含用户名、密码或空白字符"
             )
-        if not (1 <= self.nvr_http_port <= 65535):
-            raise ConfigError("NVR_HTTP_PORT 必须在 1 到 65535 之间")
-        if not (1 <= self.nvr_rtsp_port <= 65535):
-            raise ConfigError("NVR_RTSP_PORT 必须在 1 到 65535 之间")
-        if not (1 <= self.nvr_default_channel <= 256):
-            raise ConfigError("NVR_DEFAULT_CHANNEL 必须在 1 到 256 之间")
-        if not (1 <= self.nvr_timeout_sec <= 3600):
-            raise ConfigError("NVR_TIMEOUT_SEC 必须在 1 到 3600 之间")
-        if not (1 <= self.nvr_max_clip_minutes <= 1440):
-            raise ConfigError("NVR_MAX_CLIP_MINUTES 必须在 1 到 1440 之间")
+        if not (1 <= self.mibeenvr_timeout_sec <= 3600):
+            raise ConfigError("MIBEENVR_TIMEOUT_SEC 必须在 1 到 3600 之间")
+        if not (1 <= self.mibeenvr_download_timeout_sec <= 3600):
+            raise ConfigError("MIBEENVR_DOWNLOAD_TIMEOUT_SEC 必须在 1 到 3600 之间")
+        if not (1 <= self.mibeenvr_max_record_seconds <= 600):
+            raise ConfigError("MIBEENVR_MAX_RECORD_SECONDS 必须在 1 到 600 之间")
+        if not (1 <= self.mibeenvr_record_seconds <= self.mibeenvr_max_record_seconds):
+            raise ConfigError(
+                "MIBEENVR_RECORD_SECONDS 必须在 1 到 MIBEENVR_MAX_RECORD_SECONDS 之间"
+            )
+        if not (1 <= self.mibeenvr_recording_wait_sec <= 600):
+            raise ConfigError("MIBEENVR_RECORDING_WAIT_SEC 必须在 1 到 600 之间")
+        if not (0.05 <= self.mibeenvr_poll_interval_sec <= 10.0):
+            raise ConfigError("MIBEENVR_POLL_INTERVAL_SEC 必须在 0.05 到 10 之间")
         if not (1 <= self.port <= 65535):
             raise ConfigError("APP_PORT 必须在 1 到 65535 之间")
         if not self.import_allowed_roots:
@@ -189,29 +176,21 @@ class Settings:
         return self.data_dir / "app.db"
 
     @property
-    def imou_configured(self) -> bool:
-        return bool(self.imou_app_id and self.imou_app_secret)
+    def gb28181_configured(self) -> bool:
+        return bool(
+            self.mibeenvr_base_url
+            and self.mibeenvr_username
+            and self.mibeenvr_password
+        )
 
-    def missing_imou_env(self) -> list[str]:
+    def missing_gb28181_env(self) -> list[str]:
         missing: list[str] = []
-        if not self.imou_app_id:
-            missing.append("IMOU_APP_ID")
-        if not self.imou_app_secret:
-            missing.append("IMOU_APP_SECRET")
-        return missing
-
-    @property
-    def nvr_configured(self) -> bool:
-        return bool(self.nvr_host and self.nvr_username and self.nvr_password)
-
-    def missing_nvr_env(self) -> list[str]:
-        missing: list[str] = []
-        if not self.nvr_host:
-            missing.append("NVR_HOST")
-        if not self.nvr_username:
-            missing.append("NVR_USERNAME")
-        if not self.nvr_password:
-            missing.append("NVR_PASSWORD")
+        if not self.mibeenvr_base_url:
+            missing.append("MIBEENVR_BASE_URL")
+        if not self.mibeenvr_username:
+            missing.append("MIBEENVR_USERNAME")
+        if not self.mibeenvr_password:
+            missing.append("MIBEENVR_PASSWORD")
         return missing
 
     def ensure_dirs(self) -> None:
@@ -337,28 +316,23 @@ class Settings:
             auto_download_model=_env_bool(merged, "AUTO_DOWNLOAD_MODEL", True),
             ort_intra_op_threads=_env_int(merged, "ORT_INTRA_OP_THREADS", 4),
             ffmpeg_binary=text_allow_empty("FFMPEG_BINARY"),
-            imou_app_id=text_allow_empty("IMOU_APP_ID"),
-            imou_app_secret=text_allow_empty("IMOU_APP_SECRET"),
-            imou_api_base=text(
-                "IMOU_API_BASE", "https://openapi.lechange.cn/openapi"
+            mibeenvr_base_url=text(
+                "MIBEENVR_BASE_URL", "http://127.0.0.1:19090"
             ).rstrip("/"),
-            imou_http_timeout_sec=_env_int(merged, "IMOU_HTTP_TIMEOUT_SEC", 30),
-            imou_token_refresh_margin_sec=_env_int(
-                merged, "IMOU_TOKEN_REFRESH_MARGIN_SEC", 300
+            mibeenvr_username=text_allow_empty("MIBEENVR_USERNAME"),
+            mibeenvr_password=text_allow_empty("MIBEENVR_PASSWORD"),
+            mibeenvr_timeout_sec=_env_int(merged, "MIBEENVR_TIMEOUT_SEC", 30),
+            mibeenvr_download_timeout_sec=_env_int(
+                merged, "MIBEENVR_DOWNLOAD_TIMEOUT_SEC", 300
             ),
-            cloud_query_page_size=_env_int(merged, "CLOUD_QUERY_PAGE_SIZE", 50),
-            cloud_query_max_pages=_env_int(merged, "CLOUD_QUERY_MAX_PAGES", 100),
-            cloud_max_query_days=_env_int(merged, "CLOUD_MAX_QUERY_DAYS", 31),
-            cloud_pull_max_records=_env_int(merged, "CLOUD_PULL_MAX_RECORDS", 3),
-            cloud_download_timeout_sec=_env_int(
-                merged, "CLOUD_DOWNLOAD_TIMEOUT_SEC", 600
+            mibeenvr_record_seconds=_env_int(merged, "MIBEENVR_RECORD_SECONDS", 30),
+            mibeenvr_max_record_seconds=_env_int(
+                merged, "MIBEENVR_MAX_RECORD_SECONDS", 300
             ),
-            nvr_host=text_allow_empty("NVR_HOST"),
-            nvr_username=text_allow_empty("NVR_USERNAME"),
-            nvr_password=text_allow_empty("NVR_PASSWORD"),
-            nvr_http_port=_env_int(merged, "NVR_HTTP_PORT", 80),
-            nvr_rtsp_port=_env_int(merged, "NVR_RTSP_PORT", 554),
-            nvr_default_channel=_env_int(merged, "NVR_DEFAULT_CHANNEL", 1),
-            nvr_timeout_sec=_env_int(merged, "NVR_TIMEOUT_SEC", 30),
-            nvr_max_clip_minutes=_env_int(merged, "NVR_MAX_CLIP_MINUTES", 30),
+            mibeenvr_recording_wait_sec=_env_int(
+                merged, "MIBEENVR_RECORDING_WAIT_SEC", 30
+            ),
+            mibeenvr_poll_interval_sec=_env_float(
+                merged, "MIBEENVR_POLL_INTERVAL_SEC", 1.0
+            ),
         )

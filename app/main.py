@@ -1,4 +1,4 @@
-"""FastAPI 应用：视频导入、分析任务、结果导出、乐橙云录像接入与中文 Web 页面。"""
+"""FastAPI 应用：本地视频导入、GB28181 国标取流/录制、分析任务、结果导出与中文 Web 页面。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,8 @@ import io
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -22,23 +21,21 @@ from . import __version__
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .db import Database
 from .detector import DetectorManager, model_status
-from .imou import (
-    LOCAL_RECORD_QUERY_METHOD,
-    ImouApiError,
-    ImouClient,
-    ImouNotConfiguredError,
-    normalize_record_type,
-)
 from .media import MediaError, ffmpeg_version, resolve_ffmpeg
-from .nvr import NvrNotConfiguredError
+from .mibeenvr import (
+    MiBeeNvrApiError,
+    MiBeeNvrClient,
+    MiBeeNvrError,
+    MiBeeNvrNotConfiguredError,
+    validate_identifier,
+)
 from .pipeline import VideoPipeline
 from .redact import redact_text
 from .schemas import (
     AnalyzeRequest,
-    CloudPullRequest,
+    GbCaptureRequest,
+    GbImportRequest,
     LocalImportRequest,
-    NvrPullRequest,
-    PlaybackUrlRequest,
     dump_model,
 )
 from .security import (
@@ -48,16 +45,11 @@ from .security import (
     validate_video_extension,
 )
 from .tasks import TaskManager
-from .timeutil import (
-    format_cloud_time,
-    parse_cloud_time_range,
-    split_time_range_24h,
-    utc_now,
-)
+from .timeutil import utc_now
 from .videos import VideoImporter
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-logger = logging.getLogger("imou_video.api")
+logger = logging.getLogger("monitor_video.api")
 
 
 def _static_asset_version() -> str:
@@ -180,18 +172,16 @@ def create_app(
     *,
     detector_manager: DetectorManager | None = None,
     detector_factory: Any = None,
-    imou_client: ImouClient | None = None,
+    mibee_client: MiBeeNvrClient | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.ensure_dirs()
     db = Database(settings.db_path)
     db.initialize()
-    imou_client = imou_client or ImouClient(settings)
+    mibee_client = mibee_client or MiBeeNvrClient(settings)
     detector_manager = detector_manager or DetectorManager(settings)
     stats_secrets = [
-        secret
-        for secret in (settings.imou_app_secret, settings.nvr_password)
-        if secret
+        secret for secret in (settings.mibeenvr_password,) if secret
     ]
     task_manager = TaskManager(
         db, max_workers=settings.task_workers, secrets=stats_secrets
@@ -200,7 +190,7 @@ def create_app(
         settings,
         db,
         task_manager,
-        imou_client,
+        mibee_client,
         detector_manager=detector_manager,
         detector_factory=detector_factory,
     )
@@ -217,18 +207,18 @@ def create_app(
             yield
         finally:
             task_manager.shutdown(wait=False)
-            imou_client.close()
+            mibee_client.close()
 
     app = FastAPI(
-        title="乐橙视频分析",
-        description="本地视频导入、乐橙录像（云录像/设备本地录像）拉取与本地人形检测",
+        title="监控视频分析",
+        description="本地视频导入、GB28181 国标取流/录制、下载导入与人形检测",
         version=__version__,
         lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.db = db
     app.state.pipeline = pipeline
-    app.state.imou_client = imou_client
+    app.state.mibee_client = mibee_client
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
 
@@ -245,16 +235,25 @@ def create_app(
 
     # ---------------- 通用工具 ----------------
 
-    def imou_status() -> dict[str, Any]:
-        configured = imou_client.configured
-        missing = imou_client.missing_environment()
+    def gb28181_status() -> dict[str, Any]:
+        configured = mibee_client.configured
+        missing = mibee_client.missing_environment()
         return {
             "configured": configured,
+            "base_url": settings.mibeenvr_base_url,
+            "default_record_seconds": settings.mibeenvr_record_seconds,
+            "max_record_seconds": settings.mibeenvr_max_record_seconds,
+            "recording_wait_sec": settings.mibeenvr_recording_wait_sec,
+            "timeout_sec": settings.mibeenvr_timeout_sec,
             "missing": missing,
-            "api_base": settings.imou_api_base,
             "message": None
             if configured
-            else f"未配置乐橙凭据（{' / '.join(missing)}）：请在 .env 中设置后重启服务",
+            else (
+                "未配置 MiBeeNvr 接口（"
+                + " / ".join(missing)
+                + "）：请在项目根目录 .env 中设置 MIBEENVR_BASE_URL / "
+                "MIBEENVR_USERNAME / MIBEENVR_PASSWORD 后重启服务"
+            ),
         }
 
     def ffmpeg_status() -> dict[str, Any]:
@@ -274,40 +273,21 @@ def create_app(
                 "error": redact_text(str(exc), secrets=stats_secrets, limit=400),
             }
 
-    def require_cloud() -> None:
-        if not imou_client.configured:
-            raise ImouNotConfiguredError(imou_client.missing_environment())
-
-    def nvr_status() -> dict[str, Any]:
-        configured = settings.nvr_configured
-        missing = settings.missing_nvr_env()
-        return {
-            "configured": configured,
-            "host": settings.nvr_host,
-            "http_port": settings.nvr_http_port,
-            "rtsp_port": settings.nvr_rtsp_port,
-            "default_channel": settings.nvr_default_channel,
-            "missing": missing,
-            "message": None
-            if configured
-            else (
-                "未配置 NVR 直连凭据（"
-                + " / ".join(missing)
-                + "）：请在项目根目录 .env 中设置 NVR_HOST（NVR 局域网 IP，"
-                "或现场转发电脑的 WireGuard 地址）、NVR_USERNAME、NVR_PASSWORD，"
-                "确保本机已通过 WireGuard/VPN 或局域网可访问 NVR 后重启服务"
-            ),
-        }
-
-    def cloud_http_error(exc: BaseException) -> HTTPException | None:
+    def gb28181_http_error(exc: BaseException) -> HTTPException | None:
         message = redact_text(str(exc), secrets=stats_secrets, limit=500)
-        if isinstance(exc, ImouNotConfiguredError):
+        if isinstance(exc, MiBeeNvrNotConfiguredError):
             return HTTPException(status_code=503, detail=message)
-        if isinstance(exc, ImouApiError):
+        if isinstance(exc, (MiBeeNvrApiError, MiBeeNvrError)):
             return HTTPException(status_code=502, detail=message)
         if isinstance(exc, ValueError):
             return HTTPException(status_code=400, detail=message)
         return None
+
+    def raise_gb_error(exc: BaseException) -> NoReturn:
+        http_exc = gb28181_http_error(exc)
+        if http_exc is not None:
+            raise http_exc from exc
+        raise HTTPException(status_code=500, detail="MiBeeNvr 接口处理失败") from exc
 
     def get_video_or_404(video_id: int) -> dict[str, Any]:
         video = db.get_video(video_id)
@@ -423,8 +403,7 @@ def create_app(
             "database": {"ok": database_ok},
             "ffmpeg": ffmpeg_info,
             "model": model_status(settings, verify=False),
-            "imou": imou_status(),
-            "nvr": nvr_status(),
+            "gb28181": gb28181_status(),
         }
 
     @app.get("/api/config")
@@ -446,25 +425,8 @@ def create_app(
             "import_allowed_roots": [
                 _display_path(settings, root) for root in settings.import_allowed_roots
             ],
-            "cloud": {
-                "record_types": ["cloud", "local"],
-                "query_page_size": settings.cloud_query_page_size,
-                "max_query_days": settings.cloud_max_query_days,
-                "pull_max_records": settings.cloud_pull_max_records,
-                "download_timeout_sec": settings.cloud_download_timeout_sec,
-            },
             "model": model_status(settings, verify=False),
-            "imou": imou_status(),
-            "nvr": {
-                "configured": settings.nvr_configured,
-                "host": settings.nvr_host,
-                "http_port": settings.nvr_http_port,
-                "rtsp_port": settings.nvr_rtsp_port,
-                "default_channel": settings.nvr_default_channel,
-                "max_clip_minutes": settings.nvr_max_clip_minutes,
-                "timeout_sec": settings.nvr_timeout_sec,
-                "missing": settings.missing_nvr_env(),
-            },
+            "gb28181": gb28181_status(),
         }
 
     # ---------------- 视频导入 ----------------
@@ -738,10 +700,14 @@ def create_app(
         limit: int = Query(50, ge=1, le=200),
         type: str | None = Query(None),
     ) -> dict[str, Any]:
-        if type is not None and type not in {"analysis", "cloud_pull", "nvr_pull"}:
+        if type is not None and type not in {
+            "analysis",
+            "gb28181_capture",
+            "gb28181_import",
+        }:
             raise HTTPException(
                 status_code=400,
-                detail="type 仅支持 analysis、cloud_pull 或 nvr_pull",
+                detail="type 仅支持 analysis、gb28181_capture 或 gb28181_import",
             )
         return {"items": [_task_public(t) for t in db.list_tasks(limit, type)]}
 
@@ -752,101 +718,93 @@ def create_app(
             raise HTTPException(status_code=404, detail="任务不存在")
         return _task_public(task) or {}
 
-    # ---------------- 乐橙云录像 ----------------
+    # ---------------- GB28181 国标取流 / 录制 / 下载导入 ----------------
 
-    @app.get("/api/cloud/status")
-    def cloud_status() -> dict[str, Any]:
-        return imou_status()
+    @app.get("/api/gb28181/status")
+    def gb28181_status_route() -> dict[str, Any]:
+        return gb28181_status()
 
-    @app.get("/api/cloud/devices")
-    def cloud_devices(
-        source: str = Query("bindAndShare"),
-        page_size: int = Query(50, ge=1, le=50),
-        fetch_all: bool = Query(True),
-    ) -> dict[str, Any]:
+    @app.get("/api/gb28181/channels")
+    def gb28181_channels() -> dict[str, Any]:
         try:
-            require_cloud()
-            result = imou_client.list_devices(
-                source=source,
-                page_size=page_size,
-                fetch_all=fetch_all,
-                max_pages=10,
-            )
-        except (ImouNotConfiguredError, ImouApiError, ValueError) as exc:
-            http_exc = cloud_http_error(exc)
-            if http_exc is not None:
-                raise http_exc from exc
-            raise
-        return {"configured": True, **result}
-
-    @app.get("/api/cloud/records")
-    def cloud_records(
-        device_id: str = Query(...),
-        channel_id: str = Query("0"),
-        begin_time: str = Query(...),
-        end_time: str = Query(...),
-        record_type: str = Query("cloud"),
-        method: str = Query("queryCloudRecords"),
-        page_size: int | None = Query(None, ge=1, le=100),
-    ) -> dict[str, Any]:
-        try:
-            require_cloud()
-            normalized_type = normalize_record_type(record_type)
-            begin_dt, end_dt = parse_cloud_time_range(begin_time, end_time)
-            if end_dt - begin_dt > timedelta(days=settings.cloud_max_query_days):
-                raise ValueError(
-                    f"查询时间段不能超过 {settings.cloud_max_query_days} 天，请缩小范围"
-                )
-            if normalized_type == "local":
-                method = LOCAL_RECORD_QUERY_METHOD
-                records = imou_client.query_local_records(
-                    device_id,
-                    channel_id,
-                    begin_dt,
-                    end_dt,
-                    page_size=page_size,
-                )
-            else:
-                records = imou_client.query_cloud_records(
-                    device_id,
-                    channel_id,
-                    begin_dt,
-                    end_dt,
-                    method=method,
-                    page_size=page_size,
-                )
-            db.upsert_cloud_records(records)
-        except (ImouNotConfiguredError, ImouApiError, ValueError) as exc:
-            http_exc = cloud_http_error(exc)
-            if http_exc is not None:
-                raise http_exc from exc
-            raise
-        public_records = [
-            {key: value for key, value in rec.items() if key != "raw"}
-            for rec in records
-        ]
+            devices = mibee_client.list_devices()
+            channels: list[dict[str, Any]] = []
+            for device in devices:
+                for channel in mibee_client.list_channels(device["id"]):
+                    # 设备自身伪通道（通道 ID == 设备 ID、无摄像头）不能用于单路 INVITE
+                    if channel["id"] == device["id"]:
+                        continue
+                    channels.append(
+                        {
+                            "id": channel["id"],
+                            "name": channel.get("name") or "",
+                            "device_id": channel.get("device_id") or device["id"],
+                            "device_name": device.get("name") or "",
+                            "status": channel.get("status") or "",
+                            "camera_id": channel.get("camera_id")
+                            or f"gb-{channel['id']}",
+                        }
+                    )
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
         return {
             "configured": True,
-            "record_type": normalized_type,
-            "method": method,
-            "device_id": device_id,
-            "channel_id": channel_id,
-            "begin_time": format_cloud_time(begin_dt),
-            "end_time": format_cloud_time(end_dt),
-            "count": len(public_records),
-            "records": public_records,
+            "devices": devices,
+            "channels": channels,
+            "count": len(channels),
         }
 
-    @app.post("/api/cloud/pull", status_code=202)
-    def cloud_pull(req: CloudPullRequest) -> JSONResponse:
+    @app.post("/api/gb28181/channels/{channel_id}/invite")
+    def gb28181_invite(channel_id: str) -> dict[str, Any]:
         try:
-            require_cloud()
-            task = pipeline.submit_cloud_pull(dump_model(req))
-        except (ImouNotConfiguredError, ValueError) as exc:
-            http_exc = cloud_http_error(exc)
-            if http_exc is not None:
-                raise http_exc from exc
-            raise
+            channel = validate_identifier(channel_id, "通道 ID")
+            result = mibee_client.invite_channel(channel)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        return result
+
+    @app.post("/api/gb28181/channels/{channel_id}/bye")
+    def gb28181_bye(channel_id: str) -> dict[str, Any]:
+        try:
+            channel = validate_identifier(channel_id, "通道 ID")
+            result = mibee_client.bye_channel(channel)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        return result
+
+    @app.get("/api/gb28181/channels/{channel_id}/recordings")
+    def gb28181_recordings(
+        channel_id: str,
+        limit: int = Query(20, ge=1, le=100),
+    ) -> dict[str, Any]:
+        try:
+            channel = validate_identifier(channel_id, "通道 ID")
+            info = mibee_client.get_channel(channel)
+            camera_id = (
+                str(info.get("camera_id")) if info and info.get("camera_id") else f"gb-{channel}"
+            )
+            data = mibee_client.list_recordings(camera_id, limit=limit)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
+        return {
+            "channel_id": channel,
+            "channel_name": (info or {}).get("name") or "",
+            "camera_id": camera_id,
+            "count": len(data["recordings"]),
+            "total": data["total"],
+            "recordings": data["recordings"],
+        }
+
+    @app.post("/api/gb28181/channels/{channel_id}/capture", status_code=202)
+    def gb28181_capture(
+        channel_id: str,
+        req: GbCaptureRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        try:
+            payload = dump_model(req) if req is not None else {}
+            task = pipeline.submit_gb_capture(payload, channel_id=channel_id)
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
         public = _task_public(task)
         return JSONResponse(
             status_code=202,
@@ -857,73 +815,24 @@ def create_app(
             },
         )
 
-    @app.post("/api/cloud/playback-url")
-    def cloud_playback_url(req: PlaybackUrlRequest) -> dict[str, Any]:
+    @app.post(
+        "/api/gb28181/channels/{channel_id}/recordings/{recording_id}/import",
+        status_code=202,
+    )
+    def gb28181_import_recording(
+        channel_id: str,
+        recording_id: str,
+        req: GbImportRequest | None = Body(default=None),
+    ) -> JSONResponse:
         try:
-            require_cloud()
-            device_id = req.device_id.strip()
-            channel_id = req.channel_id.strip()
-            if not device_id:
-                raise ValueError("device_id 不能为空")
-            if not channel_id:
-                raise ValueError("channel_id 不能为空")
-            record_type = normalize_record_type(req.record_type)
-            begin_dt, end_dt = parse_cloud_time_range(req.begin_time, req.end_time)
-            if end_dt - begin_dt > timedelta(days=settings.cloud_max_query_days):
-                raise ValueError(
-                    f"回放时间段不能超过 {settings.cloud_max_query_days} 天，请缩小范围"
-                )
-            segments: list[dict[str, Any]] = []
-            for seg_begin, seg_end in split_time_range_24h(begin_dt, end_dt):
-                playback = imou_client.create_playback_url(
-                    device_id,
-                    channel_id,
-                    seg_begin,
-                    seg_end,
-                    allow_hls_fallback=req.allow_hls_fallback,
-                    record_type=record_type,
-                )
-                segments.append(
-                    {
-                        "begin_time": format_cloud_time(seg_begin),
-                        "end_time": format_cloud_time(seg_end),
-                        "url": playback["url"],
-                        "protocol": playback["protocol"],
-                        "method": playback["method"],
-                        "quality": playback.get("quality"),
-                    }
-                )
-        except (ImouNotConfiguredError, ImouApiError, ValueError) as exc:
-            http_exc = cloud_http_error(exc)
-            if http_exc is not None:
-                raise http_exc from exc
-            raise
-        return {
-            "record_type": record_type,
-            "count": len(segments),
-            "segments": segments,
-        }
-
-    # ---------------- NVR 直连（局域网/VPN，免云带宽） ----------------
-
-    @app.get("/api/nvr/status")
-    def nvr_status_route() -> dict[str, Any]:
-        return nvr_status()
-
-    @app.post("/api/nvr/pull", status_code=202)
-    def nvr_pull(req: NvrPullRequest) -> JSONResponse:
-        try:
-            task = pipeline.submit_nvr_pull(dump_model(req))
-        except NvrNotConfiguredError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=redact_text(str(exc), secrets=stats_secrets, limit=500),
-            ) from exc
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=redact_text(str(exc), secrets=stats_secrets, limit=500),
-            ) from exc
+            payload = dump_model(req) if req is not None else {}
+            task = pipeline.submit_gb_import(
+                payload,
+                channel_id=channel_id,
+                recording_id=recording_id,
+            )
+        except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
+            raise_gb_error(exc)
         public = _task_public(task)
         return JSONResponse(
             status_code=202,

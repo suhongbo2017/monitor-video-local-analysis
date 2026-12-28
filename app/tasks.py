@@ -10,7 +10,7 @@ from .db import Database
 from .redact import redact_text
 from .timeutil import utc_now
 
-logger = logging.getLogger("imou_video.tasks")
+logger = logging.getLogger("monitor_video.tasks")
 
 
 class TaskManager:
@@ -24,7 +24,7 @@ class TaskManager:
         self.db = db
         self._secrets = tuple(s for s in secrets if s)
         self._executor = ThreadPoolExecutor(
-            max_workers=max(1, int(max_workers)), thread_name_prefix="imou-task"
+            max_workers=max(1, int(max_workers)), thread_name_prefix="monitor-task"
         )
         self._shutdown = False
 

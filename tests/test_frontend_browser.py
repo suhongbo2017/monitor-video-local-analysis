@@ -37,7 +37,7 @@ def _chrome_path() -> str | None:
 
 
 def test_frontend_browser_smoke(tmp_path: Path) -> None:
-    """真实 headless Chrome 打开本地页面：4 个视频卡片、id 4 结果自动展示、自动轮询、无 JS 错误。"""
+    """真实 headless Chrome 打开本地页面：验证新页面结构、自动展示结果、自动轮询、无 JS 错误。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("未安装 Node.js，无法运行浏览器回归脚本")
@@ -61,8 +61,8 @@ def test_frontend_browser_smoke(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, f"browser_smoke 失败：\n{proc.stdout}\n{proc.stderr}"
     report = json.loads(proc.stdout)
-    assert report["ok"] is True
-    assert report["cards"] == 4
+    assert report["ok"] is True, report.get("failures")
     assert report["consoleErrors"] == []
     assert report["pageErrors"] == []
+    assert report["logErrors"] == []
     assert Path(report["screenshot"]).is_file()

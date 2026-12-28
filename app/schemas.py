@@ -21,30 +21,12 @@ class LocalImportRequest(BaseModel):
     auto_analyze: bool = False
 
 
-class CloudPullRequest(AnalyzeRequest):
-    device_id: str
-    channel_id: str = "0"
-    begin_time: str
-    end_time: str
-    record_type: str = "cloud"
-    method: str = "queryCloudRecords"
-    max_records: int | None = None
-    analyze: bool = True
+class GbCaptureRequest(AnalyzeRequest):
+    duration_sec: int | None = None
+    auto_analyze: bool = True
 
 
-class PlaybackUrlRequest(BaseModel):
-    device_id: str
-    channel_id: str = "0"
-    begin_time: str
-    end_time: str
-    record_type: str = "cloud"
-    allow_hls_fallback: bool = True
-
-
-class NvrPullRequest(AnalyzeRequest):
-    channel: Any = None
-    begin_time: str
-    end_time: str
+class GbImportRequest(AnalyzeRequest):
     auto_analyze: bool = True
 
 

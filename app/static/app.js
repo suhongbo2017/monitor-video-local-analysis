@@ -1,4 +1,4 @@
-/* 乐橙视频分析前端：原生 JS，无外部依赖。所有动态文本都经过 esc() 转义。 */
+/* 监控视频分析前端：原生 JS，无外部依赖。所有动态文本都经过 esc() 转义。 */
 (function () {
   "use strict";
 
@@ -7,7 +7,7 @@
     health: null,
     videos: [],
     tasks: [],
-    devices: [],
+    gbChannels: [],
     watched: new Map(),
     pollTimer: null,
     polling: false,
@@ -60,6 +60,12 @@
     return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
   }
 
+  function fmtSeconds(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n)) return "-";
+    return n.toFixed(1) + " 秒";
+  }
+
   function fmtClock(sec) {
     const s = Math.max(0, Number(sec || 0));
     const h = Math.floor(s / 3600);
@@ -74,10 +80,6 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
-
-  function fmtLocalInput(date) {
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
   function fmtNum(value, digits) {
@@ -109,9 +111,7 @@
     return {
       upload: "上传",
       local_path: "本地路径",
-      cloud_record: "云录像",
-      local_record: "设备本地录像",
-      nvr_direct: "NVR 直连",
+      gb28181: "国标录制",
     }[source] || source || "-";
   }
 
@@ -130,12 +130,6 @@
     const el = $("globalAlert");
     el.textContent = message;
     el.classList.remove("hidden");
-  }
-
-  function clearTopError() {
-    const el = $("globalAlert");
-    el.textContent = "";
-    el.classList.add("hidden");
   }
 
   async function api(url, options) {
@@ -188,18 +182,13 @@
         });
       }
       badges.push({
-        cls: health.imou && health.imou.configured ? "ok" : "warn",
-        text: health.imou && health.imou.configured ? "乐橙凭据已配置" : "乐橙凭据未配置",
-        title: health.imou && health.imou.message ? health.imou.message : "",
-      });
-      badges.push({
-        cls: health.nvr && health.nvr.configured ? "ok" : "warn",
-        text: health.nvr && health.nvr.configured ? "NVR 直连已配置" : "NVR 直连未配置",
+        cls: health.gb28181 && health.gb28181.configured ? "ok" : "warn",
+        text: health.gb28181 && health.gb28181.configured ? "国标接口已配置" : "国标接口未配置",
         title:
-          health.nvr && health.nvr.message
-            ? health.nvr.message
-            : health.nvr && health.nvr.host
-              ? `NVR ${health.nvr.host}（HTTP ${health.nvr.http_port}，RTSP ${health.nvr.rtsp_port}）`
+          health.gb28181 && health.gb28181.message
+            ? health.gb28181.message
+            : health.gb28181 && health.gb28181.base_url
+              ? `MiBeeNvr：${health.gb28181.base_url}`
               : "",
       });
       badgeBox.innerHTML = badges
@@ -211,36 +200,36 @@
     }
   }
 
-  function renderCloudStatus(info) {
-    const banner = $("cloudBanner");
-    const panel = $("cloudConfigured");
-    if (info && info.configured) {
+  function renderGbStatus(info) {
+    const banner = $("gbBanner");
+    const panel = $("gbConfigured");
+    const configured = Boolean(info && info.configured);
+    if (configured) {
       banner.className = "alert alert-ok";
-      banner.textContent = "乐橙凭据已配置。未开通云存储的 NVR 请选择“设备本地录像”；可获取设备与通道，查询并拉取所选时间段的录像到本地分析。";
+      banner.textContent =
+        `已配置 MiBeeNvr 接口：${info.base_url || "-"}。` +
+        `默认录制 ${info.default_record_seconds ?? 30} 秒（最长 ${info.max_record_seconds ?? 300} 秒，落盘等待 ${info.recording_wait_sec ?? 30} 秒）。` +
+        "单路手动 INVITE，录完立即 BYE；凭据只从本机 .env 读取，不会显示在页面或日志中。";
       panel.classList.remove("hidden");
+      const maxSeconds = Number(info.max_record_seconds) || 300;
+      $("gbDuration").max = String(maxSeconds);
+      if (!$("gbDuration").value || Number($("gbDuration").value) > maxSeconds) {
+        $("gbDuration").value = String(info.default_record_seconds ?? 30);
+      }
     } else {
+      const missing =
+        info && Array.isArray(info.missing) && info.missing.length
+          ? `（缺少：${info.missing.join(" / ")}）`
+          : "";
       banner.className = "alert";
-      banner.textContent = (info && info.message) || "未配置乐橙凭据（IMOU_APP_ID / IMOU_APP_SECRET）：请在 .env 中设置后重启服务。本地视频分析不受影响。";
+      banner.textContent =
+        (info && info.message) ||
+        `未配置 MiBeeNvr 接口${missing}：请在项目根目录 .env 中设置 MIBEENVR_BASE_URL / MIBEENVR_USERNAME / MIBEENVR_PASSWORD 后重启服务。本地视频导入/分析不受影响。`;
       panel.classList.add("hidden");
     }
-  }
-
-  function currentRecordType() {
-    return $("cloudRecordType").value === "local" ? "local" : "cloud";
-  }
-
-  function recordTypeLabel(type) {
-    return type === "local" ? "设备本地录像" : "云录像";
-  }
-
-  function syncRecordTypeUi() {
-    const local = currentRecordType() === "local";
-    $("cloudMethodField").classList.toggle("hidden", local);
-    $("queryCloud").textContent = local ? "查询本地录像片段" : "查询云录像片段";
-    $("pullCloud").textContent = local ? "拉取本地录像并分析" : "拉取并分析";
-    $("cloudModeHint").textContent = local
-      ? "设备本地录像固定走 queryLocalRecords；片段会裁剪到所选时间段（例如 20–30 秒）后再拉取；优先 createDeviceFlvLive(recordType=localRecord)，同一天失败时回退 createDeviceRecordHls。"
-      : "超过 24 小时自动拆段；优先 createDeviceFlvLive(recordType=cloudRecord)，同一天失败时回退 createDeviceRecordHls。";
+    $("gbConfigInfo").textContent = configured
+      ? `MiBeeNvr：${info.base_url || "-"} · 单路手动取流 · 录制默认 ${info.default_record_seconds ?? 30} 秒`
+      : "";
   }
 
   async function loadConfig() {
@@ -257,190 +246,341 @@
         .join("");
       $("analysisHint").textContent =
         `默认按 ${d.frame_fps} fps 抽帧，最大 ${d.max_frames} 帧；本地 CPU 推理 YOLO11n ONNX，只保留 COCO person（人形）类别。` +
-        `官方模型的输入尺寸是动态的，可选 320 / 416 / 512 / 640（640 精度更高，320 更快）。`;
+        "官方模型的输入尺寸是动态的，可选 320 / 416 / 512 / 640（640 精度更高，320 更快）。";
+      const gb = config.gb28181 || {};
+      $("gbDuration").value = String(gb.default_record_seconds ?? 30);
       state.initialized = true;
     }
     const roots = (config.import_allowed_roots || []).join("、");
     $("importHint").textContent = `允许的本地导入目录：${roots}。上传/导入会把文件复制到 data/videos；单文件上限 ${d.max_upload_mb} MB。`;
-    const cloud = config.cloud || {};
-    $("cloudConfigInfo").textContent =
-      `服务端 API：${(config.imou && config.imou.api_base) || "-"} · 单次最多拉取 ${cloud.pull_max_records} 条 · 查询/回放时间上限 ${cloud.max_query_days} 天`;
-    $("cloudMaxRecords").max = String(cloud.pull_max_records || 3);
-    if (!$("cloudMaxRecords").value || Number($("cloudMaxRecords").value) > Number(cloud.pull_max_records || 3)) {
-      $("cloudMaxRecords").value = "1";
-    }
-    if (!$("cloudBegin").value && !$("cloudEnd").value) {
-      const end = new Date();
-      const begin = new Date(end.getTime() - 24 * 3600 * 1000);
-      $("cloudBegin").value = fmtLocalInput(begin);
-      $("cloudEnd").value = fmtLocalInput(end);
-    }
-    renderCloudStatus(config.imou);
-    syncRecordTypeUi();
-    const nvr = config.nvr || {};
-    $("nvrConfigInfo").textContent =
-      `单次最大跨度 ${nvr.max_clip_minutes ?? 30} 分钟 · 连接/读写超时 ${nvr.timeout_sec ?? 30} 秒 · 直连大华 NVR RTSP 回放`;
-    if (!$("nvrBegin").value && !$("nvrEnd").value) {
-      const end = new Date();
-      const begin = new Date(end.getTime() - 5 * 60 * 1000);
-      $("nvrBegin").value = fmtLocalInput(begin);
-      $("nvrEnd").value = fmtLocalInput(end);
-    }
-    renderNvrStatus(nvr);
+    renderGbStatus(config.gb28181 || {});
   }
 
-  function renderNvrStatus(info) {
-    const banner = $("nvrBanner");
-    const panel = $("nvrConfigured");
-    if (info && info.configured) {
-      banner.className = "alert alert-ok";
-      banner.textContent =
-        `已配置 NVR 直连：${info.host}（HTTP 端口 ${info.http_port}，RTSP 端口 ${info.rtsp_port}，默认通道 ${info.default_channel}）。` +
-        "录像从 NVR 本地硬盘通过局域网/VPN 直连拉取，不经过乐橙云、不消耗云带宽；密码不会显示在页面或日志中。";
-      panel.classList.remove("hidden");
-      if (info.default_channel) $("nvrChannel").value = String(info.default_channel);
-    } else {
-      const missing =
-        info && Array.isArray(info.missing) && info.missing.length
-          ? `（缺少：${info.missing.join(" / ")}）`
-          : "";
-      banner.className = "alert";
-      banner.textContent =
-        `未配置 NVR 直连${missing}：请在项目根目录 .env 中设置 NVR_HOST（NVR 局域网 IP，或现场常驻电脑的 WireGuard 地址）、NVR_USERNAME、NVR_PASSWORD，` +
-        "并确认本机已通过 WireGuard/VPN 或局域网可访问 NVR 后重启服务。密码只保存在本机 .env，不会写入日志或接口响应。";
-      panel.classList.add("hidden");
-    }
-  }
-
-  async function loadNvrStatus() {
+  async function refreshGbStatus() {
     try {
-      const info = await api("/api/nvr/status");
-      state.nvrStatus = info;
-      if (state.config) state.config.nvr = Object.assign({}, state.config.nvr, info);
-      renderNvrStatus(info);
+      const info = await api("/api/gb28181/status");
+      if (state.config) state.config.gb28181 = info;
+      renderGbStatus(info);
+      await loadHealth();
+      if (info.configured) {
+        await loadGbChannels();
+      }
+      toast("国标接口状态已刷新", "ok");
     } catch (err) {
-      toast("加载 NVR 状态失败：" + err.message, "error");
+      toast("刷新国标状态失败：" + err.message, "error");
     }
   }
 
-  async function refreshNvrStatus() {
-    await loadNvrStatus();
-    await loadHealth();
-    toast("NVR 直连状态已刷新", "ok");
-  }
+  // ---------------- GB28181 国标取流 / 录制 ----------------
 
-  function setNvrResult(html, isError) {
-    const box = $("nvrResult");
-    box.className = "alert " + (isError ? "alert-error" : "alert-ok");
+  function setGbResult(html, kind) {
+    const box = $("gbResult");
+    const cls = kind === "ok" ? "alert-ok" : kind === "error" ? "alert-error" : "alert-info";
+    box.className = "alert " + cls;
     box.innerHTML = html;
     box.classList.remove("hidden");
   }
 
-  function nvrParams() {
-    const channel = Number($("nvrChannel").value);
-    if (!Number.isInteger(channel) || channel < 1) {
-      throw new Error("通道号必须是不小于 1 的整数（NVR 通道从 1 开始）");
-    }
-    const begin = $("nvrBegin").value;
-    const end = $("nvrEnd").value;
-    if (!begin || !end) throw new Error("请选择开始时间和结束时间");
-    const beginDate = new Date(begin);
-    const endDate = new Date(end);
-    if (Number.isNaN(beginDate.getTime()) || Number.isNaN(endDate.getTime())) {
-      throw new Error("时间格式无效");
-    }
-    if (beginDate >= endDate) throw new Error("开始时间必须早于结束时间");
-    const maxMinutes = Number((state.config && state.config.nvr && state.config.nvr.max_clip_minutes) || 30);
-    if (endDate.getTime() - beginDate.getTime() > maxMinutes * 60000) {
-      throw new Error(`单次拉取时间段不能超过 ${maxMinutes} 分钟，请缩短范围`);
-    }
-    return { channel, begin_time: begin, end_time: end };
+  function selectedGbChannel() {
+    const select = $("gbChannel");
+    const channelId = select.value;
+    if (!channelId) throw new Error("请先点击“刷新设备与通道”并选择通道");
+    const channel = state.gbChannels.find((item) => String(item.id) === String(channelId));
+    const label = channel
+      ? `${channel.name || channel.id}（${channel.id}，${channel.device_name || channel.device_id || "设备"}）`
+      : channelId;
+    return { channelId, label };
   }
 
-  function openNvrResults(videoId) {
-    if (!videoId) return;
-    loadResults(videoId, $("onlyPerson").checked);
-    $("resultsSection").scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
-  async function pullNvr() {
-    let params;
-    let options;
-    try {
-      params = nvrParams();
-      options = analysisOptions();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
-    const button = $("pullNvr");
+  async function loadGbChannels() {
+    const button = $("loadGbChannels");
+    const hint = $("gbChannelsHint");
     button.disabled = true;
-    $("nvrResultsLink").classList.add("hidden");
+    hint.textContent = "正在读取 MiBeeNvr 设备与通道列表…";
     try {
-      const payload = Object.assign({}, params, options, {
-        auto_analyze: $("nvrAutoAnalyze").checked,
-      });
-      const data = await api("/api/nvr/pull", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      toast("NVR 直连拉取任务已提交", "ok");
-      setNvrResult(`已提交 NVR 直连拉取任务：通道 ${esc(params.channel)}，${esc(params.begin_time)} ~ ${esc(params.end_time)}…`, false);
-      watchTask(data.task_id, `NVR 直连拉取：通道 ${params.channel}`, (task) => {
-        loadVideos();
-        loadTasks();
-        loadHealth();
-        if (task.status === "succeeded") {
-          const result = task.result || {};
-          const videos = result.videos || [];
-          const first = videos[0] || {};
-          const videoId = first.video_id || result.video_id;
-          const analysisId = first.analysis_id || result.analysis_id;
-          const range =
-            result.begin_time && result.end_time
-              ? `，${result.begin_time} ~ ${result.end_time}`
-              : "";
-          if (analysisId && videoId) {
-            $("nvrResultsLink").dataset.videoId = String(videoId);
-            $("nvrResultsLink").classList.remove("hidden");
-            setNvrResult(
-              `拉取并人形分析完成：视频 #${esc(videoId)}（通道 ${esc(result.channel ?? params.channel)}${esc(range)}）。` +
-                `<a href="#resultsSection" data-nvr-results="${esc(videoId)}">查看分析结果</a>`,
-              false
-            );
-            toast("NVR 录像拉取与人形分析完成", "ok");
-            loadResults(videoId, $("onlyPerson").checked);
-          } else if (videoId) {
-            setNvrResult(
-              `拉取完成：视频 #${esc(videoId)} 已登记（未自动分析），可在上方视频列表点击“分析”。`,
-              false
-            );
-            toast("NVR 录像已拉取并登记", "ok");
-          } else {
-            setNvrResult("NVR 拉取任务完成，但未返回视频信息。", true);
-          }
-        } else {
-          setNvrResult(`NVR 直连拉取失败：${esc(task.error || task.message || "未知错误")}`, true);
-          toast("NVR 直连拉取失败：" + (task.error || task.message || "未知错误"), "error");
-        }
-      });
+      const data = await api("/api/gb28181/channels");
+      state.gbChannels = data.channels || [];
+      const select = $("gbChannel");
+      const previous = select.value;
+      if (!state.gbChannels.length) {
+        select.innerHTML = `<option value="">未获取到通道</option>`;
+        hint.textContent = "MiBeeNvr 返回 0 个通道，请确认设备已注册在线。";
+        $("gbRecordsWrap").classList.add("hidden");
+        return;
+      }
+      select.innerHTML = state.gbChannels
+        .map((ch) => {
+          const device = ch.device_name || ch.device_id || "设备";
+          const status = ch.status ? ` · ${ch.status}` : "";
+          return `<option value="${esc(ch.id)}">${esc(ch.name || ch.id)}（${esc(ch.id)}）· ${esc(device)}${esc(status)}</option>`;
+        })
+        .join("");
+      if (previous && state.gbChannels.some((ch) => String(ch.id) === String(previous))) {
+        select.value = previous;
+      }
+      const deviceCount = (data.devices || []).length;
+      hint.textContent = `已获取 ${deviceCount} 台设备、${state.gbChannels.length} 个通道。默认只单路 INVITE，录完立即 BYE。`;
+      await loadGbRecords();
     } catch (err) {
-      setNvrResult(`提交 NVR 直连拉取失败：${esc(err.message)}`, true);
-      toast("提交 NVR 直连拉取失败：" + err.message, "error");
+      state.gbChannels = [];
+      $("gbChannel").innerHTML = `<option value="">通道加载失败</option>`;
+      hint.textContent = "获取通道失败：" + err.message;
+      setGbResult(`获取设备/通道失败：${esc(err.message)}`, "error");
+      toast("获取国标通道失败：" + err.message, "error");
     } finally {
       button.disabled = false;
     }
   }
 
-  async function refreshCloudStatus() {
+  function renderGbRecords(data) {
+    const wrap = $("gbRecordsWrap");
+    const body = $("gbRecordsBody");
+    const records = data.recordings || [];
+    $("gbRecordsCount").textContent =
+      `共 ${data.total ?? records.length} 条` + ((data.channel_name || data.channel_id) ? ` · ${data.channel_name || data.channel_id}` : "");
+    wrap.classList.remove("hidden");
+    if (!records.length) {
+      body.innerHTML = `<tr><td colspan="8" class="hint">该通道暂无录制片段。可使用上方“录制并分析”生成新片段。</td></tr>`;
+      return;
+    }
+    body.innerHTML = records
+      .map((rec) => {
+        return `<tr>
+          <td>${esc(rec.id)}</td>
+          <td>${esc(fmtIso(rec.started_at))}</td>
+          <td>${esc(fmtIso(rec.ended_at))}</td>
+          <td>${esc(fmtSeconds(rec.duration))}</td>
+          <td>${esc(fmtSize(rec.file_size))}</td>
+          <td>${esc(rec.format || "-")}</td>
+          <td>${esc(rec.merge_status || "-")}</td>
+          <td><button class="btn btn-sm" type="button" data-action="import-recording" data-recording-id="${esc(rec.id)}">下载并分析</button></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  async function loadGbRecords() {
+    let channel;
     try {
-      const info = await api("/api/cloud/status");
-      if (state.config) state.config.imou = info;
-      renderCloudStatus(info);
-      await loadHealth();
+      channel = selectedGbChannel();
+    } catch (err) {
+      $("gbRecordsWrap").classList.add("hidden");
+      return;
+    }
+    const button = $("gbRefreshRecords");
+    button.disabled = true;
+    try {
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/recordings?limit=20`
+      );
+      renderGbRecords(data);
+    } catch (err) {
+      setGbResult(`查询录制列表失败：${esc(err.message)}`, "error");
+      toast("查询录制列表失败：" + err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function gbDurationValue() {
+    const raw = Number($("gbDuration").value);
+    const maxSeconds = Number((state.config && state.config.gb28181 && state.config.gb28181.max_record_seconds) || 300);
+    if (!Number.isInteger(raw) || raw < 1 || raw > maxSeconds) {
+      throw new Error(`录制时长必须是 1 到 ${maxSeconds} 之间的整数秒`);
+    }
+    return raw;
+  }
+
+  async function startGbCapture() {
+    let channel;
+    let duration;
+    let options;
+    try {
+      channel = selectedGbChannel();
+      duration = gbDurationValue();
+      options = analysisOptions();
     } catch (err) {
       toast(err.message, "error");
+      return;
+    }
+    const button = $("gbCapture");
+    button.disabled = true;
+    try {
+      const payload = Object.assign({}, options, {
+        duration_sec: duration,
+        auto_analyze: $("gbAutoAnalyze").checked,
+      });
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/capture`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      toast("国标录制任务已提交", "ok");
+      setGbResult(
+        `已提交单路录制任务：${esc(channel.label)}，录制 ${esc(duration)} 秒；完成后自动 BYE、恢复录制关闭、下载导入并分析。进度见下方“任务状态与结果”。`,
+        "info"
+      );
+      watchTask(data.task_id, `国标录制：${channel.label}（${duration}s）`, (task) => {
+        loadVideos();
+        loadTasks();
+        loadHealth();
+        loadGbRecords();
+        if (task.status === "succeeded") {
+          const result = task.result || {};
+          const videos = result.videos || [];
+          const errors = result.errors || [];
+          const first = videos.find((item) => item.analysis_id) || videos[0] || {};
+          let detail = `录制并处理完成：生成 ${videos.length} 个视频片段`;
+          if (errors.length) detail += `，失败 ${errors.length} 项（${errors[0].message || "未知错误"}）`;
+          if (first.analysis_id && first.video_id) {
+            setGbResult(
+              `${esc(detail)}。已展示视频 #${esc(first.video_id)} 的检测结果。`,
+              errors.length ? "error" : "ok"
+            );
+            toast("国标录制与人形分析完成", "ok");
+            loadResults(first.video_id, $("onlyPerson").checked);
+          } else if (first.video_id) {
+            setGbResult(
+              `${esc(detail)}。视频 #${esc(first.video_id)} 已导入（未自动分析），可在视频列表点击“分析”。`,
+              errors.length ? "error" : "ok"
+            );
+            toast("国标录像已下载并导入", "ok");
+          } else {
+            setGbResult(esc(detail), "ok");
+          }
+        } else {
+          const message = task.error || task.message || "未知错误";
+          setGbResult(`国标录制失败：${esc(message)}`, "error");
+          toast("国标录制失败：" + message, "error");
+        }
+      });
+    } catch (err) {
+      setGbResult(`提交国标录制失败：${esc(err.message)}`, "error");
+      toast("提交国标录制失败：" + err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function manualGbInvite() {
+    let channel;
+    try {
+      channel = selectedGbChannel();
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    const button = $("gbInvite");
+    button.disabled = true;
+    try {
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/invite`,
+        { method: "POST" }
+      );
+      setGbResult(
+        `已发送手动 INVITE（单路）：${esc(channel.label)}，状态 ${esc(data.status || "invite_sent")}。` +
+          "若不再需要，请立即点击“手动 BYE”停止取流。",
+        "info"
+      );
+      toast("已发送单路 INVITE", "ok");
+    } catch (err) {
+      setGbResult(`发送 INVITE 失败：${esc(err.message)}`, "error");
+      toast("发送 INVITE 失败：" + err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function manualGbBye() {
+    let channel;
+    try {
+      channel = selectedGbChannel();
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    const button = $("gbBye");
+    button.disabled = true;
+    try {
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/bye`,
+        { method: "POST" }
+      );
+      setGbResult(
+        `已发送 BYE：${esc(channel.label)}，状态 ${esc(data.status || "bye_sent")}。`,
+        "ok"
+      );
+      toast("已发送 BYE", "ok");
+      loadGbRecords();
+    } catch (err) {
+      setGbResult(`发送 BYE 失败：${esc(err.message)}`, "error");
+      toast("发送 BYE 失败：" + err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function importGbRecording(recordingId, button) {
+    let channel;
+    let options;
+    try {
+      channel = selectedGbChannel();
+      options = analysisOptions();
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    if (button) button.disabled = true;
+    try {
+      const payload = Object.assign({}, options, {
+        auto_analyze: $("gbAutoAnalyze").checked,
+      });
+      const data = await api(
+        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/recordings/${encodeURIComponent(recordingId)}/import`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      toast("录像下载导入任务已提交", "ok");
+      setGbResult(
+        `已提交录制片段下载导入：${esc(recordingId)}，下载后自动进入分析流水线…`,
+        "info"
+      );
+      watchTask(data.task_id, `国标录像导入：${String(recordingId).slice(-10)}`, (task) => {
+        loadVideos();
+        loadTasks();
+        loadGbRecords();
+        if (task.status === "succeeded") {
+          const result = task.result || {};
+          const first = (result.videos || [])[0] || {};
+          if (first.analysis_id && first.video_id) {
+            setGbResult(
+              `下载并分析完成：视频 #${esc(first.video_id)}，分析 #${esc(first.analysis_id)}。`,
+              "ok"
+            );
+            toast("国标录像下载并分析完成", "ok");
+            loadResults(first.video_id, $("onlyPerson").checked);
+          } else if (first.video_id) {
+            setGbResult(`下载并导入完成：视频 #${esc(first.video_id)}（未自动分析）。`, "ok");
+          } else {
+            setGbResult("任务完成但未返回视频信息。", "error");
+          }
+        } else {
+          const message = task.error || task.message || "未知错误";
+          setGbResult(`下载导入失败：${esc(message)}`, "error");
+          toast("下载导入失败：" + message, "error");
+        }
+      });
+    } catch (err) {
+      setGbResult(`提交下载导入失败：${esc(err.message)}`, "error");
+      toast("提交下载导入失败：" + err.message, "error");
+    } finally {
+      if (button) button.disabled = false;
     }
   }
 
@@ -803,25 +943,25 @@
       }
       box.innerHTML = tasks
         .map((task) => {
-          const isLocalPull =
-            task.type === "cloud_pull" && task.params && task.params.record_type === "local";
-          const typeText =
-            task.type === "cloud_pull"
-              ? isLocalPull
-                ? "设备本地录像拉取"
-                : "云录像拉取"
-              : task.type === "nvr_pull"
-                ? "NVR 直连拉取"
-                : "视频分析";
+          const typeText = {
+            analysis: "视频分析",
+            gb28181_capture: "国标录制取流",
+            gb28181_import: "国标录像下载导入",
+          }[task.type] || task.type || "任务";
           const timeText = fmtIso(task.finished_at || task.started_at || task.created_at);
           let extra = "";
-          if (task.type === "cloud_pull" && task.result && Array.isArray(task.result.videos)) {
-            extra = ` · 成功 ${task.result.videos.length} 个片段` +
-              (task.result.errors && task.result.errors.length ? `，失败 ${task.result.errors.length} 项` : "");
-          } else if (task.type === "nvr_pull") {
-            const nvrVideoId = (task.result && task.result.video_id) || task.video_id;
-            extra = nvrVideoId ? ` · 视频 #${nvrVideoId}` : "";
-            if (task.result && task.result.analysis_id) extra += " · 已分析";
+          if (task.type === "gb28181_capture" || task.type === "gb28181_import") {
+            const result = task.result || {};
+            if (Array.isArray(result.videos) && result.videos.length) {
+              extra = " · 视频 " + result.videos.map((v) => "#" + v.video_id).join(" ");
+              const analyzed = result.videos.filter((v) => v.analysis_id).length;
+              if (analyzed) extra += ` · 已分析 ${analyzed}`;
+            }
+            if (Array.isArray(result.errors) && result.errors.length) {
+              extra += ` · 失败 ${result.errors.length} 项`;
+            }
+          } else if (task.type === "analysis" && task.result && task.result.analysis_id) {
+            extra = ` · 分析 #${task.result.analysis_id}`;
           }
           const message = task.error || task.message || "";
           return `
@@ -849,7 +989,8 @@
       state.videos.some(
         (video) =>
           video.status === "analyzing" ||
-          (video.latest_analysis && ["queued", "running"].includes(video.latest_analysis.status))
+          (video.latest_analysis &&
+            ["queued", "running"].includes(video.latest_analysis.status))
       )
     ) {
       return true;
@@ -880,7 +1021,7 @@
     }
   }
 
-  // ---------------- 导入 ----------------
+  // ---------------- 本地导入 ----------------
 
   async function handleUpload(event) {
     event.preventDefault();
@@ -957,211 +1098,6 @@
     }
   }
 
-  // ---------------- 云录像 ----------------
-
-  function populateChannels(deviceId) {
-    const device = state.devices.find((d) => String(d.deviceId) === String(deviceId));
-    const select = $("cloudChannel");
-    const channels = device && Array.isArray(device.channels) ? device.channels : [];
-    if (!channels.length) {
-      select.innerHTML = `<option value="">无通道信息</option>`;
-      return;
-    }
-    select.innerHTML = channels
-      .map((ch) => {
-        const status = ch.channelStatus ? ` · ${ch.channelStatus}` : "";
-        const cs = ch.csStatus ? ` · 云存 ${ch.csStatus}` : "";
-        return `<option value="${esc(ch.channelId)}">${esc(ch.channelName || "通道 " + ch.channelId)}（${esc(ch.channelId)}）${esc(status + cs)}</option>`;
-      })
-      .join("");
-    $("cloudChannelId").value = String(channels[0].channelId);
-  }
-
-  async function loadDevices() {
-    const button = $("loadDevices");
-    button.disabled = true;
-    $("cloudDevicesHint").textContent = "正在调用乐橙设备分页接口…";
-    try {
-      const data = await api("/api/cloud/devices?fetch_all=true&page_size=50");
-      state.devices = data.devices || [];
-      const deviceSelect = $("cloudDevice");
-      if (!state.devices.length) {
-        deviceSelect.innerHTML = `<option value="">未获取到设备，可手动填写设备序列号</option>`;
-        $("cloudChannel").innerHTML = `<option value="">无通道</option>`;
-        $("cloudDevicesHint").textContent = "接口返回 0 台设备，请检查应用下是否已绑定或分享设备。";
-        return;
-      }
-      deviceSelect.innerHTML = state.devices
-        .map((dev) => {
-          const status = dev.deviceStatus ? ` · ${dev.deviceStatus}` : "";
-          return `<option value="${esc(dev.deviceId)}">${esc(dev.deviceName || dev.deviceId)}（${esc(dev.deviceId)}）${esc(status)}</option>`;
-        })
-        .join("");
-      $("cloudDeviceId").value = String(state.devices[0].deviceId);
-      populateChannels(state.devices[0].deviceId);
-      const channelCount = state.devices.reduce((acc, dev) => acc + ((dev.channels && dev.channels.length) || 0), 0);
-      $("cloudDevicesHint").textContent =
-        `已获取 ${state.devices.length} 台设备、${channelCount} 个通道，共请求 ${data.fetched_pages} 页` +
-        (data.complete ? "。" : "（达到翻页上限，列表可能不完整，可手动填写序列号）。");
-      toast("设备与通道已更新", "ok");
-    } catch (err) {
-      $("cloudDevicesHint").textContent = "获取设备失败：" + err.message;
-      toast("获取设备失败：" + err.message, "error");
-      const banner = $("cloudBanner");
-      if (banner) {
-        banner.className = "alert alert-error";
-        banner.textContent = "获取云设备失败：" + err.message;
-      }
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  function cloudParams() {
-    const deviceId = $("cloudDeviceId").value.trim();
-    const channelId = $("cloudChannelId").value.trim() || "0";
-    if (!deviceId) throw new Error("请填写或选择设备序列号（deviceId）");
-    if (!channelId) throw new Error("请填写通道号（channelId）");
-    const begin = $("cloudBegin").value;
-    const end = $("cloudEnd").value;
-    if (!begin || !end) throw new Error("请选择开始时间和结束时间");
-    return {
-      device_id: deviceId,
-      channel_id: channelId,
-      begin_time: begin,
-      end_time: end,
-      record_type: currentRecordType(),
-    };
-  }
-
-  function renderCloudRecords(data) {
-    const wrap = $("cloudRecordsWrap");
-    const body = $("cloudRecordsBody");
-    const records = data.records || [];
-    const recordType = data.record_type || "cloud";
-    const label = recordTypeLabel(recordType);
-    $("cloudRecordsCount").textContent = `共 ${records.length} 条（${data.method}）`;
-    wrap.classList.remove("hidden");
-    if (!records.length) {
-      body.innerHTML = `<tr><td colspan="6" class="hint">该时间段内未查询到${esc(label)}片段。</td></tr>`;
-      return;
-    }
-    const cloudTypeLabels = {
-      "1000": "事件云录像",
-      "2000": "连续云录像",
-      "2001": "人形检测",
-      "2002": "宠物检测",
-      "2003": "包裹检测",
-      "2004": "车检测",
-    };
-    const localTypeLabels = {
-      normal: "普通录像",
-      event: "事件录像",
-      alarm: "告警录像",
-    };
-    const typeLabels = recordType === "local" ? localTypeLabels : cloudTypeLabels;
-    body.innerHTML = records
-      .map((rec) => {
-        const typeText = typeLabels[String(rec.type)] || (rec.type ? `类型 ${rec.type}` : "-");
-        const encrypt = rec.encrypt_mode === 0 ? "默认" : rec.encrypt_mode === 1 ? "用户加密" : "-";
-        return `<tr>
-          <td>${esc(rec.record_id)}</td>
-          <td>${esc(rec.begin_time)}</td>
-          <td>${esc(rec.end_time)}</td>
-          <td>${esc(typeText)}</td>
-          <td>${rec.size !== null && rec.size !== undefined ? esc(fmtSize(rec.size)) : "-"}</td>
-          <td>${esc(encrypt)}</td>
-        </tr>`;
-      })
-      .join("");
-  }
-
-  async function queryCloudRecords() {
-    let params;
-    try {
-      params = cloudParams();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
-    const label = recordTypeLabel(params.record_type);
-    if (params.record_type === "local") {
-      delete params.method;
-    } else {
-      params.method = $("cloudMethod").value;
-    }
-    const button = $("queryCloud");
-    button.disabled = true;
-    try {
-      const query = new URLSearchParams(params).toString();
-      const data = await api("/api/cloud/records?" + query);
-      renderCloudRecords(data);
-      const banner = $("cloudBanner");
-      banner.className = "alert alert-ok";
-      banner.textContent = `查询成功：${params.begin_time} ~ ${params.end_time} 共 ${data.count} 条${label}片段。`;
-      if (!data.records.length) toast(`该时间段内没有${label}片段`, "");
-    } catch (err) {
-      toast(`查询${label}失败：` + err.message, "error");
-      $("cloudRecordsWrap").classList.add("hidden");
-      const banner = $("cloudBanner");
-      banner.className = "alert alert-error";
-      banner.textContent = `查询${label}失败：` + err.message;
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  async function pullCloud() {
-    let params;
-    let options;
-    try {
-      params = cloudParams();
-      options = analysisOptions();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
-    const label = recordTypeLabel(params.record_type);
-    const payload = Object.assign({}, params, options, {
-      method:
-        params.record_type === "local" ? "queryLocalRecords" : $("cloudMethod").value,
-      max_records: Number($("cloudMaxRecords").value) || 1,
-      analyze: $("cloudAnalyze").checked,
-    });
-    const button = $("pullCloud");
-    button.disabled = true;
-    try {
-      const data = await api("/api/cloud/pull", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      toast(`${label}拉取任务已提交`, "ok");
-      watchTask(data.task_id, `${label}拉取：${params.device_id} 通道 ${params.channel_id}`, (task) => {
-        loadVideos();
-        loadTasks();
-        if (task.status === "succeeded") {
-          const result = task.result || {};
-          const videos = result.videos || [];
-          const errors = result.errors || [];
-          toast(`拉取完成：成功 ${videos.length} 个片段` + (errors.length ? `，失败 ${errors.length} 项` : ""), "ok");
-          if (errors.length) {
-            toast("部分失败：" + (errors[0].message || "未知错误"), "error");
-          }
-          if (videos.length && videos[0].analysis_id) {
-            loadResults(videos[0].video_id, false);
-          }
-        } else {
-          toast(`${label}拉取失败：` + (task.error || task.message || "未知错误"), "error");
-        }
-      });
-    } catch (err) {
-      toast(`提交${label}拉取失败：` + err.message, "error");
-    } finally {
-      button.disabled = false;
-    }
-  }
-
   // ---------------- 事件绑定 ----------------
 
   function bindEvents() {
@@ -1169,23 +1105,18 @@
     $("localForm").addEventListener("submit", handleLocalImport);
     $("refreshVideos").addEventListener("click", loadVideos);
     $("refreshTasks").addEventListener("click", loadTasks);
-    $("refreshCloudStatus").addEventListener("click", refreshCloudStatus);
-    $("refreshNvrStatus").addEventListener("click", refreshNvrStatus);
-    $("pullNvr").addEventListener("click", pullNvr);
-    $("nvrResultsLink").addEventListener("click", (event) => {
-      event.preventDefault();
-      openNvrResults(Number($("nvrResultsLink").dataset.videoId));
+    $("refreshGbStatus").addEventListener("click", refreshGbStatus);
+    $("loadGbChannels").addEventListener("click", loadGbChannels);
+    $("gbChannel").addEventListener("change", loadGbRecords);
+    $("gbRefreshRecords").addEventListener("click", loadGbRecords);
+    $("gbCapture").addEventListener("click", startGbCapture);
+    $("gbInvite").addEventListener("click", manualGbInvite);
+    $("gbBye").addEventListener("click", manualGbBye);
+    $("gbRecordsBody").addEventListener("click", (event) => {
+      const button = event.target.closest('button[data-action="import-recording"]');
+      if (!button) return;
+      importGbRecording(button.dataset.recordingId, button);
     });
-    $("nvrResult").addEventListener("click", (event) => {
-      const link = event.target.closest("a[data-nvr-results]");
-      if (!link) return;
-      event.preventDefault();
-      openNvrResults(Number(link.dataset.nvrResults));
-    });
-    $("loadDevices").addEventListener("click", loadDevices);
-    $("queryCloud").addEventListener("click", queryCloudRecords);
-    $("pullCloud").addEventListener("click", pullCloud);
-    $("cloudRecordType").addEventListener("change", syncRecordTypeUi);
     $("exportCsv").addEventListener("click", () => exportResults("csv"));
     $("exportJson").addEventListener("click", () => exportResults("json"));
     $("closeResults").addEventListener("click", () => {
@@ -1217,15 +1148,6 @@
       if (!img) return;
       window.open(img.dataset.zoom, "_blank", "noopener");
     });
-    $("cloudDevice").addEventListener("change", (event) => {
-      const id = event.target.value;
-      if (!id) return;
-      $("cloudDeviceId").value = id;
-      populateChannels(id);
-    });
-    $("cloudChannel").addEventListener("change", (event) => {
-      if (event.target.value !== "") $("cloudChannelId").value = event.target.value;
-    });
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -1247,7 +1169,10 @@
       showTopError("加载配置失败：" + err.message);
       toast("加载配置失败：" + err.message, "error");
     }
-    await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadNvrStatus()]);
+    await Promise.all([loadHealth(), loadVideos(), loadTasks()]);
+    if (state.config && state.config.gb28181 && state.config.gb28181.configured) {
+      await loadGbChannels();
+    }
     scheduleAutoRefresh();
   });
 })();
