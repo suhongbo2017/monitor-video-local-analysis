@@ -14,7 +14,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -58,6 +58,16 @@ from .videos import VideoImporter
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 logger = logging.getLogger("imou_video.api")
+
+
+def _static_asset_version() -> str:
+    """静态资源版本号：随 app.js / app.css 修改时间变化，用于缓存破坏。"""
+    mtimes = [
+        int((STATIC_DIR / name).stat().st_mtime)
+        for name in ("app.js", "app.css")
+        if (STATIC_DIR / name).is_file()
+    ]
+    return str(max(mtimes)) if mtimes else __version__
 
 _ANALYSIS_FIELDS = (
     "id",
@@ -222,6 +232,17 @@ def create_app(
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
 
+    @app.middleware("http")
+    async def cache_headers(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            # 页面与静态资源每次重新校验（配合 ETag/Last-Modified），避免浏览器长期使用旧 app.js / 旧 HTML。
+            response.headers["Cache-Control"] = "no-cache"
+        elif path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     # ---------------- 通用工具 ----------------
 
     def imou_status() -> dict[str, Any]:
@@ -356,11 +377,12 @@ def create_app(
     # ---------------- 页面与静态资源 ----------------
 
     @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
+    def index() -> HTMLResponse:
         index_path = STATIC_DIR / "index.html"
         if not index_path.is_file():
             raise HTTPException(status_code=404, detail="Web 页面文件不存在")
-        return FileResponse(index_path)
+        html = index_path.read_text(encoding="utf-8").replace("__ASSET_VERSION__", _static_asset_version())
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:

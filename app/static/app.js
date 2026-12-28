@@ -6,6 +6,7 @@
     config: null,
     health: null,
     videos: [],
+    tasks: [],
     devices: [],
     watched: new Map(),
     pollTimer: null,
@@ -13,7 +14,20 @@
     currentVideoId: null,
     currentResults: null,
     initialized: false,
+    autoRefreshTimer: null,
+    refreshInFlight: false,
+    videosLoading: false,
+    tasksLoading: false,
+    videosSignature: "",
+    tasksSignature: "",
+    resultsLoadingKey: null,
+    resultsRetryKey: "",
+    autoSelected: false,
   };
+
+  // 空闲时低频轮询；有进行中任务/分析时加快，保证新视频与分析结果无需手动刷新即可出现。
+  const AUTO_REFRESH_IDLE_MS = 5000;
+  const AUTO_REFRESH_ACTIVE_MS = 2000;
 
   const $ = (id) => document.getElementById(id);
 
@@ -449,13 +463,45 @@
   }
 
   async function loadVideos() {
+    if (state.videosLoading) return;
+    state.videosLoading = true;
     try {
       const data = await api("/api/videos?limit=100&offset=0");
       state.videos = data.items || [];
-      renderVideos();
       $("videosCount").textContent = state.videos.length ? `共 ${data.total} 个视频` : "";
+      const signature = JSON.stringify(state.videos);
+      if (signature !== state.videosSignature) {
+        state.videosSignature = signature;
+        renderVideos();
+      }
+      syncResultsWithVideos();
     } catch (err) {
       toast("加载视频列表失败：" + err.message, "error");
+    } finally {
+      state.videosLoading = false;
+    }
+  }
+
+  function syncResultsWithVideos() {
+    if (state.currentVideoId === null) {
+      if (!state.autoSelected) {
+        state.autoSelected = true;
+        // 首次加载自动展示最新已分析视频的检测汇总，无需点击“查看结果”。
+        const analyzed = state.videos.find(
+          (video) => video.latest_analysis && video.latest_analysis.status === "succeeded"
+        );
+        if (analyzed) loadResults(analyzed.id, $("onlyPerson").checked);
+      }
+      return;
+    }
+    const current = state.videos.find((video) => Number(video.id) === state.currentVideoId);
+    const latest = current && current.latest_analysis;
+    const rendered = state.currentResults && state.currentResults.analysis;
+    const latestKey = latest ? `${latest.id}:${latest.status}` : "";
+    const renderedKey = rendered ? `${rendered.id}:${rendered.status}` : "";
+    if (latestKey && latestKey !== renderedKey && latestKey !== state.resultsRetryKey) {
+      state.resultsRetryKey = latestKey;
+      loadResults(state.currentVideoId, $("onlyPerson").checked);
     }
   }
 
@@ -554,15 +600,21 @@
   // ---------------- 检测结果 ----------------
 
   async function loadResults(videoId, onlyPerson) {
+    const requestKey = `${videoId}:${onlyPerson ? "true" : "false"}`;
+    if (state.resultsLoadingKey === requestKey) return;
+    state.resultsLoadingKey = requestKey;
     try {
       const data = await api(
         `/api/videos/${encodeURIComponent(videoId)}/results?only_with_person=${onlyPerson ? "true" : "false"}`
       );
       state.currentVideoId = Number(videoId);
       state.currentResults = data;
+      state.resultsRetryKey = "";
       renderResults(data, Boolean(onlyPerson));
     } catch (err) {
       toast("加载检测结果失败：" + err.message, "error");
+    } finally {
+      state.resultsLoadingKey = null;
     }
   }
 
@@ -668,6 +720,7 @@
     if (!taskId) return;
     state.watched.set(taskId, { label, onDone, task: null });
     renderActiveTasks();
+    scheduleAutoRefresh();
     if (!state.polling && !state.pollTimer) {
       pollLoop();
     }
@@ -734,9 +787,15 @@
   }
 
   async function loadTasks() {
+    if (state.tasksLoading) return;
+    state.tasksLoading = true;
     try {
       const data = await api("/api/tasks?limit=20");
       const tasks = data.items || [];
+      state.tasks = tasks;
+      const signature = JSON.stringify(tasks);
+      if (signature === state.tasksSignature) return;
+      state.tasksSignature = signature;
       const box = $("tasksList");
       if (!tasks.length) {
         box.innerHTML = `<div class="hint">暂无任务记录。</div>`;
@@ -777,6 +836,47 @@
         .join("");
     } catch (err) {
       $("tasksList").innerHTML = `<div class="hint">加载任务失败：${esc(err.message)}</div>`;
+    } finally {
+      state.tasksLoading = false;
+    }
+  }
+
+  // ---------------- 自动轮询 ----------------
+
+  function hasActiveWork() {
+    if (state.watched.size > 0) return true;
+    if (
+      state.videos.some(
+        (video) =>
+          video.status === "analyzing" ||
+          (video.latest_analysis && ["queued", "running"].includes(video.latest_analysis.status))
+      )
+    ) {
+      return true;
+    }
+    return state.tasks.some((task) => task.status === "queued" || task.status === "running");
+  }
+
+  function scheduleAutoRefresh() {
+    if (state.autoRefreshTimer) {
+      clearTimeout(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+    }
+    const delay = hasActiveWork() ? AUTO_REFRESH_ACTIVE_MS : AUTO_REFRESH_IDLE_MS;
+    state.autoRefreshTimer = setTimeout(() => {
+      state.autoRefreshTimer = null;
+      if (!document.hidden) refreshLiveData();
+    }, delay);
+  }
+
+  async function refreshLiveData() {
+    if (state.refreshInFlight) return;
+    state.refreshInFlight = true;
+    try {
+      await Promise.all([loadVideos(), loadTasks()]);
+    } finally {
+      state.refreshInFlight = false;
+      scheduleAutoRefresh();
     }
   }
 
@@ -1091,6 +1191,7 @@
     $("closeResults").addEventListener("click", () => {
       state.currentVideoId = null;
       state.currentResults = null;
+      state.resultsRetryKey = "";
       $("resultsSection").classList.add("hidden");
     });
     $("onlyPerson").addEventListener("change", () => {
@@ -1127,6 +1228,17 @@
     });
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (state.autoRefreshTimer) {
+        clearTimeout(state.autoRefreshTimer);
+        state.autoRefreshTimer = null;
+      }
+      return;
+    }
+    refreshLiveData();
+  });
+
   document.addEventListener("DOMContentLoaded", async () => {
     bindEvents();
     try {
@@ -1136,5 +1248,6 @@
       toast("加载配置失败：" + err.message, "error");
     }
     await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadNvrStatus()]);
+    scheduleAutoRefresh();
   });
 })();

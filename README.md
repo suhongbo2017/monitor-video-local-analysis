@@ -508,6 +508,14 @@ curl.exe "http://127.0.0.1:8000/api/videos/<video_id>/results"
 - letterbox 预处理、YOLO 输出布局、NMS/阈值/坐标反变换、80/85 通道、标注图缩放、固定/动态输入 fake session
 - 分析选项校验与幂等、假检测器端到端分析 + SQLite + 文件 + 结果/CSV/JSON 导出 + 失败清理、上传/本地导入后自动分析
 - NVR 直连（`tests/test_nvr.py`）：NVR_* 配置默认值/校验/`.env` 读取、密码不出现在 `repr`；大华 RTSP 回放 URL 构造与用户名/密码 URL 编码（含 IPv6/自定义端口）；时间与最大跨度校验；`rtsp://` 凭据脱敏；ffmpeg 命令 `-rtsp_transport tcp`/`-rw_timeout`/`-t` 构造与各类失败中文映射；超时杀子进程并清理半成品；未配置 503 与状态接口不泄露密码；假 ffmpeg/假下载的 `nvr_pull` 任务全链路（URL、登记 `source=nvr_direct`、分析、`auto_analyze=false`、失败脱敏、数据库/任务/响应均无密码）
+- 浏览器端回归（`tests/browser_smoke.mjs`，`tests/test_frontend_browser.py` 包装）：真实 headless Chrome 打开 `http://127.0.0.1:8000/`，断言 4 个视频卡片渲染、id 4 已分析结果无需手动刷新/点击即展示、自动轮询 `/api/videos` 且请求不重叠、无 console/pageerror、`app.js` 带缓存破坏版本且响应头 `Cache-Control: no-cache`、页面执行 JS 与磁盘一致；脚本同时保存整页截图
+
+```powershell
+# 先启动本地服务（python -m app），再运行：
+node tests/browser_smoke.mjs http://127.0.0.1:8000 D:\PI\imou-video\_tmp_verify\page-after.png
+# 或通过 pytest（服务/Node/Chrome 不可用时自动 skip）：
+.\.venv\Scripts\python.exe -m pytest tests/test_frontend_browser.py -q
+```
 
 ### 6.2 真实本地视频端到端验证（真实 YOLO11n 模型，真实 ffmpeg）
 
