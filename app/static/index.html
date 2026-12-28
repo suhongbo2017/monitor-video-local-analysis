@@ -1,344 +1,411 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>监控视频分析</title>
-  <link rel="stylesheet" href="/static/app.css?v=__ASSET_VERSION__">
-  <script src="/static/app.js?v=__ASSET_VERSION__" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>监控视频分析 · 视频运营中台</title>
+<link rel="stylesheet" href="/static/app.css?v=__ASSET_VERSION__">
+<script src="/static/app.js?v=__ASSET_VERSION__" defer></script>
 </head>
 <body>
-  <header class="topbar">
+<header class="topnav">
+  <div class="topnav-inner">
     <div class="brand">
-      <div class="brand-mark" aria-hidden="true">人</div>
-      <div>
-        <h1>监控视频分析</h1>
-        <p>本地视频导入 · GB28181 国标单路取流/录制 · 本地 CPU 人形检测</p>
+      <div class="brand-mark" aria-hidden="true">V</div>
+      <div><strong>视频运营中台</strong><span>监控视频本地分析</span></div>
+    </div>
+    <nav class="tabs" id="mainTabs" aria-label="模块导航">
+      <button class="tab active" type="button" data-go="overview">概览</button>
+      <button class="tab" type="button" data-go="import">导入检测</button>
+      <button class="tab" type="button" data-go="library">视频库 <span class="badge" id="navVideoCount">0</span></button>
+      <button class="tab" type="button" data-go="results">检测结果</button>
+      <button class="tab" type="button" data-go="gb">国标录制</button>
+      <button class="tab" type="button" data-go="nvr">NVR 录像</button>
+      <button class="tab" type="button" data-go="activity">活动回放</button>
+      <button class="tab" type="button" data-go="tasks">任务 <span class="dot" id="navTaskDot" style="display:none"></span></button>
+    </nav>
+    <div class="top-right">
+      <span class="notice" title="仅通过自建 VPS 国标平台取流/下载，不产生乐橙云流量">流量只走 VPS 国标平台，不走乐橙</span>
+      <span class="notice store" title="分析成功后立即删除本地源视频；本地视频总量上限 1GB">服务端不存录像 · 本地存储 ≤1GB · 用完即删</span>
+      <span class="health-dot" id="topStorageMini" title="GET /api/health · GET /api/storage">正在检查服务…</span>
+      <button class="btn btn-ghost btn-sm" type="button" data-act="refresh" title="刷新健康状态、存储、视频与任务">刷新</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="globalAlert" class="alert err hidden" role="alert"></div>
+  <div class="pagehead">
+    <div><h1 id="pageTitle">概览</h1><p id="pageSub">运行状态、本地存储占用与快捷工作流入口</p></div>
+    <div class="api-strip" id="pageApiHints"></div>
+  </div>
+
+  <!-- 概览 -->
+  <section class="view active" id="view-overview">
+    <div class="kpi-grid" id="overviewKpis"></div>
+    <div class="overview-grid">
+      <div class="card">
+        <div class="card-head"><h3>快捷工作流</h3><span class="hint">按来源与目标分组，一屏直达</span></div>
+        <div class="quick-grid">
+          <button class="quick-item" type="button" data-go="import">
+            <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></span>
+            <span class="grow"><strong>导入本地视频并检测</strong><span class="d">上传文件或受控路径导入 + 分析参数设置</span><code class="api">POST /api/videos/upload</code> <code class="api">POST /api/videos/import-local</code></span>
+          </button>
+          <button class="quick-item" type="button" data-go="gb">
+            <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2.2"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4m8.4 0a6 6 0 0 1 0 8.4"/></svg></span>
+            <span class="grow"><strong>国标单路取流 / 录制</strong><span class="d">INVITE → 定时录制 → BYE → 片段下载导入</span><code class="api">POST /api/gb28181/channels/{id}/capture</code></span>
+          </button>
+          <button class="quick-item" type="button" data-go="activity">
+            <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l2.5-7 4.5 14 2.5-7h4.5"/></svg></span>
+            <span class="grow"><strong>回看有人活动的时间段</strong><span class="d">按需扫描（1 fps · ≤24h · 相邻 ≤30s 后端合并），原始 MP4（H.265 不转码）页内播放 / 任意时间段下载（≤10 分钟，不进入视频库）</span><code class="api ok">POST /api/activity/scans</code> <code class="api ok">POST /api/activity/play</code> <code class="api ok">POST /api/gb28181/channels/{id}/download</code></span>
+          </button>
+          <button class="quick-item" type="button" data-go="nvr">
+            <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-13"/></svg></span>
+            <span class="grow"><strong>NVR 已保存录像检索</strong><span class="d">按通道与起止时间查询设备侧录像，单次最多拉取 120 秒</span><code class="api">GET /api/gb28181/channels/{id}/records</code></span>
+          </button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>本地视频存储与全局策略</h3><span class="row"><code class="api">GET /api/storage</code><button class="btn btn-sm btn-ghost" type="button" data-act="storage-refresh">刷新存储</button></span></div>
+        <div id="overviewStorage"></div>
+        <div class="policy-list">
+          <div class="policy-item"><span class="pdot">1</span><div><strong>流量只走 VPS 国标平台，不走乐橙</strong>取流、录制、NVR 回放/下载均通过自建 VPS 国标平台（MiBeeNvr），不产生乐橙云流量。</div></div>
+          <div class="policy-item"><span class="pdot">2</span><div><strong>服务端不存录像 · 本地存储 ≤1GB</strong>仅本机临时保存源视频，data/videos 总量上限 1 GB；分析成功后立即删除源视频（保留检测结果、缩略图、抽帧与标注图）。</div></div>
+          <div class="policy-item"><span class="pdot">3</span><div><strong>用完即删</strong>活动回放播放临时文件用完即删；下载临时文件位于 data/downloads/，完整下载后立即删除（TTL 600 秒兜底）；VPS 本次拉取录像立即删除并复核。</div></div>
+        </div>
       </div>
     </div>
-    <div id="healthBadges" class="badges" aria-live="polite"></div>
-  </header>
-
-  <main class="page">
-    <div id="globalAlert" class="alert alert-error hidden" role="alert"></div>
-
-    <section class="grid-two">
-      <article class="card" id="localImportCard">
-        <div class="section-head">
-          <h2>导入本地视频</h2>
-          <span class="pill pill-muted">mp4 / mov / avi / mkv 等</span>
-        </div>
-        <form id="uploadForm" class="stack">
-          <label class="field">
-            <span>选择视频文件</span>
-            <input id="uploadFile" type="file" accept="video/*,.mkv,.flv,.ts,.avi,.mov,.mp4,.webm,.m4v">
-          </label>
-          <div class="row-between">
-            <label class="check"><input id="uploadAuto" type="checkbox"> 导入后自动分析</label>
-            <button id="uploadBtn" class="btn btn-primary" type="submit">上传并导入</button>
-          </div>
-        </form>
-        <div class="divider"><span>或从受控本地目录导入（不移动原文件）</span></div>
-        <form id="localForm" class="stack">
-          <label class="field">
-            <span>本地路径（相对允许目录或目录内绝对路径）</span>
-            <input id="localPath" type="text" placeholder="例如 sample.mp4 或 data/imports/sample.mp4" autocomplete="off">
-          </label>
-          <div class="row-between">
-            <label class="check"><input id="localAuto" type="checkbox"> 导入后自动分析</label>
-            <button class="btn" type="submit">导入本地路径</button>
-          </div>
-        </form>
-        <p class="hint" id="importHint">加载中…</p>
-      </article>
-
-      <article class="card" id="settingsCard">
-        <div class="section-head">
-          <h2>本次分析设置</h2>
-          <span class="pill pill-muted">CPU 推理</span>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>抽帧帧率（fps）</span>
-            <input id="optFps" type="number" min="0.05" max="10" step="0.05" value="1">
-          </label>
-          <label class="field">
-            <span>置信度阈值</span>
-            <input id="optConf" type="number" min="0.01" max="1" step="0.01" value="0.35">
-          </label>
-          <label class="field">
-            <span>最大帧数</span>
-            <input id="optMaxFrames" type="number" min="1" max="10000" step="1" value="1800">
-          </label>
-          <label class="field">
-            <span>模型输入尺寸</span>
-            <select id="optInputSize"><option value="640">640 × 640</option></select>
-          </label>
-        </div>
-        <p class="hint" id="analysisHint">默认按 1 fps 抽帧，使用本地 YOLO11n ONNX 模型只检测 COCO person（人形）类别。单个视频可点击“分析”提交任务。</p>
-      </article>
-    </section>
-
-    <section class="card" id="gbCard">
-      <div class="section-head">
-        <div>
-          <h2>GB28181 国标取流 / 录制</h2>
-          <span class="hint" id="gbConfigInfo"></span>
-        </div>
-        <button id="refreshGbStatus" class="btn btn-ghost" type="button">刷新状态</button>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h3>运行健康状态</h3><span class="row"><code class="api">GET /api/health</code><button class="btn btn-sm btn-ghost" type="button" data-act="health-refresh">刷新健康</button></span></div>
+        <div id="overviewHealth" class="health-list"></div>
       </div>
-      <div id="gbBanner" class="alert" role="status"></div>
-      <div id="gbConfigured" class="hidden stack">
-        <div class="toolbar">
-          <button id="loadGbChannels" class="btn" type="button">刷新设备与通道</button>
-          <span id="gbChannelsHint" class="hint">点击刷新获取 MiBeeNvr 设备/通道列表；页面不会自动 INVITE 或拉流。</span>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>通道（设备 / 通道名称与国标 ID）</span>
-            <select id="gbChannel"><option value="">请先刷新设备与通道</option></select>
-          </label>
-          <label class="field">
-            <span>录制时长（秒）</span>
-            <input id="gbDuration" type="number" min="1" max="300" step="1" value="30">
-          </label>
-        </div>
-        <div class="row-between wrap">
-          <label class="check"><input id="gbAutoAnalyze" type="checkbox" checked> 下载后自动人形检测（使用上方“本次分析设置”）</label>
-          <span class="hint" id="gbModeHint">流程：临时开启录制 → 单路 INVITE → 录制指定时长 → BYE → 恢复录制关闭 → 等待落盘 → 下载 → 导入 → 检测。一次只操作一路。</span>
-        </div>
-        <div class="actions">
-          <button id="gbCapture" class="btn btn-primary" type="button">录制并分析</button>
-          <button id="gbInvite" class="btn" type="button">手动 INVITE</button>
-          <button id="gbBye" class="btn" type="button">手动 BYE</button>
-          <button id="gbRefreshRecords" class="btn" type="button">刷新录制列表</button>
-        </div>
-        <div id="gbResult" class="alert hidden" role="status"></div>
-        <div id="gbRecordsWrap" class="hidden">
-          <div class="section-head compact">
-            <h3>录制片段 <span id="gbRecordsCount" class="hint"></span></h3>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>录制 ID</th>
-                  <th>开始时间</th>
-                  <th>结束时间</th>
-                  <th>时长</th>
-                  <th>大小</th>
-                  <th>格式</th>
-                  <th>状态</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="gbRecordsBody"></tbody>
-            </table>
-          </div>
-        </div>
+      <div class="card">
+        <div class="card-head"><h3>最近任务</h3><span class="row"><code class="api">GET /api/tasks?limit=5</code><button class="btn btn-ghost btn-sm" type="button" data-go="tasks">全部任务 ›</button></span></div>
+        <div class="tasks" id="overviewTasks"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>最近视频</h3><span class="row"><code class="api">GET /api/videos?limit=3&amp;offset=0</code><button class="btn btn-ghost btn-sm" type="button" data-go="library">视频库 ›</button></span></div>
+      <div class="recent-videos" id="overviewVideos"></div>
+    </div>
+  </section>
 
-        <div class="divider"><span>NVR 已保存录像分析（设备历史录像）</span></div>
-        <div id="nvrHistoryBlock" class="stack">
-          <div class="section-head compact">
-            <h3>NVR 已保存录像 <span class="hint" id="nvrHistoryHint">选择通道与起止时间，查询设备侧录像并拉取分析</span></h3>
-          </div>
+  <!-- 导入检测 -->
+  <section class="view" id="view-import">
+    <div class="grid-2">
+      <div class="stack" style="gap:16px">
+        <div class="card stack">
+          <div class="card-head"><h3>① 上传本地视频</h3><code class="api">POST /api/videos/upload</code></div>
+          <form id="uploadForm" class="upload-zone">
+            <label class="field"><span class="lbl">选择视频文件（mp4 / mov / avi / mkv / flv / ts / webm / m4v）</span>
+              <input id="uploadFile" type="file" accept="video/*,.mkv,.flv,.ts,.avi,.mov,.mp4,.webm,.m4v">
+            </label>
+            <div class="row-between">
+              <label class="check"><input id="uploadAuto" type="checkbox" checked> 导入后自动分析（使用右侧分析设置）</label>
+              <button class="btn btn-primary" type="submit" id="uploadBtn">上传并导入</button>
+            </div>
+            <div class="hint">multipart 字段：<span class="mono">file</span>、<span class="mono">auto_analyze</span>；返回 201 <span class="mono">{video, task}</span>。上传文件会登记到 data/videos 并生成缩略图，再进入后台分析流水线。</div>
+          </form>
+          <div class="divider"></div>
+          <div class="card-head" style="margin-bottom:0"><h3>② 从受控本地目录导入</h3><code class="api">POST /api/videos/import-local</code></div>
+          <form id="localForm" class="stack">
+            <label class="field"><span class="lbl">本地路径（相对允许目录 data/imports 或目录内绝对路径）</span>
+              <input id="localPath" type="text" placeholder="例如 sample.mp4 或 data/imports/sample.mp4" autocomplete="off">
+            </label>
+            <div class="row-between">
+              <label class="check"><input id="localAuto" type="checkbox" checked> 导入后自动分析</label>
+              <button class="btn" type="submit">导入本地路径</button>
+            </div>
+            <div class="hint">JSON 请求体 <span class="mono">{path, auto_analyze}</span>；只复制到 data/videos，不移动原文件；路径越界返回 400。</div>
+          </form>
+          <p class="hint" id="importHint">加载配置中…</p>
+        </div>
+      </div>
+      <div class="stack" style="gap:16px">
+        <div class="card stack">
+          <div class="card-head"><h3>③ 本次分析设置</h3><span class="row"><span class="pill info">CPU 推理</span><span class="pill info">YOLO11n · 仅 person</span></span></div>
           <div class="form-grid">
-            <label class="field">
-              <span>开始时间（本地时间）</span>
-              <input id="nvrStart" type="datetime-local" step="1">
-            </label>
-            <label class="field">
-              <span>结束时间（本地时间）</span>
-              <input id="nvrEnd" type="datetime-local" step="1">
-            </label>
-            <label class="field">
-              <span>拉取方式</span>
-              <select id="nvrMode">
-                <option value="playback">回放（playback）</option>
-                <option value="download">下载（download）</option>
-              </select>
-            </label>
+            <label class="field"><span class="lbl">抽帧帧率（fps，0.05–10）</span><input id="optFps" type="number" min="0.05" max="10" step="0.05" value="1"></label>
+            <label class="field"><span class="lbl">置信度阈值（0–1）</span><input id="optConf" type="number" min="0.01" max="1" step="0.01" value="0.35"></label>
+            <label class="field"><span class="lbl">最大帧数（1–10000）</span><input id="optMaxFrames" type="number" min="1" max="10000" step="1" value="1800"></label>
+            <label class="field"><span class="lbl">模型输入尺寸</span><select id="optInputSize"><option value="640" selected>640 × 640</option></select></label>
+            <label class="field"><span class="lbl">IoU 阈值（0–1）</span><input id="optIou" type="number" min="0.01" max="1" step="0.01" value="0.45"></label>
           </div>
-          <div class="row-between wrap">
-            <label class="check"><input id="nvrAutoAnalyze" type="checkbox" checked> 拉取后自动人形检测（使用上方“本次分析设置”）</label>
-            <span class="hint" id="nvrLimitHint">单次最多拉取前 120 秒，单路操作，结束/失败会自动停止拉取。</span>
-          </div>
-          <div class="actions">
-            <button id="nvrQuery" class="btn btn-primary" type="button">查询 NVR 录像</button>
-            <button id="nvrUseLast24h" class="btn" type="button">重置为近 24 小时</button>
-          </div>
-          <div id="nvrResult" class="alert hidden" role="status"></div>
-          <div id="nvrFallback" class="alert alert-error hidden" role="alert">
-            <div id="nvrFallbackText">拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，再使用上方“导入本地视频”上传/填写本地路径并勾选“导入后自动分析”；也可在“录制片段”列表中尝试已有片段的“下载并分析”。</div>
-            <div class="actions">
-              <button id="nvrGoImport" class="btn btn-sm" type="button">去导入本地视频</button>
-            </div>
-          </div>
-          <div id="nvrRecordsWrap" class="hidden">
-            <div class="section-head compact">
-              <h3>可拉取录像 <span id="nvrRecordsCount" class="hint"></span></h3>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>名称</th>
-                    <th>开始时间</th>
-                    <th>结束时间</th>
-                    <th>时长</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="nvrRecordsBody"></tbody>
-              </table>
-            </div>
-          </div>
-          <p class="hint">查询调用 MiBeeNvr <code>/api/gb28181/channels/{channel}/records</code>（只读 RecordInfo）；拉取为单路回放/下载 INVITE，任务结束或超时后自动停止，不修改 VPS 配置、不开启连续录像。若设备侧回放/下载无媒体（0 帧 / BYE），请按上方提示从 MiBeeNvr 或客户端导出文件后使用“导入本地视频”分析。</p>
+          <div class="api-strip"><code class="api">POST /api/videos/{id}/analyze</code><code class="api">POST /api/gb28181/channels/{id}/capture</code><code class="api">POST .../recordings/{rid}/import</code><code class="api">POST .../records/fetch</code></div>
+          <div class="hint">上述入口共用本次分析设置（JSON 字段 <span class="mono">frame_fps / confidence_threshold / max_frames / input_size / iou_threshold</span>）。分析成功后自动删除本地源视频（保留 DB 记录、缩略图、抽帧与标注图），源视频删除后不可再次分析。</div>
+          <p class="hint" id="analysisHint">加载配置中…</p>
         </div>
+        <div class="card">
+          <div class="card-head"><h3>导入后流程</h3><span class="hint">自动轮询 <code class="api">GET /api/tasks/{task_id}</code></span></div>
+          <div class="step-list">
+            <div class="step"><span class="n">1</span><div><strong>上传 / 本地路径校验</strong><span>扩展名白名单、路径安全、ffmpeg 探测时长/分辨率并生成缩略图</span></div></div>
+            <div class="step"><span class="n">2</span><div><strong>登记视频记录</strong><span>videos.status = imported / analyzing；返回 video.id 与缩略图 URL</span></div></div>
+            <div class="step"><span class="n">3</span><div><strong>后台人形分析</strong><span>analysis 任务：抽帧 → YOLO11n ONNX CPU 推理 → 写入 frames / detections</span></div></div>
+            <div class="step"><span class="n">4</span><div><strong>完成并清理源视频</strong><span>保留检测结果、缩略图、抽帧与标注图；本地源视频总量上限 1 GB</span></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
 
-        <p class="hint">默认只单路 INVITE，用完立即 BYE，不自动拉流、不自动 INVITE；录像下载到本地后立即删除 MiBeeNvr 上对应录像并复核 VPS 文件已移除。分析完成后自动删除本地源视频（保留检测结果、缩略图、抽帧与标注图），本地源视频总量上限 1GB，超限自动清理最旧已完成分析视频。凭证只从本机 <code>.env</code> 读取，页面只展示配置状态与地址，不展示用户名/密码。兜底：若 VPS 接口不可用，可手动从 MiBeeNvr 下载录像文件，再在上方“导入本地视频”上传分析。</p>
+  <!-- 视频库 -->
+  <section class="view" id="view-library">
+    <div class="card stack">
+      <div class="lib-toolbar">
+        <label class="field search"><span class="lbl">搜索名称 / 来源 / 通道</span><input id="libSearch" type="text" placeholder="输入文件名、通道名或视频 ID…" autocomplete="off"></label>
+        <label class="field"><span class="lbl">来源</span><select id="libSource"><option value="">全部来源</option><option value="upload">本地上传</option><option value="local_path">本地路径</option><option value="gb28181">国标录制 / NVR</option></select></label>
+        <label class="field"><span class="lbl">状态</span><select id="libStatus"><option value="">全部状态</option><option value="analyzed">已分析</option><option value="imported">待分析</option><option value="analyzing">分析中</option><option value="failed">分析失败</option></select></label>
+        <label class="field"><span class="lbl">排序</span><select id="libSort"><option value="newest">导入时间（新→旧）</option><option value="oldest">导入时间（旧→新）</option><option value="persons">有人形帧（多→少）</option><option value="name">名称 A→Z</option></select></label>
+        <button class="btn btn-ghost" type="button" data-act="lib-reset">重置筛选</button>
+        <span class="hint" id="libraryCount" style="margin-left:auto"></span>
       </div>
-    </section>
+      <div class="lib-gap-note">
+        <strong>卡片管理能力：</strong>
+        <span>「查看结果 / 开始或重新分析（仅源文件仍在且非分析中）/ 导出 CSV·JSON（整次分析）/ 打开源文件（file_available=true）/ 复制视频 ID」；点击封面或「详情」打开右侧视频详情抽屉。</span>
+        <span>重命名：<code class="mono">PATCH /api/videos/{id}</code> 仅改展示名称，不动磁盘文件与分析结果；删除：<code class="mono">DELETE /api/videos/{id}</code> 删除源文件（仍在时）、缩略图、抽帧/标注图、检测结果与任务记录，不可恢复；分析中返回 409。</span>
+        <button class="btn btn-sm btn-ghost" type="button" data-act="api-boundary">接口边界</button>
+      </div>
+      <div class="api-strip"><code class="api">GET /api/videos?limit=50&amp;offset=0</code><code class="api">GET /api/videos/{id}</code><code class="api">GET /api/videos/{id}/results</code><code class="api">POST /api/videos/{id}/analyze</code><code class="api">GET /api/videos/{id}/export</code><code class="api">PATCH /api/videos/{id}</code><code class="api">DELETE /api/videos/{id}</code><code class="api">GET /api/storage</code></div>
+    </div>
+    <div class="videos-grid" id="libraryGrid"></div>
+  </section>
 
-    <section class="card" id="activityCard">
-      <div class="section-head">
-        <div>
-          <h2>人形活动索引 · 片段播放 · 录像下载</h2>
-          <span class="hint" id="actTrafficNote">所有视频流量只经 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云；固定 1 fps 采样，相邻检出 ≤30 秒合并为同一段。</span>
+  <!-- 检测结果 -->
+  <section class="view" id="view-results">
+    <div id="resultsAlert" class="alert err hidden" role="alert"></div>
+    <div class="card result-toolbar">
+      <div class="row" style="flex:1;min-width:220px">
+        <label class="field" style="flex:1;min-width:200px;max-width:420px"><span class="lbl">选择已分析的视频（latest_analysis）</span><select id="resultVideoSelect"></select></label>
+        <div class="result-meta" id="resultMeta"></div>
+      </div>
+      <div class="row">
+        <button class="btn" type="button" data-act="export" data-format="csv">导出 CSV</button>
+        <button class="btn" type="button" data-act="export" data-format="json">导出 JSON</button>
+      </div>
+    </div>
+    <div class="card summary-card" id="resultSummaryCard">
+      <div class="summary-head">
+        <h3>分析摘要 <span class="hint" id="summaryHint"></span></h3>
+        <button class="btn btn-ghost btn-sm" type="button" data-act="toggle-summary" id="summaryToggle" aria-expanded="true">收起摘要 ▴</button>
+      </div>
+      <div class="summary-body" id="resultSummaryBody"></div>
+    </div>
+    <div class="card filter-card">
+      <div class="filter-row">
+        <label class="check"><input id="fltOnlyPerson" type="checkbox"> 只看检测到人形的帧</label>
+        <label class="field"><span class="lbl">最低置信度</span>
+          <select id="fltMinConf"><option value="0">不限</option><option value="0.35">≥ 0.35</option><option value="0.5">≥ 0.50</option><option value="0.7">≥ 0.70</option><option value="0.85">≥ 0.85</option><option value="0.9">≥ 0.90</option></select>
+        </label>
+        <label class="field" style="flex:0 1 100px;min-width:86px"><span class="lbl">开始秒</span><input id="fltTimeStart" type="number" min="0" step="any" placeholder="0"></label>
+        <label class="field" style="flex:0 1 100px;min-width:86px"><span class="lbl">结束秒</span><input id="fltTimeEnd" type="number" min="0" step="any" placeholder="末帧"></label>
+        <label class="field wide"><span class="lbl">排序</span>
+          <select id="fltSort"><option value="time-asc">时间（早→晚）</option><option value="time-desc">时间（晚→早）</option><option value="conf-desc">最高置信度（高→低）</option><option value="persons-desc">人数（多→少）</option></select>
+        </label>
+        <label class="field" style="flex:0 1 108px;min-width:96px"><span class="lbl">每页</span>
+          <select id="fltPageSize"><option value="6">6 帧</option><option value="9">9 帧</option><option value="12">12 帧</option><option value="24">24 帧</option></select>
+        </label>
+        <button class="btn btn-ghost" type="button" data-act="flt-reset">重置筛选</button>
+      </div>
+      <div class="filter-summary">
+        <span id="resultsCount"></span>
+        <span class="hint">筛选与分页在前端完成（<span class="mono">GET /api/videos/{id}/results</span> 一次返回全部帧，仅支持 <span class="mono">analysis_id</span> 与 <span class="mono">only_with_person</span>）；导出为整次分析，只受「只看检测到人形的帧」影响，不受最低置信度/时间范围/排序影响。</span>
+      </div>
+    </div>
+    <div class="timeline" id="framesGrid"></div>
+    <div class="empty hidden" id="resultsEmpty">没有符合当前筛选条件的帧，试试放宽置信度或时间范围。</div>
+    <div class="pagination" id="pagination"></div>
+    <div class="api-strip"><code class="api">GET /api/videos/{id}/results?analysis_id=&amp;only_with_person=</code><code class="api">GET /api/videos/{id}/export?format=csv|json&amp;analysis_id=&amp;only_with_person=</code></div>
+  </section>
+
+  <!-- 国标录制 -->
+  <section class="view" id="view-gb">
+    <div class="alert ok" id="gbBanner">正在读取国标接口状态…</div>
+    <div class="two-col">
+      <div class="card stack">
+        <div class="card-head"><h3>设备与通道</h3><span class="row"><code class="api">GET /api/gb28181/channels</code><button class="btn btn-sm" type="button" id="loadGbChannels">刷新设备与通道</button></span></div>
+        <div class="form-grid">
+          <label class="field"><span class="lbl">通道（设备 / 通道名称与国标 ID）</span><select id="gbChannel"><option value="">请先刷新设备与通道</option></select></label>
+          <label class="field"><span class="lbl">录制时长（秒，1–300）</span><input id="gbDuration" type="number" min="1" max="300" step="1" value="30"></label>
         </div>
-        <button id="actRefreshConfig" class="btn btn-ghost" type="button">刷新限制</button>
-      </div>
-      <div id="actBanner" class="alert" role="status">加载中…</div>
-      <div class="form-grid">
-        <label class="field">
-          <span>通道（与上方设备/通道列表同步）</span>
-          <select id="actChannel"><option value="">请先刷新上方设备与通道</option></select>
-        </label>
-        <label class="field">
-          <span>扫描/查询开始时间（本地时间）</span>
-          <input id="actStart" type="datetime-local" step="1">
-        </label>
-        <label class="field">
-          <span>扫描/查询结束时间（本地时间）</span>
-          <input id="actEnd" type="datetime-local" step="1">
-        </label>
-      </div>
-      <div class="actions">
-        <button id="actScan" class="btn btn-primary" type="button">扫描所选时间段人形活动</button>
-        <button id="actLoadSegments" class="btn" type="button">查询活动时间段</button>
-        <button id="actUseLastHour" class="btn" type="button">最近 1 小时</button>
-        <button id="actScanCancel" class="btn btn-ghost hidden" type="button">取消扫描</button>
-      </div>
-      <div id="actScanStatus" class="alert hidden" role="status"></div>
-      <div id="actProgressWrap" class="hidden">
-        <div class="progress"><span id="actProgressBar" style="width:0%"></span></div>
-        <div class="hint" id="actProgressText"></div>
-      </div>
-      <p class="hint" id="actLimitsHint">单次扫描最多 24 小时（1 fps 采样，相邻检出 ≤30 秒合并）；扫描按需触发、按分块串行拉流，已完成分块复用缓存，可断点续扫。</p>
-      <div id="actSegmentsWrap" class="hidden">
-        <div class="section-head compact">
-          <h3>活动时间段 <span class="hint" id="actSegmentsCount"></span></h3>
+        <label class="check"><input id="gbAutoAnalyze" type="checkbox" checked> 下载后自动人形检测（使用「导入检测」中的分析设置）</label>
+        <div class="alert info">流程：临时开启录制 → 单路 INVITE → 录制指定时长 → 无论成败都 BYE → 恢复录制开关原值 → 等待落盘 → 下载并登记 → 立即删除 MiBeeNvr 上该录像并复核 → 分析（成功后删除本地源视频）。一次只操作一路。</div>
+        <div class="row">
+          <button class="btn btn-primary" type="button" id="gbCapture">录制并分析</button>
+          <button class="btn" type="button" id="gbInvite">手动 INVITE</button>
+          <button class="btn btn-danger" type="button" id="gbBye">手动 BYE</button>
+          <button class="btn btn-ghost" type="button" id="gbRefreshRecords">刷新录制列表</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="refreshGbStatus">刷新国标状态</button>
         </div>
+        <div class="api-strip">
+          <code class="api">POST /api/gb28181/channels/{id}/capture</code>
+          <code class="api">POST .../invite</code>
+          <code class="api">POST .../bye</code>
+          <code class="api">GET .../recordings?limit=20</code>
+          <code class="api">POST .../recordings/{rid}/import</code>
+        </div>
+        <div id="gbResult" class="hidden"></div>
+        <div class="hint" id="gbChannelsHint">点击「刷新设备与通道」获取 MiBeeNvr 设备/通道列表；页面不会自动 INVITE 或拉流。</div>
+        <div class="divider"></div>
+        <div class="row-between">
+          <div><strong style="font-size:13px">想直接回看该通道有人活动的时间段？</strong><div class="hint">按需扫描人形活动片段（1 fps · ≤24h · 相邻 ≤30s 合并），原始 MP4 页内播放或任意时间段下载（≤10 分钟）。</div></div>
+          <button class="btn" type="button" data-go="activity">活动回放 →</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>录制片段 <span class="hint" id="gbRecordsMeta"></span></h3><span class="pill">当前通道</span></div>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>开始</th>
-                <th>结束</th>
-                <th>时长</th>
-                <th>最大人数</th>
-                <th>平均人数</th>
-                <th>最大置信度</th>
-                <th>采样</th>
-                <th>缓存复用</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="actSegmentsBody"></tbody>
+            <thead><tr><th>录制 ID</th><th>开始时间</th><th>结束时间</th><th>时长</th><th>大小</th><th>格式/状态</th><th>操作</th></tr></thead>
+            <tbody id="gbRecordsBody"><tr><td colspan="7" class="hint" style="text-align:center;padding:16px">选择通道或刷新通道后显示录制片段。</td></tr></tbody>
           </table>
         </div>
+        <div class="hint" style="margin-top:8px">「下载并分析」提交 <span class="mono">gb28181_import</span> 后台任务并轮询 <span class="mono">GET /api/tasks/{task_id}</span>；下载后立即删除 MiBeeNvr 上对应录像并复核。</div>
       </div>
-      <div id="actPlayerWrap" class="hidden stack">
-        <div class="divider"><span>活动片段播放（原样拉取原始 MP4，H.265 不转码）</span></div>
-        <div id="actPlayerInfo" class="hint"></div>
-        <video id="actPlayer" class="activity-player" controls preload="metadata" playsinline></video>
-        <div id="actPlayerError" class="alert alert-error hidden" role="alert"></div>
-        <div class="actions">
-          <a id="actPlayerDownloadLink" class="btn hidden" href="#" download>下载该文件（原始 MP4，不转码）</a>
-          <button id="actPlayerClose" class="btn btn-ghost" type="button">关闭播放并清理临时文件</button>
-        </div>
-        <p class="hint">临时播放文件在播放结束、点击关闭或闲置超时后自动删除。浏览器无法解码 H.265 时，请点击“下载该文件”用本地播放器（VLC / PotPlayer 等）打开。</p>
-      </div>
-      <div id="actDownloadWrap" class="stack">
-        <div class="divider"><span>任意时间段下载录像（原始 MP4，H.265 不转码）</span></div>
-        <div class="form-grid">
-          <label class="field">
-            <span>下载开始时间（本地时间）</span>
-            <input id="actDlStart" type="datetime-local" step="1">
-          </label>
-          <label class="field">
-            <span>下载结束时间（本地时间）</span>
-            <input id="actDlEnd" type="datetime-local" step="1">
-          </label>
-        </div>
-        <div class="row-between wrap">
-          <span class="hint" id="actDlLimits">单次下载最长 10 分钟（600 秒），文件大小上限 200 MB；超出会给出中文错误提示。</span>
-          <button id="actDlBtn" class="btn btn-primary" type="button">下载所选时间段</button>
-        </div>
-        <div id="actDlStatus" class="alert hidden" role="status"></div>
-        <div class="actions">
-          <a id="actDlLink" class="btn hidden" href="#" download>保存录像到本机</a>
-        </div>
-        <p class="hint">下载完成后服务端临时文件自动清理（失败/取消/闲置由 TTL 清理）；VPS 上本次拉取产生的录像会立即删除并复核，不留存 mp4。</p>
-      </div>
-    </section>
+    </div>
+  </section>
 
-    <section class="card" id="videosCard">
-      <div class="section-head">
-        <div>
-          <h2>视频列表</h2>
-          <span class="hint" id="videosCount"></span>
-          <span class="hint" id="storageUsage">本地视频存储：加载中…</span>
-        </div>
-        <button id="refreshVideos" class="btn btn-ghost" type="button">刷新列表</button>
+  <!-- NVR 已保存录像 -->
+  <section class="view" id="view-nvr">
+    <div class="card stack">
+      <div class="card-head"><h3>查询条件</h3><span class="hint">时间范围最多 7 天 · 本地时间输入，前端转 ISO 发送 · 只读 RecordInfo</span></div>
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+        <label class="field"><span class="lbl">通道</span><select id="nvrChannel"><option value="">请先刷新设备与通道</option></select></label>
+        <label class="field"><span class="lbl">开始时间（本地时间）</span><input id="nvrStart" type="datetime-local" step="1"></label>
+        <label class="field"><span class="lbl">结束时间（本地时间）</span><input id="nvrEnd" type="datetime-local" step="1"></label>
+        <label class="field"><span class="lbl">拉取方式</span><select id="nvrMode"><option value="playback">回放（playback）</option><option value="download">下载（download）</option></select></label>
       </div>
-      <div id="videosEmpty" class="empty hidden">还没有视频。上传文件、从允许的本地目录导入，或通过上方 GB28181 录制并下载后即可开始分析。</div>
-      <div id="videosGrid" class="videos-grid"></div>
-    </section>
-
-    <section class="card hidden" id="resultsSection">
-      <div class="section-head">
-        <div>
-          <h2 id="resultsTitle">检测结果</h2>
-          <span class="hint" id="resultsSubtitle"></span>
-        </div>
-        <div class="actions">
-          <button id="exportCsv" class="btn" type="button">导出 CSV</button>
-          <button id="exportJson" class="btn" type="button">导出 JSON</button>
-          <button id="closeResults" class="btn btn-ghost" type="button">收起</button>
+      <div class="row-between">
+        <label class="check"><input id="nvrAutoAnalyze" type="checkbox" checked> 拉取后自动人形检测（使用「导入检测」中的分析设置）</label>
+        <div class="row">
+          <button class="btn btn-primary" type="button" id="nvrQuery">查询 NVR 录像</button>
+          <button class="btn" type="button" id="nvrUseLast24h">重置为近 24 小时</button>
         </div>
       </div>
-      <div id="resultsAlert" class="alert alert-error hidden" role="alert"></div>
-      <div id="resultsSummary" class="summary-grid"></div>
-      <div class="results-controls">
-        <label class="check"><input id="onlyPerson" type="checkbox"> 只看检测到人形的帧</label>
-        <span class="hint" id="resultsHint"></span>
+      <div class="alert info" id="nvrLimitHint">单次最多拉取所选开始时间起 120 秒（超出自动截断）；单路操作，任务结束、0 帧/BYE 或超时后后端自动停止拉取，避免 VPS 长流。不修改 VPS 配置、不开启连续录像。流量只走 VPS 国标平台，不走乐橙。</div>
+      <div id="nvrResult" class="alert hidden" role="status"></div>
+      <div id="nvrFallback" class="alert err hidden" role="alert">
+        <div id="nvrFallbackText">拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，再使用「导入检测」上传/填写本地路径并勾选「导入后自动分析」；也可在「国标录制」的录制片段列表尝试已有片段的「下载并分析」。</div>
+        <div class="row" style="margin-top:8px"><button class="btn btn-sm" type="button" id="nvrGoImport">去导入本地视频</button></div>
       </div>
-      <div id="framesGrid" class="frames-grid"></div>
-      <div id="framesEmpty" class="empty hidden">没有符合条件的帧。</div>
-    </section>
-
-    <section class="card" id="tasksCard">
-      <div class="section-head">
-        <h2>任务状态与结果</h2>
-        <button id="refreshTasks" class="btn btn-ghost" type="button">刷新任务</button>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>可拉取录像 <span class="hint" id="nvrRecordsCount"></span></h3><span class="pill">只读 RecordInfo</span></div>
+      <div class="table-wrap" id="nvrRecordsWrap">
+        <table>
+          <thead><tr><th>#</th><th>名称</th><th>开始时间</th><th>结束时间</th><th>时长</th><th>操作</th></tr></thead>
+          <tbody id="nvrRecordsBody"><tr><td colspan="6" class="hint" style="text-align:center;padding:18px">点击「查询 NVR 录像」查看该通道在该时段的可拉取录像。</td></tr></tbody>
+        </table>
       </div>
-      <div id="activeTasks" class="task-list"></div>
-      <div id="tasksList" class="task-list"></div>
-    </section>
-  </main>
+      <div class="hint" style="margin-top:8px">「拉取并分析」会把所选片段与查询起止时间取交集，再提交 <span class="mono">gb28181_history</span> 任务（<span class="mono">POST /api/gb28181/channels/{id}/records/fetch</span>，JSON：<span class="mono">{start, end, mode, auto_analyze, ...分析设置}</span>），进度通过 <span class="mono">GET /api/tasks/{task_id}</span> 轮询。</div>
+    </div>
+  </section>
 
-  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <!-- 活动回放 -->
+  <section class="view" id="view-activity">
+    <div class="card stack">
+      <div class="card-head">
+        <h3>① 选择通道与日期区间 · ② 点击「开始扫描（按需）」</h3>
+        <span class="row"><span class="notice" style="white-space:normal">流量只走 VPS 国标平台，不走乐橙</span><span class="notice store" style="white-space:normal">服务端不存录像 · 本地存储 ≤1GB · 用完即删</span></span>
+      </div>
+      <div id="actBanner" class="alert info" role="status">正在读取活动回放配置…</div>
+      <div class="lib-toolbar" style="align-items:flex-end">
+        <label class="field" style="flex:1 1 220px;max-width:320px"><span class="lbl">选择通道</span><select id="actChannel"><option value="">请先刷新设备与通道</option></select></label>
+        <div class="field" style="flex:0 0 auto"><span class="lbl">日期区间（按需选择，不自动全量扫描）</span>
+          <div class="row" style="gap:4px" role="group" aria-label="活动扫描时间范围">
+            <button class="btn btn-sm" type="button" data-act="act-range" data-range="lastHour">最近 1 小时</button>
+            <button class="btn btn-sm" type="button" data-act="act-range" data-range="today">今天</button>
+            <button class="btn btn-sm" type="button" data-act="act-range" data-range="yesterday">昨天</button>
+            <button class="btn btn-sm" type="button" data-act="act-range" data-range="custom">自定义时段</button>
+          </div>
+        </div>
+        <label class="field" id="actCustomStartWrap" style="flex:0 1 210px"><span class="lbl">开始时间（本地，跨度 ≤24 小时）</span><input id="actCustomStart" type="datetime-local" step="1"></label>
+        <label class="field" id="actCustomEndWrap" style="flex:0 1 210px"><span class="lbl">结束时间（本地）</span><input id="actCustomEnd" type="datetime-local" step="1"></label>
+        <button class="btn btn-primary" type="button" data-act="act-scan" id="actScan">开始扫描（按需）</button>
+      </div>
+      <div class="hint" id="actLimitsHint">扫描说明：仅点击「开始扫描（按需）」后调用 <code class="mono">POST /api/activity/scans</code>（固定 1 fps、分块 60 秒串行、单次范围最多 24 小时、相邻检出间隔 ≤30 秒自动合并）；进度/分块/覆盖通过 <code class="mono">GET /api/activity/scans/{task_id}</code> 轮询；<code class="mono">POST /api/activity/scans/{task_id}/cancel</code> 可取消（当前分块安全停止后结束，已完成分块与已发现片段保留，再次扫描同一范围复用已覆盖分块）；已有运行中扫描任务时返回 409。扫描只写活动索引，不写入视频库。</div>
+      <div id="actScanStatus" class="alert hidden" role="status"></div>
+      <div class="scan-panel" id="scanPanel"></div>
+      <div class="api-strip"><code class="api ok">GET /api/activity/config</code><code class="api ok">POST /api/activity/scans</code><code class="api ok">GET /api/activity/scans/{task_id}</code><code class="api ok">POST .../cancel</code><code class="api ok">GET /api/activity/segments</code><code class="api ok">POST /api/activity/play</code><code class="api ok">POST /api/gb28181/channels/{id}/download</code></div>
+    </div>
+    <div class="activity-grid">
+      <div class="card act-timeline-card">
+        <div class="card-head"><h3>有人活动的时间段 <span class="hint" id="segmentsHint"></span></h3><span class="hint">24 小时时间线 · 按天分组 · 相邻 ≤30s 已由后端合并</span></div>
+        <div id="actTimeline"></div>
+        <div id="segmentsWrap"></div>
+      </div>
+      <div class="stack" style="gap:16px">
+        <div class="card player-card" id="playerCard">
+          <div class="player-head">
+            <div><strong>页内播放器 · 原始 MP4（H.265，不转码）</strong><div class="hint" id="actPlayerSub">从左侧选择一段有人活动的时间段开始播放</div></div>
+            <code class="api ok">POST /api/activity/play</code>
+          </div>
+          <div class="player-stage" id="actPlayerStage">
+            <video id="actPlayer" class="activity-video" controls preload="metadata" playsinline></video>
+            <div id="actPlayerOverlay" class="overlay"><div class="player-overlay-note">未选择片段：点击左侧活动段或时间线片段 → <span class="mono">POST /api/activity/play</span> → 轮询 <span class="mono">GET /api/tasks/{task_id}</span> → 页内播放原始 MP4（不转码）。</div></div>
+          </div>
+          <div class="player-controls">
+            <span class="pill" id="actPlayerPill">未播放</span>
+            <button class="btn btn-sm" type="button" id="actPlayerClose" data-act="act-player-close">关闭并清理临时文件</button>
+            <a id="actPlayerDownloadLink" class="btn btn-sm hidden" href="#" download>下载该文件（原始 MP4，不转码）</a>
+            <button class="btn btn-sm" type="button" data-act="act-fill-download">带入下载时间段</button>
+          </div>
+          <div class="alert err hidden" id="actPlayerError" role="alert"></div>
+          <div class="player-note" id="actPlayerInfo">播放临时文件位于 <code>data/playback/</code>，用完即删：关闭、切换片段、播放结束（ended）调用 <code>DELETE /api/activity/play/{playback_id}</code>；服务端 TTL 300 秒兜底清理。浏览器无法解码 H.265/HEVC（error.code=3/4）时给出中文提示，并提供 <code>/download</code> 下载原始 MP4 兜底；服务端不转码，播放文件不进入视频库。</div>
+        </div>
+        <div class="card download-card" id="downloadCard">
+          <div class="card-head"><h3>任意时间段下载录像 <span class="pill">原始 MP4 · 不转码</span></h3><code class="api ok">POST /api/gb28181/channels/{channel_id}/download</code></div>
+          <div class="hint" id="actDlInfo">任选起止时间段下载该通道的原始 MP4（H.265/HEVC，不转码）：单次最长 10 分钟（600 秒）且原始文件 ≤200 MB，超过会禁用并提示（后端返回 400，不截断）；下载文件位于 <code>data/downloads/</code> 临时目录，完整下载后立即删除（TTL 600 秒兜底），不进入视频库、不新增 videos 记录、不占用 1GB 视频库配额；VPS 录像下载后立即删除并复核。流量只走 VPS 国标平台，不走乐橙。</div>
+          <div class="dgrid">
+            <label class="field"><span class="lbl">开始时间（本地时间）</span><input id="actDlStart" type="datetime-local" step="1"></label>
+            <label class="field"><span class="lbl">结束时间（本地时间，时长 ≤10 分钟）</span><input id="actDlEnd" type="datetime-local" step="1"></label>
+          </div>
+          <div class="row" style="margin-top:9px"><button class="btn btn-sm" type="button" data-act="act-fill-download">带入选中片段起止时间</button><span class="hint">点击左侧活动段也可带入其起止时间，可自由修改为任意时间段（最长 10 分钟）。</span></div>
+          <div class="estimate" id="actDlEstimate" style="margin-top:10px"></div>
+          <div id="actDlCheck" style="margin-top:8px"></div>
+          <div class="row" style="margin-top:10px;align-items:center">
+            <button class="btn btn-primary" type="button" data-act="act-download-submit" id="actDlBtn">下载原始 MP4</button>
+            <span class="api ok">GET /api/tasks/{task_id}</span><span class="api ok">GET /api/gb28181/downloads/{download_id}/file</span>
+          </div>
+          <div id="actDlProgressWrap" style="margin-top:8px"></div>
+          <div id="actDlStatus" class="alert hidden" role="status" style="margin-top:8px"></div>
+          <div id="actDlResult" class="stack" style="margin-top:8px"></div>
+        </div>
+      </div>
+    </div>
+    <div class="alert ok"><strong>活动回放契约：</strong>活动段查询 <code class="mono">GET /api/activity/segments</code>；播放 <code class="mono">POST /api/activity/play</code> → 轮询 <code class="mono">GET /api/tasks/{task_id}</code> → 页内 <code class="mono">&lt;video controls preload="metadata" playsinline src="/api/activity/play/{playback_id}/file"&gt;</code>（原始 H.265 MP4，不转码；解码失败 error.code=3/4 提示 + <code class="mono">/download</code> 兜底；关闭/切换/ended 调用 <code class="mono">DELETE /api/activity/play/{playback_id}</code>，TTL 300 秒兜底）；任意时间段下载 <code class="mono">POST /api/gb28181/channels/{channel_id}/download</code>（body <code class="mono">{start,end}</code>；≤10 分钟且 ≤200MB，超限 400 不截断；完整下载后删除临时文件 <code class="mono">delete_reason=download_completed</code>，TTL 600 秒兜底；不进入视频库、不占 1GB 配额）。</div>
+  </section>
+
+  <!-- 任务中心 -->
+  <section class="view" id="view-tasks">
+    <div class="card">
+      <div class="card-head"><h3>进行中任务 <span class="hint" id="activeTasksHint"></span></h3><span class="row"><span class="hint">自动轮询 <span class="mono">GET /api/tasks</span>（空闲 5s / 活跃 2s）</span><button class="btn btn-sm btn-ghost" type="button" data-act="tasks-refresh">刷新</button></span></div>
+      <div class="tasks" id="activeTasks"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>历史任务</h3>
+        <label class="field" style="min-width:220px;flex:0 0 auto"><span class="lbl">按类型筛选（对应 API type 参数）</span>
+          <select id="taskTypeFilter">
+            <option value="">全部类型</option>
+            <option value="analysis">analysis · 视频分析</option>
+            <option value="gb28181_capture">gb28181_capture · 国标录制</option>
+            <option value="gb28181_import">gb28181_import · 录像导入</option>
+            <option value="gb28181_history">gb28181_history · NVR 历史拉取</option>
+            <option value="activity_scan">activity_scan · 人形活动扫描</option>
+            <option value="activity_playback">activity_playback · 活动片段播放拉取</option>
+            <option value="nvr_download">nvr_download · NVR 时间段下载</option>
+          </select>
+        </label>
+      </div>
+      <div class="tasks" id="taskHistory"></div>
+    </div>
+    <div class="hint">活动扫描可在「活动回放」中取消（<span class="mono">POST /api/activity/scans/{task_id}/cancel</span>，保留已完成分块与已发现片段）；任务中心展示 activity_scan / activity_playback / nvr_download / gb28181_* 等类型及 queued / running / succeeded / failed / cancelled 状态。</div>
+  </section>
+</main>
+
+<div id="drawerBackdrop" class="backdrop hidden" data-act="close-drawer"></div>
+<aside id="frameDrawer" class="drawer hidden" aria-label="详情抽屉"></aside>
+<div id="modalRoot"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
 </body>
 </html>

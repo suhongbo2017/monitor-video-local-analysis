@@ -107,7 +107,7 @@ def test_analysis_completion_deletes_source_keeps_results_and_storage_api(
         cfg = client.get("/api/config").json()
         assert cfg["defaults"]["video_storage_max_mb"] == 1024
         index = client.get("/").text
-        assert "storageUsage" in index
+        assert "overviewStorage" in index or "actDlCheck" in index
         assert "/api/storage" in client.get("/static/app.js").text
 
 

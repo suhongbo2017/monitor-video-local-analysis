@@ -54,6 +54,10 @@ class NvrDownloadRequest(BaseModel):
     end: str = ""
 
 
+class VideoRenameRequest(BaseModel):
+    name: Any = ""
+
+
 def dump_model(model: BaseModel | None) -> dict[str, Any]:
     if model is None:
         return {}

@@ -358,6 +358,107 @@ class Database:
         with self.connection() as conn:
             conn.execute("DELETE FROM videos WHERE id = ?", (int(video_id),))
 
+    def rename_video(self, video_id: int, original_name: str) -> dict[str, Any] | None:
+        """仅更新展示名称 original_name，不触碰磁盘文件、路径、哈希或分析结果。"""
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE videos SET original_name = ? WHERE id = ?",
+                (str(original_name), int(video_id)),
+            )
+        return self.get_video(video_id)
+
+    def list_active_video_tasks(self, video_id: int) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE video_id = ? AND status IN ('queued', 'running')
+                ORDER BY rowid ASC
+                """,
+                (int(video_id),),
+            ).fetchall()
+        return [self._task_row(row) for row in rows if row is not None]  # type: ignore[misc]
+
+    def has_running_analysis(self, video_id: int) -> bool:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM analyses WHERE video_id = ? AND status = 'running' LIMIT 1",
+                (int(video_id),),
+            ).fetchone()
+        return row is not None
+
+    def list_video_frame_media(self, video_id: int) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT image_path, annotated_path FROM frames WHERE video_id = ?",
+                (int(video_id),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def is_media_path_referenced_by_other_video(
+        self, video_id: int, rel_path: str
+    ) -> bool:
+        """路径是否仍被其它视频的 stored_path/thumbnail_path 或帧记录引用。"""
+        rel = str(rel_path or "")
+        if not rel:
+            return False
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM videos
+                WHERE id != ? AND (stored_path = ? OR thumbnail_path = ?)
+                LIMIT 1
+                """,
+                (int(video_id), rel, rel),
+            ).fetchone()
+            if row is not None:
+                return True
+            row = conn.execute(
+                """
+                SELECT 1 FROM frames
+                WHERE video_id != ? AND (image_path = ? OR annotated_path = ?)
+                LIMIT 1
+                """,
+                (int(video_id), rel, rel),
+            ).fetchone()
+        return row is not None
+
+    def delete_video_records(self, video_id: int) -> dict[str, int]:
+        """单事务删除该视频关联的任务、分析、帧、检测与视频记录。"""
+        with self.connection() as conn:
+            tasks_deleted = int(
+                conn.execute(
+                    "DELETE FROM tasks WHERE video_id = ?", (int(video_id),)
+                ).rowcount
+            )
+            detections_deleted = int(
+                conn.execute(
+                    "DELETE FROM detections WHERE video_id = ?", (int(video_id),)
+                ).rowcount
+            )
+            frames_deleted = int(
+                conn.execute(
+                    "DELETE FROM frames WHERE video_id = ?", (int(video_id),)
+                ).rowcount
+            )
+            analyses_deleted = int(
+                conn.execute(
+                    "DELETE FROM analyses WHERE video_id = ?", (int(video_id),)
+                ).rowcount
+            )
+            video_deleted = int(
+                conn.execute(
+                    "DELETE FROM videos WHERE id = ?", (int(video_id),)
+                ).rowcount
+            )
+        return {
+            "videos": video_deleted,
+            "analyses": analyses_deleted,
+            "frames": frames_deleted,
+            "detections": detections_deleted,
+            "tasks": tasks_deleted,
+        }
+
     def list_storage_eviction_candidates(self) -> list[dict[str, Any]]:
         """可被存储上限淘汰的视频：已完成分析、源文件未删、无排队/运行中任务（最旧优先）。"""
         with self.connection() as conn:

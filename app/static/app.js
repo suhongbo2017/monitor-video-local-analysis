@@ -1,18 +1,57 @@
-/* 监控视频分析前端：原生 JS，无外部依赖。所有动态文本都经过 esc() 转义。 */
+/* 监控视频分析 · 现代视频运营中台（原生 JS，无构建链、无外部依赖；所有动态文本均经 esc() 转义） */
 (function () {
   "use strict";
 
+  const $ = (id) => document.getElementById(id);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  const AUTO_REFRESH_IDLE_MS = 5000;
+  const AUTO_REFRESH_ACTIVE_MS = 2000;
+  const DL_EST_BYTES_PER_SEC = 250000; /* 按 2 Mbps 估算原始 MP4 */
+
+  const NVR_FALLBACK_TEXT =
+    "拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，" +
+    "再使用「导入检测」上传/填写本地路径并勾选「导入后自动分析」；" +
+    "也可在「国标录制」的录制片段列表尝试已有片段的「下载并分析」。";
+
+  const VIEW_META = {
+    overview: { title: "概览", sub: "运行状态、本地存储占用与快捷工作流入口", apis: ["GET /api/health", "GET /api/storage", "GET /api/videos", "GET /api/tasks"] },
+    import: { title: "导入与检测", sub: "本地上传 / 受控路径导入 + 本次分析设置，四个检测入口共用", apis: ["POST /api/videos/upload", "POST /api/videos/import-local", "GET /api/config"] },
+    library: { title: "视频库", sub: "卡片网格 + 详情抽屉：搜索/来源/状态/排序、查看结果、分析、导出、重命名与删除", apis: ["GET /api/videos", "PATCH /api/videos/{id}", "DELETE /api/videos/{id}"] },
+    results: { title: "检测结果", sub: "分析摘要 + 前端筛选/分页 + 时间轴式逐帧结果 + 帧详情抽屉", apis: ["GET /api/videos/{id}/results", "GET /api/videos/{id}/export"] },
+    gb: { title: "国标取流录制", sub: "单路 INVITE / 定时录制 / 手动 BYE / 录制片段下载导入", apis: ["POST /api/gb28181/channels/{id}/capture", "GET /api/gb28181/channels"] },
+    nvr: { title: "NVR 已保存录像", sub: "查询设备侧录像索引并拉取（回放/下载）分析，单次最多 120 秒", apis: ["GET /api/gb28181/channels/{id}/records", "POST /api/gb28181/channels/{id}/records/fetch"] },
+    activity: { title: "活动回放", sub: "按需扫描有人活动的时间段（1 fps · ≤24h · 相邻 ≤30s 已合并）· 原始 MP4 页内播放 / 任意时间段下载（不进入视频库）", apis: ["GET /api/activity/segments", "POST /api/activity/scans", "POST /api/activity/play", "POST /api/gb28181/channels/{id}/download"] },
+    tasks: { title: "任务中心", sub: "进行中任务与历史任务（自动轮询：空闲 5s / 活跃 2s）", apis: ["GET /api/tasks", "GET /api/tasks/{task_id}"] },
+  };
+
+  function actPlaybackIdle(seq) {
+    return {
+      status: "idle", seq: seq || 0, segId: null, taskId: null, timer: null,
+      playbackId: null, fileUrl: null, downloadUrl: null, deleteUrl: null, filename: null,
+      expiresAt: null, ttlSec: null, durationSec: 0, sizeBytes: 0, codec: "", clamped: false,
+      notice: "", message: "", progress: 0, error: null, decodeFailed: false, deleteReason: null,
+    };
+  }
+  function actDownloadIdle(seq) {
+    return {
+      status: "idle", seq: seq || 0, taskId: null, timer: null, progress: 0, message: "",
+      downloadId: null, downloadUrl: null, deleteUrl: null, filename: null, sizeBytes: 0,
+      durationSec: 0, expiresAt: null, ttlSec: null, codec: "", deleteReason: null, saved: false, error: null,
+    };
+  }
+
   const state = {
+    view: "overview",
     config: null,
     health: null,
+    storage: null,
     videos: [],
     tasks: [],
-    gbChannels: [],
+    channels: [],
     watched: new Map(),
     pollTimer: null,
     polling: false,
-    currentVideoId: null,
-    currentResults: null,
     initialized: false,
     autoRefreshTimer: null,
     refreshInFlight: false,
@@ -20,36 +59,32 @@
     tasksLoading: false,
     videosSignature: "",
     tasksSignature: "",
-    resultsLoadingKey: null,
-    resultsRetryKey: "",
-    autoSelected: false,
-    nvrRecords: [],
-    nvrQuery: null,
-    storage: null,
-    activity: null,
-    actScanTaskId: null,
-    actScanTimer: null,
-    actScanSeq: 0,
-    actSegments: [],
-    actPlaybackId: null,
-    actPlaybackTaskId: null,
-    actPlaybackTimer: null,
-    actPlaybackSeq: 0,
-    actDownloadTaskId: null,
-    actDownloadTimer: null,
-    actDownloadSeq: 0,
+    channelSignature: "",
+    lib: { search: "", source: "", status: "", sort: "newest", menuOpenId: null, drawerVideoId: null },
+    result: {
+      videoId: null, data: null, loadingKey: null, retryKey: "", onlyPerson: false,
+      minConf: 0, timeStart: "", timeEnd: "", sort: "time-asc", pageSize: 6, page: 1,
+      summaryCollapsed: false, drawerFrameIndex: null, autoSelected: false,
+    },
+    gb: { records: null },
+    nvr: { records: [], query: null, loading: false },
+    act: {
+      range: "lastHour", customStart: "", customEnd: "",
+      scanning: false, scanTaskId: null, scanTimer: null, scanSeq: 0, scanCancelReq: false,
+      scanStartedAt: 0, scanStatus: "idle", scanData: null, scanError: null, scanEta: null,
+      segments: [], segmentsMeta: null, selectedSegId: null,
+      playbackSeq: 0, downloadSeq: 0, playerNotice: "",
+      playback: actPlaybackIdle(0),
+      download: actDownloadIdle(0),
+      dlStart: "", dlEnd: "",
+    },
+    taskTypeFilter: "",
+    modal: { open: false, busy: false, confirmDisabled: false },
+    modalLastFocus: null,
+    drawerLastFocus: null,
   };
 
-  const NVR_FALLBACK_TEXT =
-    "拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，" +
-    "再使用上方“导入本地视频”上传/填写本地路径并勾选“导入后自动分析”；" +
-    "也可在“录制片段”列表中尝试已有片段的“下载并分析”。";
-
-  // 空闲时低频轮询；有进行中任务/分析时加快，保证新视频与分析结果无需手动刷新即可出现。
-  const AUTO_REFRESH_IDLE_MS = 5000;
-  const AUTO_REFRESH_ACTIVE_MS = 2000;
-
-  const $ = (id) => document.getElementById(id);
+  // ---------------- 基础工具 ----------------
 
   function esc(value) {
     return String(value === null || value === undefined ? "" : value)
@@ -59,99 +94,105 @@
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
   }
-
-  function pad(num) {
-    return String(num).padStart(2, "0");
-  }
-
+  function pad(num) { return String(num).padStart(2, "0"); }
   function fmtSize(bytes) {
     const n = Number(bytes || 0);
     if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
     if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
-    return n + " B";
+    return Math.round(n) + " B";
   }
-
   function fmtDuration(sec) {
-    const s = Math.max(0, Number(sec || 0));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = Math.floor(s % 60);
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
     return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
   }
-
   function fmtSeconds(sec) {
     const n = Number(sec);
     if (!Number.isFinite(n)) return "-";
     return n.toFixed(1) + " 秒";
   }
-
   function fmtClock(sec) {
-    const s = Math.max(0, Number(sec || 0));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = s % 60;
+    const s = Math.max(0, Number(sec) || 0);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
     const secText = r.toFixed(1).padStart(4, "0");
     return h > 0 ? `${h}:${pad(m)}:${secText}` : `${pad(m)}:${secText}`;
   }
-
   function fmtIso(iso) {
     if (!iso) return "-";
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
-
+  function fmtShort(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  function fmtDateKey(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso || "-").slice(0, 10);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
   function fmtNum(value, digits) {
     const n = Number(value);
     if (!Number.isFinite(n)) return "-";
-    return n.toFixed(digits === undefined ? 2 : digits);
+    return n.toFixed(digits === undefined ? 1 : digits);
   }
-
+  function fmtLocalInput(date) {
+    const d = date instanceof Date ? date : new Date(date);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  function parseLocalInput(value) {
+    if (!value) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  function sourceLabel(source) {
+    return { upload: "本地上传", local_path: "本地路径", gb28181: "国标录制 / NVR" }[source] || source || "-";
+  }
   function statusLabel(status) {
     return {
-      imported: "待分析",
-      analyzing: "分析中",
-      analyzed: "已分析",
-      failed: "分析失败",
-      queued: "排队中",
-      running: "运行中",
-      succeeded: "已完成",
-      cancelled: "已取消",
+      imported: "待分析", analyzing: "分析中", analyzed: "已分析", failed: "分析失败",
+      queued: "排队中", running: "运行中", succeeded: "已完成", cancelled: "已取消",
     }[status] || status || "未知";
   }
-
-  function statusClass(status) {
-    if (status === "succeeded" || status === "analyzed") return "pill-ok";
-    if (status === "running" || status === "analyzing" || status === "queued") return "pill-info";
-    if (status === "failed") return "pill-err";
-    if (status === "cancelled") return "pill-warn";
-    return "";
-  }
-
-  function sourceLabel(source) {
+  function taskTypeLabel(type) {
     return {
-      upload: "上传",
-      local_path: "本地路径",
-      gb28181: "国标录制",
-    }[source] || source || "-";
+      analysis: "视频分析", gb28181_capture: "国标录制取流", gb28181_import: "国标录像下载导入",
+      gb28181_history: "NVR 已保存录像拉取", activity_scan: "人形活动扫描",
+      activity_playback: "活动片段播放拉取", nvr_download: "NVR 时间段下载",
+    }[type] || type || "任务";
+  }
+  function statusClass(status) {
+    if (status === "succeeded" || status === "analyzed") return "ok";
+    if (status === "running" || status === "analyzing" || status === "queued") return "info";
+    if (status === "failed") return "err";
+    if (status === "cancelled") return "warn";
+    return "muted";
   }
 
   function toast(message, kind) {
     const box = $("toasts");
+    if (!box) return;
     const el = document.createElement("div");
     el.className = "toast" + (kind ? " " + kind : "");
-    el.textContent = message;
+    el.textContent = String(message || "");
     box.appendChild(el);
-    setTimeout(() => {
-      el.remove();
-    }, kind === "error" ? 7000 : 4500);
+    setTimeout(() => el.remove(), kind === "err" ? 7000 : 4500);
   }
-
-  function showTopError(message) {
+  function showGlobalError(message) {
     const el = $("globalAlert");
+    if (!el) return;
     el.textContent = message;
     el.classList.remove("hidden");
+  }
+  function clearGlobalError() {
+    const el = $("globalAlert");
+    if (!el) return;
+    el.classList.add("hidden");
+    el.textContent = "";
   }
 
   async function api(url, options) {
@@ -167,94 +208,256 @@
     if (!resp.ok) {
       let detail = data && typeof data === "object" ? data.detail : data;
       if (Array.isArray(detail)) {
-        detail = detail.map((item) => item.msg || JSON.stringify(item)).join("；");
+        detail = detail.map((item) => (item && item.msg) || JSON.stringify(item)).join("；");
       } else if (detail && typeof detail === "object") {
         detail = JSON.stringify(detail);
       }
-      throw new Error(detail || `请求失败（HTTP ${resp.status}）`);
+      const err = new Error(detail || `请求失败（HTTP ${resp.status}）`);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
 
-  // ---------------- 健康状态 / 配置 ----------------
+  // ---------------- 弹窗 / 抽屉 ----------------
 
-  async function loadHealth() {
-    const badgeBox = $("healthBadges");
-    try {
-      const health = await api("/api/health");
-      state.health = health;
-      const badges = [];
-      badges.push({
-        cls: health.status === "ok" ? "ok" : "warn",
-        text: health.database && health.database.ok ? "服务正常" : "数据库异常",
-        title: `版本 ${health.version}`,
-      });
-      if (health.ffmpeg && health.ffmpeg.available) {
-        badges.push({ cls: "ok", text: "ffmpeg 可用", title: health.ffmpeg.version || "" });
-      } else {
-        badges.push({ cls: "bad", text: "ffmpeg 不可用", title: (health.ffmpeg && health.ffmpeg.error) || "" });
-      }
-      if (health.model && health.model.exists) {
-        badges.push({ cls: "ok", text: "人形模型已就绪", title: health.model.path || "" });
-      } else {
-        badges.push({
-          cls: health.model && health.model.auto_download ? "warn" : "bad",
-          text: health.model && health.model.auto_download ? "模型首次分析时下载" : "模型缺失",
-          title: "运行 python scripts/download_model.py 可预先下载",
-        });
-      }
-      badges.push({
-        cls: health.gb28181 && health.gb28181.configured ? "ok" : "warn",
-        text: health.gb28181 && health.gb28181.configured ? "国标接口已配置" : "国标接口未配置",
-        title:
-          health.gb28181 && health.gb28181.message
-            ? health.gb28181.message
-            : health.gb28181 && health.gb28181.base_url
-              ? `MiBeeNvr：${health.gb28181.base_url}`
-              : "",
-      });
-      badgeBox.innerHTML = badges
-        .map((b) => `<span class="badge ${esc(b.cls)}" title="${esc(b.title)}">${esc(b.text)}</span>`)
-        .join("");
-    } catch (err) {
-      badgeBox.innerHTML = `<span class="badge bad">健康检查失败</span>`;
-      showTopError("无法连接后端服务：" + err.message);
+  function openModal(opts) {
+    const root = $("modalRoot");
+    if (!root) return;
+    if (!state.modal.open) state.modalLastFocus = document.activeElement;
+    state.modal.open = true;
+    state.modal.busy = false;
+    state.modal.confirmDisabled = Boolean(opts.confirmDisabled);
+    const kv = Array.isArray(opts.kv) && opts.kv.length
+      ? `<dl class="modal-kv">${opts.kv.map((k) => `<dt>${esc(k[0])}</dt><dd>${k[1]}</dd>`).join("")}</dl>`
+      : "";
+    root.innerHTML = `<div class="modal-backdrop" data-act="modal-backdrop">
+      <div class="modal ${opts.wide ? "wide" : ""}" role="dialog" aria-modal="true" aria-label="${esc(opts.title || "对话框")}">
+        <div class="modal-head"><h3>${esc(opts.title || "")}</h3><button class="btn btn-ghost btn-icon" type="button" data-act="modal-cancel" aria-label="关闭">✕</button></div>
+        <div class="modal-body">${opts.body || ""}${kv}</div>
+        ${opts.api ? `<div class="api-strip"><code class="api">${esc(opts.api)}</code></div>` : ""}
+        <div id="modalError" class="modal-error hidden" role="alert"></div>
+        <div class="modal-foot">
+          ${opts.hideCancel ? "" : `<button class="btn" type="button" data-act="modal-cancel">${esc(opts.cancelText || "取消")}</button>`}
+          ${opts.hideConfirm ? "" : `<button class="btn ${opts.danger ? "btn-danger" : "btn-primary"}" type="button" data-act="modal-confirm" id="modalConfirmBtn" ${opts.confirmDisabled ? "disabled" : ""}>${esc(opts.confirmText || "确认")}</button>`}
+        </div>
+      </div>
+    </div>`;
+    state.modal.onConfirm = typeof opts.onConfirm === "function" ? opts.onConfirm : null;
+    let target = null;
+    if (opts.focusSelector) target = root.querySelector(opts.focusSelector);
+    if (!target) target = root.querySelector("#modalConfirmBtn") || root.querySelector('[data-act="modal-cancel"]');
+    if (target && typeof target.focus === "function") target.focus();
+    if (target && opts.selectText && typeof target.select === "function") target.select();
+  }
+
+  function setModalError(message) {
+    const err = $("modalError");
+    if (!err) return;
+    err.textContent = String(message || "");
+    err.classList.toggle("hidden", !message);
+  }
+
+  function closeModal() {
+    const root = $("modalRoot");
+    if (root) root.innerHTML = "";
+    state.modal.open = false;
+    state.modal.onConfirm = null;
+    state.modal.confirmDisabled = false;
+    const prev = state.modalLastFocus;
+    state.modalLastFocus = null;
+    if (prev && prev.isConnected && typeof prev.focus === "function") {
+      try { prev.focus(); } catch (err) { /* ignore */ }
     }
   }
 
+  async function handleModalConfirm() {
+    if (state.modal.busy || state.modal.confirmDisabled) return;
+    const fn = state.modal.onConfirm;
+    if (!fn) { closeModal(); return; }
+    const btn = $("modalConfirmBtn");
+    state.modal.busy = true;
+    setModalError("");
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } catch (err) {
+      setModalError(err && err.message ? err.message : "操作失败");
+    } finally {
+      state.modal.busy = false;
+      const alive = $("modalConfirmBtn");
+      if (alive && !state.modal.confirmDisabled) alive.disabled = false;
+    }
+  }
+
+  function showDrawer() {
+    const drawer = $("frameDrawer");
+    const backdrop = $("drawerBackdrop");
+    if (backdrop) backdrop.classList.remove("hidden");
+    if (drawer) drawer.classList.remove("hidden");
+  }
+  function hideDrawer() {
+    const drawer = $("frameDrawer");
+    const backdrop = $("drawerBackdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+    if (drawer) drawer.classList.add("hidden");
+  }
+  function closeDrawer() {
+    const wasOpen = Boolean(
+      (state.lib.drawerVideoId !== null || state.result.drawerFrameIndex !== null) &&
+      $("frameDrawer") && !$("frameDrawer").classList.contains("hidden")
+    );
+    state.lib.drawerVideoId = null;
+    state.result.drawerFrameIndex = null;
+    hideDrawer();
+    const prev = state.drawerLastFocus;
+    state.drawerLastFocus = null;
+    if (wasOpen && prev && prev.isConnected && typeof prev.focus === "function") {
+      try { prev.focus(); } catch (err) { /* ignore */ }
+    }
+  }
+  function openDrawerShell() {
+    const drawer = $("frameDrawer");
+    if (drawer && drawer.classList.contains("hidden")) {
+      state.drawerLastFocus = document.activeElement;
+    }
+    showDrawer();
+    const closeBtn = $("drawerCloseBtn");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      try { closeBtn.focus(); } catch (err) { /* ignore */ }
+    }
+  }
+
+  // ---------------- 导航 / 顶部状态 ----------------
+
+  function go(view) {
+    if (!VIEW_META[view]) view = "overview";
+    if (state.view === "activity" && view !== "activity") {
+      closePlayback(true);
+    }
+    state.view = view;
+    state.lib.menuOpenId = null;
+    if (state.modal.open) { state.modal.busy = false; closeModal(); }
+    closeDrawer();
+    $$(".view").forEach((el) => el.classList.toggle("active", el.id === "view-" + view));
+    $$(".tab[data-go]").forEach((el) => el.classList.toggle("active", el.dataset.go === view));
+    const meta = VIEW_META[view];
+    if ($("pageTitle")) $("pageTitle").textContent = meta.title;
+    if ($("pageSub")) $("pageSub").textContent = meta.sub;
+    if ($("pageApiHints")) {
+      $("pageApiHints").innerHTML = meta.apis.map((t) => `<code class="api">${esc(t)}</code>`).join("");
+    }
+    try { window.scrollTo(0, 0); } catch (err) { /* ignore */ }
+    renderActiveView();
+    if (view === "activity") updateDownloadEstimate();
+  }
+
+  function renderActiveView() {
+    renderTopStatus();
+    if (state.view === "overview") { renderOverview(); return; }
+    renderLibrary();
+    if (state.view === "results") renderResults();
+    if (state.view === "gb") renderGbStatus((state.config && state.config.gb28181) || {});
+    if (state.view === "nvr") renderNvrState();
+    if (state.view === "activity") {
+      renderActivityConfig();
+      renderScanPanel();
+      renderActivitySegments();
+      renderPlayer();
+      renderDownloadProgress();
+      renderDownloadResult();
+      updateDownloadEstimate();
+    }
+    if (state.view === "tasks") renderTasks();
+  }
+
+  function renderTopStatus() {
+    const count = $("navVideoCount");
+    if (count) count.textContent = String(state.videos.length);
+    const active = state.tasks.some((t) => t.status === "queued" || t.status === "running");
+    const dot = $("navTaskDot");
+    if (dot) dot.style.display = active ? "inline-block" : "none";
+    const el = $("topStorageMini");
+    if (!el) return;
+    const healthOk = state.health && state.health.status === "ok";
+    const storage = state.storage;
+    if (!healthOk && !storage) {
+      el.textContent = state.health ? "服务异常" : "检查中…";
+      el.title = "GET /api/health · GET /api/storage";
+      return;
+    }
+    let text = healthOk ? "服务正常" : "服务降级";
+    if (storage) {
+      const pct = Number(storage.usage_percent || 0).toFixed(1);
+      text += ` · 存储 ${pct}%`;
+    }
+    el.textContent = text;
+    el.title = storage
+      ? `GET /api/health · GET /api/storage · 已用 ${fmtSize(storage.used_bytes)} / ${fmtSize(storage.limit_bytes)}（上限 ${storage.limit_mb ?? 1024} MB，${Number(storage.usage_percent || 0).toFixed(1)}%）· 剩余 ${fmtSize(storage.remaining_bytes)} · 源视频文件 ${storage.video_files} 个`
+      : "GET /api/health · GET /api/storage";
+  }
+
+  // ---------------- 配置 / 健康 / 存储 ----------------
+
   function renderGbStatus(info) {
-    const banner = $("gbBanner");
-    const panel = $("gbConfigured");
     const configured = Boolean(info && info.configured);
-    if (configured) {
-      banner.className = "alert alert-ok";
-      banner.textContent =
-        `已配置 MiBeeNvr 接口：${info.base_url || "-"}。` +
-        `默认录制 ${info.default_record_seconds ?? 30} 秒（最长 ${info.max_record_seconds ?? 300} 秒，落盘等待 ${info.recording_wait_sec ?? 30} 秒）。` +
-        `NVR 已保存录像单次最多拉取 ${info.history_max_fetch_sec ?? 120} 秒；单路手动 INVITE/回放，用完立即 BYE；凭据只从本机 .env 读取，不会显示在页面或日志中。`;
-      panel.classList.remove("hidden");
-      const maxSeconds = Number(info.max_record_seconds) || 300;
+    const banner = $("gbBanner");
+    if (banner) {
+      if (configured) {
+        banner.className = "alert ok";
+        banner.innerHTML =
+          `<strong>国标接口已配置：</strong>${esc(info.base_url || "-")}。默认录制 ${esc(info.default_record_seconds ?? 30)} 秒（最长 ${esc(info.max_record_seconds ?? 300)} 秒，落盘等待 ${esc(info.recording_wait_sec ?? 30)} 秒）；NVR 已保存录像单次最多拉取 ${esc(info.history_max_fetch_sec ?? 120)} 秒。凭据只从本机 .env 读取，页面不展示。流量只走 VPS 国标平台，不走乐橙。`;
+      } else {
+        const missing = info && Array.isArray(info.missing) && info.missing.length ? `（缺少：${esc(info.missing.join(" / "))}）` : "";
+        banner.className = "alert";
+        banner.innerHTML = esc((info && info.message) || `未配置 MiBeeNvr 接口${missing}：请在项目根目录 .env 中设置 MIBEENVR_BASE_URL / MIBEENVR_USERNAME / MIBEENVR_PASSWORD 后重启服务。本地视频导入/分析不受影响。`);
+      }
+    }
+    const maxSeconds = Number((info && info.max_record_seconds) || 300);
+    if ($("gbDuration")) {
       $("gbDuration").max = String(maxSeconds);
       if (!$("gbDuration").value || Number($("gbDuration").value) > maxSeconds) {
-        $("gbDuration").value = String(info.default_record_seconds ?? 30);
+        $("gbDuration").value = String((info && info.default_record_seconds) || 30);
       }
-      const maxFetch = Number(info.history_max_fetch_sec) || 120;
-      $("nvrLimitHint").textContent =
-        `单次最多拉取所选开始时间起 ${maxFetch} 秒（超出自动截断）；单路操作，任务结束或超时后自动停止拉取，避免 VPS 长流。`;
-    } else {
-      const missing =
-        info && Array.isArray(info.missing) && info.missing.length
-          ? `（缺少：${info.missing.join(" / ")}）`
-          : "";
-      banner.className = "alert";
-      banner.textContent =
-        (info && info.message) ||
-        `未配置 MiBeeNvr 接口${missing}：请在项目根目录 .env 中设置 MIBEENVR_BASE_URL / MIBEENVR_USERNAME / MIBEENVR_PASSWORD 后重启服务。本地视频导入/分析不受影响。`;
-      panel.classList.add("hidden");
     }
-    $("gbConfigInfo").textContent = configured
-      ? `MiBeeNvr：${info.base_url || "-"} · 单路手动取流 · 录制默认 ${info.default_record_seconds ?? 30} 秒`
-      : "";
+    if ($("nvrLimitHint")) {
+      const maxFetch = Number((info && info.history_max_fetch_sec) || 120);
+      $("nvrLimitHint").textContent =
+        `单次最多拉取所选开始时间起 ${maxFetch} 秒（超出自动截断）；单路操作，任务结束、0 帧/BYE 或超时后后端自动停止拉取，避免 VPS 长流。不修改 VPS 配置、不开启连续录像。流量只走 VPS 国标平台，不走乐橙。`;
+    }
+  }
+
+  function renderActivityConfig() {
+    const lim = actLimits();
+    const gb = (state.config && state.config.gb28181) || {};
+    const banner = $("actBanner");
+    if (banner) {
+      if (gb.configured === false) {
+        banner.className = "alert err";
+        banner.textContent = "未配置 MiBeeNvr 国标接口：无法扫描/播放/下载。请在本机 .env 配置 MIBEENVR_* 后重启服务（所有视频流量只走 VPS MiBeeNvr 国标平台，不调用乐橙云）。";
+      } else {
+        banner.className = "alert ok";
+        banner.textContent =
+          `MiBeeNvr 国标接口已配置（${gb.base_url || "http://127.0.0.1:19090"}）；所有视频流量只走 VPS MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云；固定 ${lim.sampleFps} fps 采样，相邻检出 ≤${lim.mergeGap} 秒合并为同一段。`;
+      }
+    }
+    if ($("actLimitsHint")) {
+      $("actLimitsHint").innerHTML =
+        `扫描说明：仅点击「开始扫描（按需）」后调用 <code class="mono">POST /api/activity/scans</code>（固定 ${esc(lim.sampleFps)} fps、分块 ${esc(lim.chunkSec)} 秒串行、单次范围最多 ${esc(lim.scanMaxHours)} 小时、相邻检出间隔 ≤${esc(lim.mergeGap)} 秒自动合并）；进度/分块/覆盖通过 <code class="mono">GET /api/activity/scans/{task_id}</code> 轮询；<code class="mono">POST /api/activity/scans/{task_id}/cancel</code> 可取消（已完成分块与已发现片段保留，再次扫描复用已覆盖分块）；已有运行中扫描任务时返回 409。扫描只写活动索引，不写入视频库。`;
+    }
+    if ($("actDlInfo")) {
+      $("actDlInfo").innerHTML =
+        `任选起止时间段下载该通道的原始 MP4（H.265/HEVC，不转码）：单次最长 ${Math.round(lim.downloadMaxSec / 60)} 分钟（${esc(lim.downloadMaxSec)} 秒）且原始文件 ≤${esc(lim.downloadMaxMb)} MB，超过会禁用并提示（后端返回 400，不截断）；下载文件位于 <code>data/downloads/</code> 临时目录，完整下载后立即删除（TTL ${esc(lim.downloadTtlSec)} 秒兜底），不进入视频库、不新增 videos 记录、不占用 1GB 视频库配额；VPS 录像下载后立即删除并复核。流量只走 VPS 国标平台，不走乐橙。`;
+    }
+    if ($("actPlayerInfo") && state.act.playback.status === "idle" && !state.act.playerNotice && !state.act.playback.error) {
+      $("actPlayerInfo").innerHTML = playerIdleInfo();
+    }
+  }
+
+  function playerIdleInfo() {
+    const lim = actLimits();
+    return `播放临时文件位于 <code>data/playback/</code>，用完即删：关闭、切换片段、播放结束（ended）调用 <code>DELETE /api/activity/play/{playback_id}</code>；服务端 TTL ${esc(lim.playbackTtlSec)} 秒兜底清理。浏览器无法解码 H.265/HEVC（error.code=3/4）时给出中文提示，并提供 <code>/download</code> 下载原始 MP4 兜底；服务端不转码，播放文件不进入视频库。`;
   }
 
   async function loadConfig() {
@@ -262,46 +465,1256 @@
     state.config = config;
     const d = config.defaults || {};
     if (!state.initialized) {
-      $("optFps").value = d.frame_fps;
-      $("optConf").value = d.confidence_threshold;
-      $("optMaxFrames").value = d.max_frames;
-      const sizes = config.allowed_model_input_sizes || [640];
-      $("optInputSize").innerHTML = sizes
-        .map((size) => `<option value="${esc(size)}"${size === d.model_input_size ? " selected" : ""}>${esc(size)} × ${esc(size)}</option>`)
-        .join("");
-      $("analysisHint").textContent =
-        `默认按 ${d.frame_fps} fps 抽帧，最大 ${d.max_frames} 帧；本地 CPU 推理 YOLO11n ONNX，只保留 COCO person（人形）类别。` +
-        "官方模型的输入尺寸是动态的，可选 320 / 416 / 512 / 640（640 精度更高，320 更快）。" +
-        `分析成功后自动删除源视频（本地 data/videos 总量上限 ${d.video_storage_max_mb ?? 1024} MB），检测结果/缩略图/抽帧/标注图保留。`;
+      if ($("optFps")) $("optFps").value = d.frame_fps;
+      if ($("optConf")) $("optConf").value = d.confidence_threshold;
+      if ($("optMaxFrames")) $("optMaxFrames").value = d.max_frames;
+      if ($("optIou")) $("optIou").value = d.iou_threshold;
+      if ($("optInputSize")) {
+        const sizes = config.allowed_model_input_sizes || [640];
+        $("optInputSize").innerHTML = sizes
+          .map((size) => `<option value="${esc(size)}"${Number(size) === Number(d.model_input_size) ? " selected" : ""}>${esc(size)} × ${esc(size)}</option>`)
+          .join("");
+      }
       const gb = config.gb28181 || {};
-      $("gbDuration").value = String(gb.default_record_seconds ?? 30);
+      if ($("gbDuration")) $("gbDuration").value = String(gb.default_record_seconds ?? 30);
       state.initialized = true;
     }
     const roots = (config.import_allowed_roots || []).join("、");
-    $("importHint").textContent =
-      `允许的本地导入目录：${roots}。上传/导入会把文件复制到 data/videos；单文件上限 ${d.max_upload_mb} MB；` +
-      `本地源视频总量上限 ${d.video_storage_max_mb ?? 1024} MB，超限时自动删除最旧的已完成分析视频源文件。`;
+    if ($("importHint")) {
+      $("importHint").textContent =
+        `允许的本地导入目录：${roots}。上传/导入会把文件复制到 data/videos；单文件上限 ${d.max_upload_mb} MB；本地源视频总量上限 ${d.video_storage_max_mb ?? 1024} MB，超限时自动删除最旧的已完成分析视频源文件。`;
+    }
+    if ($("analysisHint")) {
+      $("analysisHint").textContent =
+        `默认按 ${d.frame_fps} fps 抽帧，最大 ${d.max_frames} 帧；本地 CPU 推理 YOLO11n ONNX，只保留 COCO person（人形）类别；模型输入尺寸可选 ${(config.allowed_model_input_sizes || [640]).join(" / ")}。分析成功后自动删除源视频（本地 data/videos 总量上限 ${d.video_storage_max_mb ?? 1024} MB），检测结果/缩略图/抽帧/标注图保留。`;
+    }
     renderGbStatus(config.gb28181 || {});
-    renderActivityConfig(config);
+    if (!state.act.customStart || !state.act.customEnd) initActivityRanges();
+    renderActivityConfig();
+  }
+
+  async function loadHealth() {
+    try {
+      state.health = await api("/api/health");
+      clearGlobalError();
+    } catch (err) {
+      state.health = null;
+      showGlobalError("健康检查失败：" + err.message);
+    }
+    renderTopStatus();
+    if (state.view === "overview") renderOverviewHealth();
   }
 
   async function loadStorage() {
     try {
-      const info = await api("/api/storage");
-      state.storage = info;
-      const el = $("storageUsage");
-      if (!el) return;
-      const used = fmtSize(info.used_bytes);
-      const limit = fmtSize(info.limit_bytes);
-      const percent = Number(info.usage_percent || 0).toFixed(1);
-      el.textContent =
-        `本地视频存储：${used} / ${limit}（上限 ${info.limit_mb ?? 1024} MB，${percent}%）` +
-        (info.over_limit ? " · 已超限" : "") +
-        "；分析完成后自动删除源视频";
-      el.style.color = info.over_limit ? "var(--err)" : "";
+      state.storage = await api("/api/storage");
     } catch (err) {
-      const el = $("storageUsage");
-      if (el) el.textContent = "本地视频存储：获取失败";
+      toast("加载存储占用失败：" + err.message, "err");
+    }
+    renderTopStatus();
+    if (state.view === "overview") renderOverviewStorage();
+  }
+
+  // ---------------- 概览 ----------------
+
+  function storageInfo() {
+    const s = state.storage || { used_bytes: 0, limit_bytes: 0, limit_mb: 1024, remaining_bytes: 0, usage_percent: 0, video_files: 0, over_limit: false };
+    const pct = s.limit_bytes ? Math.round((Number(s.used_bytes) / Number(s.limit_bytes)) * 1000) / 10 : 0;
+    return {
+      used: Number(s.used_bytes || 0), limit: Number(s.limit_bytes || 0), usedText: fmtSize(s.used_bytes),
+      limitText: fmtSize(s.limit_bytes), pct, remaining: Math.max(0, Number(s.limit_bytes || 0) - Number(s.used_bytes || 0)),
+      remainingText: fmtSize(Math.max(0, Number(s.remaining_bytes || 0))), over: Boolean(s.over_limit),
+      files: Number(s.video_files || 0), limitMb: s.limit_mb ?? 1024, loaded: Boolean(state.storage),
+    };
+  }
+
+  function storageCardHtml() {
+    const i = storageInfo();
+    if (!i.loaded) return `<div class="empty">正在读取存储占用…</div>`;
+    return `<div class="row-between"><div><div style="font-size:13px;font-weight:650">已用 ${esc(i.usedText)} / ${esc(i.limitText)}</div><div class="hint">上限 ${esc(i.limitMb)} MB · ${esc(i.pct)}%${i.over ? " · 已超限" : ""}</div></div><span class="pill ${i.over ? "err" : "ok"}">${i.over ? "已超限" : "正常"}</span></div>
+      <div class="storage-bar ${i.over ? "over" : ""}" style="margin-top:12px"><i style="width:${Math.min(100, i.pct)}%"></i></div>
+      <div class="storage-meta"><span>已用 ${esc(i.usedText)} · 剩余 ${esc(i.remainingText)} · 源视频文件 ${esc(i.files)} 个</span><span class="mono">${esc(i.pct)}% / 1 GB</span></div>
+      <div class="hint" style="margin-top:9px">策略：分析成功后立即删除本地源视频（保留检测结果、缩略图、抽帧与标注图）；总量超限时自动清理最旧已完成分析视频的源文件；待分析 / 分析中 / 分析失败的源视频不会被自动淘汰。</div>`;
+  }
+
+  function renderOverviewStorage() {
+    const box = $("overviewStorage");
+    if (!box) return;
+    box.innerHTML = storageCardHtml();
+  }
+
+  function renderOverviewHealth() {
+    const box = $("overviewHealth");
+    if (!box) return;
+    const h = state.health;
+    if (!h) {
+      box.innerHTML = `<div class="alert err">无法读取 /api/health，请检查本地服务是否运行。</div>`;
+      return;
+    }
+    const ff = h.ffmpeg || {};
+    const model = h.model || {};
+    const gb = h.gb28181 || {};
+    const st = h.storage || {};
+    const line = (label, value, ok) => `<div class="health-line"><span>${esc(label)}</span><b><span class="pill ${ok === true ? "ok" : ok === false ? "err" : "muted"}">${esc(value)}</span></b></div>`;
+    box.innerHTML = [
+      line("服务状态 / 版本", `${h.status || "-"} · v${h.version || "-"}`, h.status === "ok"),
+      line("数据库", h.database && h.database.ok ? "正常" : "异常", Boolean(h.database && h.database.ok)),
+      line("ffmpeg", ff.available ? (ff.version || "可用") : (ff.error || "不可用"), Boolean(ff.available)),
+      line("人形模型", model.exists ? `${model.name || "模型"} 已就绪` : (model.auto_download ? "首次分析时下载" : "模型缺失"), Boolean(model.exists)),
+      line("国标接口", gb.configured ? `已配置 · ${gb.base_url || ""}` : "未配置", Boolean(gb.configured)),
+      line("存储占用", `${fmtSize(st.used_bytes)} / ${fmtSize(st.limit_bytes)} · ${Number(st.usage_percent || 0).toFixed(1)}% · 文件 ${st.video_files ?? 0}`, !st.over_limit),
+    ].join("");
+  }
+
+  function analyzedList() {
+    return state.videos.filter((v) => v.latest_analysis && v.latest_analysis.status === "succeeded");
+  }
+
+  function renderOverview() {
+    const grid = $("overviewKpis");
+    if (!grid) return;
+    const analyzed = analyzedList();
+    const withPerson = analyzed.filter((v) => (v.latest_analysis.frames_with_person || 0) > 0);
+    const active = state.tasks.filter((t) => t.status === "queued" || t.status === "running");
+    const info = storageInfo();
+    const kpis = [
+      { label: "视频总数", val: state.videos.length, unit: "个", hint: `已分析 ${analyzed.length} · 待分析 ${state.videos.filter((v) => v.status === "imported").length} · 失败 ${state.videos.filter((v) => v.status === "failed").length}`, api: "GET /api/videos?limit=50&offset=0", svg: `<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10 9.5v5l4.5-2.5L10 9.5Z"/>` },
+      { label: "检出人形的视频", val: `${withPerson.length}`, unit: `/ ${analyzed.length} 已分析`, hint: `累计源视频保留 ${info.files} 个 · 结果与帧已留存`, api: "GET /api/videos · latest_analysis", svg: `<circle cx="12" cy="8" r="3.2"/><path d="M5 20c.6-4 3.2-6 7-6s6.4 2 7 6"/>` },
+      { label: "活跃任务", val: active.length, unit: "个", hint: active.length ? active.map((t) => statusLabel(t.status) + " " + (t.progress || 0) + "%").join(" · ") : "当前无排队或运行中任务", api: "GET /api/tasks?limit=50", svg: `<path d="M12 7v5l3.5 2"/><circle cx="12" cy="12" r="9"/>` },
+      { label: "本地视频存储", val: `${info.pct}%`, unit: `已用 ${info.usedText}`, hint: `上限 ${info.limitMb} MB · 剩余 ${info.remainingText} · ${info.files} 个源视频`, api: "GET /api/storage", svg: `<ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-13"/>` },
+    ];
+    grid.innerHTML = kpis.map((k) => `<div class="kpi"><div class="k-top"><span class="k-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">${k.svg}</svg></span>${esc(k.label)}</div><div class="k-val">${esc(k.val)}<small>${esc(k.unit)}</small></div><div class="k-hint">${esc(k.hint)}</div><code class="api">${esc(k.api)}</code></div>`).join("");
+    renderOverviewStorage();
+    renderOverviewHealth();
+    if ($("overviewTasks")) {
+      $("overviewTasks").innerHTML = state.tasks.slice(0, 5).map((t) => taskItemHtml(t)).join("") || `<div class="empty">暂无任务记录。</div>`;
+    }
+    if ($("overviewVideos")) {
+      const recent = state.videos.slice(0, 3);
+      $("overviewVideos").innerHTML = recent.map((v) => {
+        const st = videoStatusMeta(v);
+        const thumb = v.thumbnail_url
+          ? `<img src="${esc(v.thumbnail_url)}" alt="${esc(v.original_name)} 缩略图" loading="lazy">`
+          : `<div class="no-thumb">暂无缩略图</div>`;
+        return `<div class="mini-video" data-act="video-detail" data-id="${esc(v.id)}" role="button" tabindex="0">
+          <div class="mini-thumb">${thumb}</div>
+          <div class="mv-body"><div class="mv-name">${esc(v.original_name)}</div><div class="mv-meta">#${esc(v.id)} · ${esc(sourceLabel(v.source))} · ${esc(fmtDuration(v.duration_sec))} · ${esc(fmtShort(v.imported_at))}</div><span class="pill ${st.cls}">${esc(st.text)}</span></div>
+        </div>`;
+      }).join("") || `<div class="empty" style="grid-column:1/-1">暂无视频。请先在「导入检测」上传或导入视频。</div>`;
+    }
+  }
+
+  // ---------------- 任务展示 ----------------
+
+  function taskExtra(t) {
+    let extra = "";
+    const r = t.result || {};
+    if (t.type === "activity_scan") {
+      if (r.chunks_total !== undefined && r.chunks_total !== null) extra += ` · 分块 ${r.chunks_scanned ?? 0}/${r.chunks_total}（缓存复用 ${r.chunks_reused ?? 0}）`;
+      if (r.segments_found !== undefined && r.segments_found !== null) extra += ` · 片段 ${r.segments_found}`;
+      if (r.cancelled) extra += " · 已保留已完成分块";
+    } else if (t.type === "activity_playback") {
+      if (r.playback_id) extra += ` · playback_id ${r.playback_id}`;
+      if (r.transcoded === false) extra += " · 原始 H.265 不转码";
+      if (r.ttl_sec) extra += ` · TTL ${r.ttl_sec}s`;
+      if (r.vps_deleted) extra += " · VPS 录像已删除并复核";
+    } else if (t.type === "nvr_download") {
+      if (r.download_id) extra += ` · download_id ${r.download_id}`;
+      if (r.duration_sec) extra += ` · ${fmtDuration(r.duration_sec)}`;
+      if (r.size_bytes) extra += ` · ≈${fmtSize(r.size_bytes)}`;
+      if (r.transcoded === false) extra += " · 不转码 · 不进入视频库";
+    } else if (["gb28181_capture", "gb28181_import", "gb28181_history"].includes(t.type)) {
+      if (Array.isArray(r.videos) && r.videos.length) {
+        extra += " · 视频 " + r.videos.map((v) => "#" + v.video_id).join(" ");
+        const an = r.videos.filter((v) => v.analysis_id).length;
+        if (an) extra += ` · 已分析 ${an}`;
+      }
+      if (Array.isArray(r.errors) && r.errors.length) extra += ` · 失败 ${r.errors.length} 项`;
+    } else if (t.type === "analysis" && r.analysis_id) {
+      extra += ` · 分析 #${r.analysis_id}`;
+    }
+    return extra;
+  }
+
+  function taskItemHtml(t) {
+    const active = t.status === "running" || t.status === "queued";
+    const p = Math.max(0, Math.min(100, Number(t.progress || 0)));
+    return `<div class="task ${esc(t.status)}">
+      <div class="t-body">
+        <div class="t-top"><span class="t-title">${esc(taskTypeLabel(t.type))} <span class="t-meta">· ${esc(String(t.id || "").slice(0, 8))}${t.video_id ? ` · 视频 #${esc(t.video_id)}` : ""} · ${esc(fmtShort(t.finished_at || t.started_at || t.created_at))}</span></span><span class="pill ${statusClass(t.status)}">${esc(statusLabel(t.status))}${active ? " " + p + "%" : ""}</span></div>
+        ${active ? `<div class="progress"><i style="width:${p}%"></i></div>` : ""}
+        <div class="t-msg ${t.status === "failed" ? "err" : ""}">${esc(t.error || t.message || "")}${esc(taskExtra(t))}</div>
+      </div></div>`;
+  }
+
+  function renderTasks() {
+    const active = state.tasks.filter((t) => t.status === "queued" || t.status === "running");
+    if ($("activeTasksHint")) $("activeTasksHint").textContent = active.length ? `${active.length} 个进行中` : "暂无进行中任务";
+    if ($("activeTasks")) {
+      $("activeTasks").innerHTML = active.length ? active.map((t) => taskItemHtml(t)).join("") : `<div class="empty">当前没有排队或运行中的任务。</div>`;
+    }
+    if ($("taskTypeFilter")) $("taskTypeFilter").value = state.taskTypeFilter;
+    const hist = state.tasks.filter((t) => !state.taskTypeFilter || t.type === state.taskTypeFilter);
+    if ($("taskHistory")) {
+      $("taskHistory").innerHTML = hist.length ? hist.map((t) => taskItemHtml(t)).join("") : `<div class="empty">该类型下暂无历史任务。</div>`;
+    }
+    if ($("overviewTasks") && state.view === "overview") {
+      $("overviewTasks").innerHTML = state.tasks.slice(0, 5).map((t) => taskItemHtml(t)).join("") || `<div class="empty">暂无任务记录。</div>`;
+    }
+  }
+
+  // ---------------- 视频库 / 抽屉 / 重命名 / 删除 ----------------
+
+  function isAnalyzingVideo(v) {
+    const a = v && v.latest_analysis;
+    return Boolean(v && (v.status === "analyzing" || (a && (a.status === "running" || a.status === "queued"))));
+  }
+  function videoStatusMeta(v) {
+    const a = v && v.latest_analysis;
+    if (a && a.status === "succeeded") return { cls: "ok", text: "已分析" };
+    if (isAnalyzingVideo(v)) return { cls: "info", text: "分析中" };
+    if ((a && a.status === "failed") || v.status === "failed") return { cls: "err", text: "分析失败" };
+    if (v.status === "analyzed") return { cls: "ok", text: "已分析" };
+    return { cls: "warn", text: "待分析" };
+  }
+
+  function videoSummaryHtml(v) {
+    const a = v.latest_analysis;
+    if (!a) return `<span class="pill warn">尚未分析</span><span class="muted">源文件可用，可提交人形分析</span>`;
+    if (a.status === "failed") return `<span class="pill err">分析失败</span><span class="fail">${esc(a.error || "未知错误")}</span>`;
+    if (a.status === "running" || a.status === "queued") {
+      const task = state.tasks.find((t) => Number(t.video_id) === Number(v.id) && (t.status === "running" || t.status === "queued"));
+      const p = task ? task.progress || 0 : 0;
+      return `<span class="pill info">分析中 ${esc(p)}%</span><span class="muted">${esc((task && task.message) || "等待后台开始…")}</span>`;
+    }
+    return `<span>有人形 <strong>${esc(a.frames_with_person)}</strong> / ${esc(a.frames_total)} 帧</span><span>单帧最多 <strong>${esc(a.max_persons)}</strong> 人</span><span>检测框 <strong>${esc(a.total_detections)}</strong> 个</span><span>推理 <strong>${esc(fmtNum(a.avg_inference_ms, 1))}</strong> ms</span>`;
+  }
+
+  function libFiltered() {
+    const q = state.lib.search.trim().toLowerCase();
+    let list = state.videos.slice();
+    if (q) {
+      list = list.filter((v) => {
+        const ref = v.source_ref || {};
+        const hay = `${v.original_name} #${v.id} ${sourceLabel(v.source)} ${ref.channel_name || ""} ${ref.recording_id || ""} ${ref.import_path || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    if (state.lib.source) list = list.filter((v) => v.source === state.lib.source);
+    if (state.lib.status) {
+      list = list.filter((v) => {
+        if (state.lib.status === "analyzed") return (v.latest_analysis && v.latest_analysis.status === "succeeded") || v.status === "analyzed";
+        if (state.lib.status === "analyzing") return isAnalyzingVideo(v);
+        return v.status === state.lib.status;
+      });
+    }
+    const sort = state.lib.sort;
+    list.sort((a, b) => {
+      if (sort === "oldest") return Date.parse(a.imported_at) - Date.parse(b.imported_at);
+      if (sort === "name") return String(a.original_name).localeCompare(String(b.original_name), "zh-Hans-CN");
+      if (sort === "persons") {
+        const av = (a.latest_analysis && a.latest_analysis.frames_with_person) || 0;
+        const bv = (b.latest_analysis && b.latest_analysis.frames_with_person) || 0;
+        return bv - av || Date.parse(b.imported_at) - Date.parse(a.imported_at);
+      }
+      return Date.parse(b.imported_at) - Date.parse(a.imported_at) || Number(b.id) - Number(a.id);
+    });
+    return list;
+  }
+
+  function positionCardMenu() {
+    const card = document.querySelector(".vcard.menu-open");
+    if (!card) return;
+    const menu = card.querySelector(".menu");
+    const wrap = card.querySelector(".menu-wrap");
+    if (!menu || !wrap) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const margin = 8;
+    menu.style.position = "fixed";
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    menu.style.right = "auto";
+    menu.style.bottom = "auto";
+    const mr = menu.getBoundingClientRect();
+    const tr = wrap.getBoundingClientRect();
+    let left = tr.right - mr.width;
+    if (left < margin) left = tr.left;
+    if (left + mr.width > vw - margin) left = vw - margin - mr.width;
+    if (left < margin) left = margin;
+    let top = tr.top - mr.height - 6;
+    if (top < margin) {
+      const below = tr.bottom + 6;
+      if (below + mr.height <= vh - margin) top = below;
+      else {
+        const aboveSpace = tr.top - margin;
+        const belowSpace = vh - tr.bottom - margin;
+        if (aboveSpace >= belowSpace) top = tr.top - 6 - mr.height;
+        else top = tr.bottom + 6;
+      }
+    }
+    if (top + mr.height > vh - margin) top = vh - margin - mr.height;
+    if (top < margin) top = margin;
+    menu.style.left = Math.round(left) + "px";
+    menu.style.top = Math.round(top) + "px";
+  }
+
+  function menuHtmlForVideo(v) {
+    const a = v.latest_analysis;
+    const analyzed = Boolean(a && a.status === "succeeded");
+    const running = isAnalyzingVideo(v);
+    const canAnalyze = Boolean(v.file_available) && !running;
+    const analyzeLabel = analyzed ? "重新分析" : v.status === "failed" ? "重试分析" : "开始分析";
+    const disabled = (flag) => (flag ? " disabled" : "");
+    const title = (flag, text) => (flag ? ` title="${esc(text)}"` : "");
+    const items = [];
+    if (analyzed) items.push(`<button type="button" data-act="open-results" data-id="${esc(v.id)}"><span>查看结果</span><code class="api">GET .../results</code></button>`);
+    items.push(`<button type="button" data-act="analyze" data-id="${esc(v.id)}"${disabled(!canAnalyze)}${title(!canAnalyze, !v.file_available ? "源视频已删除（分析完成或超限淘汰），无法重新分析，请重新导入" : "分析进行中")}><span>${esc(analyzeLabel)}</span><code class="api">POST .../analyze</code></button>`);
+    items.push(`<button type="button" data-act="export-card" data-id="${esc(v.id)}" data-format="csv"${disabled(!analyzed)}><span>导出 CSV（整次分析）</span><code class="api">GET .../export</code></button>`);
+    items.push(`<button type="button" data-act="export-card" data-id="${esc(v.id)}" data-format="json"${disabled(!analyzed)}><span>导出 JSON（整次分析）</span><code class="api">GET .../export</code></button>`);
+    if (v.file_available) items.push(`<button type="button" data-act="open-source" data-id="${esc(v.id)}"><span>打开源文件</span><code class="api">GET /media/...</code></button>`);
+    else items.push(`<button type="button" disabled><span>源文件已删除（file_available=false）</span></button>`);
+    items.push(`<button type="button" data-act="copy-id" data-id="${esc(v.id)}"><span>复制视频 ID</span><code class="api">本地操作</code></button>`);
+    items.push(`<div class="sep"></div>`);
+    items.push(`<button type="button" data-act="rename-video" data-id="${esc(v.id)}"><span>重命名视频</span><code class="api">PATCH /api/videos/{id}</code></button>`);
+    items.push(`<button type="button" data-act="delete-video" data-id="${esc(v.id)}"${disabled(running)}${title(running, "视频正在分析中，请等待任务结束后再删除")}><span>删除视频</span><code class="api">DELETE /api/videos/{id}</code></button>`);
+    items.push(`<div class="menu-note">重命名仅改展示名称 original_name，不移动磁盘文件；删除会移除源文件（仍在时）、缩略图、抽帧/标注图、检测结果与任务记录，不可恢复${running ? "；分析中不可删除（409）" : ""}。<button class="btn btn-sm btn-ghost" type="button" data-act="api-boundary">接口边界</button></div>`);
+    return `<div class="menu" role="menu">${items.join("")}</div>`;
+  }
+
+  function renderLibrary() {
+    const grid = $("libraryGrid");
+    if (!grid) return;
+    const list = libFiltered();
+    if ($("libraryCount")) {
+      $("libraryCount").textContent = `${list.length === state.videos.length ? `共 ${state.videos.length} 个视频` : `显示 ${list.length} / ${state.videos.length} 个视频`} · 已分析 ${analyzedList().length} 个`;
+    }
+    const setVal = (id, val) => { const el = $(id); if (el && document.activeElement !== el) el.value = val; };
+    setVal("libSearch", state.lib.search);
+    setVal("libSource", state.lib.source);
+    setVal("libStatus", state.lib.status);
+    setVal("libSort", state.lib.sort);
+    if (!list.length) {
+      grid.innerHTML = `<div class="empty" style="grid-column:1/-1">${state.videos.length ? "没有符合筛选条件的视频，可调整搜索词或筛选条件。" : "还没有视频。请在「导入检测」上传文件、从允许的本地目录导入，或通过国标录制/NVR 拉取后开始分析。"}</div>`;
+      return;
+    }
+    grid.innerHTML = list.map((v) => {
+      const st = videoStatusMeta(v);
+      const a = v.latest_analysis;
+      const analyzed = Boolean(a && a.status === "succeeded");
+      const running = isAnalyzingVideo(v);
+      const canAnalyze = Boolean(v.file_available) && !running;
+      const analyzeLabel = analyzed ? "重新分析" : v.status === "failed" ? "重试分析" : "开始分析";
+      const analyzeBtn = `<button class="btn btn-sm ${analyzed ? "" : "btn-primary"}" type="button" data-act="analyze" data-id="${esc(v.id)}"${canAnalyze ? "" : " disabled"} title="${esc(!v.file_available ? "源视频已删除（分析完成或超限淘汰），无法重新分析，请重新导入" : running ? "分析进行中" : `POST /api/videos/${v.id}/analyze`)}">${esc(analyzeLabel)}</button>`;
+      const primary = analyzed
+        ? `<button class="btn btn-primary btn-sm" type="button" data-act="open-results" data-id="${esc(v.id)}">查看结果</button>`
+        : running
+          ? `<button class="btn btn-primary btn-sm" type="button" data-go="tasks">查看进度</button>`
+          : `<button class="btn btn-primary btn-sm" type="button" data-act="analyze" data-id="${esc(v.id)}"${canAnalyze ? "" : " disabled"} title="${esc(!v.file_available ? "源视频已删除，无法分析" : "POST /api/videos/" + v.id + "/analyze")}">${esc(analyzeLabel)}</button>`;
+      const thumb = v.thumbnail_url
+        ? `<img src="${esc(v.thumbnail_url)}" alt="${esc(v.original_name)} 缩略图" loading="lazy">`
+        : `<div class="no-thumb">暂无缩略图</div>`;
+      const ref = v.source_ref || {};
+      const ch = ref.channel_name ? `<span>${esc(ref.channel_name)}</span>` : "";
+      const menuOpen = Number(state.lib.menuOpenId) === Number(v.id);
+      const menuHtml = menuOpen ? menuHtmlForVideo(v) : "";
+      const vapi = `<code class="api">GET /api/videos/${esc(v.id)}/results</code><code class="api">POST /api/videos/${esc(v.id)}/analyze</code><code class="api">PATCH /api/videos/${esc(v.id)}</code><code class="api">DELETE /api/videos/${esc(v.id)}</code>`;
+      return `<article class="vcard ${menuOpen ? "menu-open" : ""}" data-video-id="${esc(v.id)}">
+        <div class="vthumb" data-act="video-detail" data-id="${esc(v.id)}" role="button" tabindex="0" title="点击封面打开右侧视频详情抽屉">
+          ${thumb}
+          <span class="src">${esc(sourceLabel(v.source))}</span>
+          <span class="state"><span class="pill ${st.cls}">${esc(st.text)}</span></span>
+          <span class="dur">${esc(fmtDuration(v.duration_sec))}</span>
+          <span class="view-hint">点击封面打开详情抽屉</span>
+        </div>
+        <div class="vbody">
+          <div class="vtitle"><div><div class="name" title="${esc(v.original_name)}">${esc(v.original_name)}</div><div class="vid mono">#${esc(v.id)} · ${esc(fmtShort(v.imported_at))} · ${esc(analyzed ? `分析 #${a.id}` : "未完成分析")}</div></div></div>
+          <div class="vmeta"><span>${esc(v.width)}×${esc(v.height)}</span><span>${esc(fmtSize(v.size_bytes))}</span><span>${v.file_available ? "源文件保留中" : "源视频已删除"}</span>${ch}</div>
+          <div class="vsummary">${videoSummaryHtml(v)}</div>
+          <div class="vactions">
+            ${primary}
+            <button class="btn btn-sm" type="button" data-act="video-detail" data-id="${esc(v.id)}" title="在右侧抽屉查看视频详情与操作">详情</button>
+            ${analyzed ? analyzeBtn : ""}
+            ${analyzed ? `<button class="btn btn-sm" type="button" data-act="export-card" data-id="${esc(v.id)}" data-format="csv">导出 CSV</button>` : ""}
+            <span class="menu-wrap">
+              <button class="btn btn-sm btn-ghost" type="button" data-act="card-menu" data-id="${esc(v.id)}" aria-expanded="${menuOpen}" aria-haspopup="menu" title="更多管理操作">⋯</button>
+              ${menuHtml}
+            </span>
+          </div>
+          <div class="vapi">${vapi}</div>
+        </div>
+      </article>`;
+    }).join("");
+    positionCardMenu();
+  }
+
+  function findVideo(id) {
+    return state.videos.find((v) => Number(v.id) === Number(id)) || null;
+  }
+
+  function openSource(id) {
+    const v = findVideo(id);
+    if (!v) return;
+    if (!v.file_available || !v.file_url) {
+      toast("源文件已删除（file_available=false），无法打开；检测结果与缩略图仍保留", "err");
+      return;
+    }
+    window.open(v.file_url, "_blank", "noopener");
+  }
+
+  function exportCard(format, id) {
+    const v = findVideo(id);
+    if (!v) return;
+    const a = v.latest_analysis;
+    if (!a || a.status !== "succeeded") {
+      toast("该视频尚未完成分析，无法导出", "err");
+      return;
+    }
+    const url = `/api/videos/${encodeURIComponent(v.id)}/export?format=${encodeURIComponent(format)}&analysis_id=${encodeURIComponent(a.id)}`;
+    window.location.href = url;
+    toast(`已触发导出 #${v.id} 的整次分析结果（${format.toUpperCase()}）`, "ok");
+  }
+
+  function copyVideoId(id) {
+    const text = String(id);
+    const done = () => toast(`已复制视频 ID：#${text}`, "ok");
+    const fallback = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "readonly");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+        done();
+      } catch (err) {
+        toast(`复制失败，请手动复制视频 ID：#${text}`, "err");
+      }
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(done).catch(fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function videoDrawerHtml(v) {
+    const st = videoStatusMeta(v);
+    const a = v.latest_analysis;
+    const analyzed = Boolean(a && a.status === "succeeded");
+    const running = isAnalyzingVideo(v);
+    const canAnalyze = Boolean(v.file_available) && !running;
+    const analyzeLabel = analyzed ? "重新分析" : v.status === "failed" ? "重试分析" : "开始分析";
+    const ref = v.source_ref || {};
+    let analysisHtml = "";
+    if (!a) analysisHtml = `<div class="alert info">尚未提交分析。源文件${v.file_available ? "保留中（file_available=true），可点击「" + esc(analyzeLabel) + "」提交人形分析任务" : "已删除（file_available=false）"}。</div>`;
+    else if (a.status === "failed") analysisHtml = `<div class="alert err"><strong>分析失败：</strong>${esc(a.error || "未知错误")}${v.file_available ? "；源视频已保留，可重试分析。" : "。"}</div>`;
+    else if (a.status === "running" || a.status === "queued") analysisHtml = `<div class="alert info"><strong>分析中（${esc(a.status)}）：</strong>任务 ${esc(a.task_id || "-")}，可在「任务」页查看进度（GET /api/tasks/{task_id}）。</div>`;
+    else analysisHtml = `<div class="alert ok"><strong>分析 #${esc(a.id)} 已完成（${esc(a.model_name || "-")}）：</strong>抽帧 ${esc(a.frames_total)} 帧，有人形 ${esc(a.frames_with_person)} 帧（${a.frames_total ? Math.round((Number(a.frames_with_person) / Number(a.frames_total)) * 100) : 0}%），检测框 ${esc(a.total_detections)} 个，单帧最多 ${esc(a.max_persons)} 人；首次出现 ${a.first_seen_sec === null || a.first_seen_sec === undefined ? "-" : esc(fmtClock(a.first_seen_sec))}，末次出现 ${a.last_seen_sec === null || a.last_seen_sec === undefined ? "-" : esc(fmtClock(a.last_seen_sec))}。</div>`;
+    const refText = ref.recording_id || ref.import_path
+      ? `<div class="hint">来源引用：<span class="mono">${esc(ref.recording_id || ref.import_path || "")}</span>${ref.fetch_start ? ` · 拉取时段 ${esc(fmtIso(ref.fetch_start))} ~ ${esc(fmtIso(ref.fetch_end || ref.fetch_start))}` : ""}${ref.channel_name ? ` · 通道 ${esc(ref.channel_name)}` : ""}</div>`
+      : "";
+    const thumb = v.thumbnail_url ? `<img src="${esc(v.thumbnail_url)}" alt="${esc(v.original_name)} 缩略图">` : `<div class="no-thumb">暂无缩略图</div>`;
+    return `<div class="drawer-head"><div><h3>${esc(v.original_name)}</h3><div class="hint">视频 #${esc(v.id)} · ${esc(sourceLabel(v.source))} · <span class="pill ${st.cls}">${esc(st.text)}</span></div></div><button class="btn btn-ghost btn-icon" type="button" id="drawerCloseBtn" data-act="close-drawer" aria-label="关闭抽屉">✕</button></div>
+      <div class="drawer-body">
+        <div class="drawer-media">${thumb}</div>
+        <div class="vd-meta">
+          <div class="vd-cell"><div class="k">视频 ID</div><div class="v mono">#${esc(v.id)}</div></div>
+          <div class="vd-cell"><div class="k">来源</div><div class="v">${esc(sourceLabel(v.source))}${ref.channel_name ? ` · ${esc(ref.channel_name)}` : ""}</div></div>
+          <div class="vd-cell"><div class="k">时长 / 分辨率 / 大小</div><div class="v">${esc(fmtDuration(v.duration_sec))} · ${esc(v.width)}×${esc(v.height)} · ${esc(fmtSize(v.size_bytes))}</div></div>
+          <div class="vd-cell"><div class="k">导入时间</div><div class="v">${esc(fmtIso(v.imported_at))}</div></div>
+          <div class="vd-cell"><div class="k">本地源文件</div><div class="v">${v.file_available ? "保留中（file_available=true）" : `已删除（用完即删：${esc(v.file_deleted_reason || "analysis_completed")}）`}</div></div>
+          <div class="vd-cell"><div class="k">最近分析</div><div class="v">${a ? `#${esc(a.id)} · ${esc(statusLabel(a.status))}` : "无"}</div></div>
+        </div>
+        ${refText}
+        ${analysisHtml}
+        <div class="card" style="padding:11px 12px">
+          <div class="card-head" style="margin-bottom:7px"><h3 style="font-size:13.5px">视频管理操作</h3><button class="btn btn-sm btn-ghost" type="button" data-act="api-boundary">接口边界</button></div>
+          <div class="row">
+            ${analyzed ? `<button class="btn btn-primary btn-sm" type="button" data-act="open-results" data-id="${esc(v.id)}">查看结果</button>` : ""}
+            ${running ? `<button class="btn btn-sm" type="button" data-go="tasks">查看任务进度</button>` : ""}
+            <button class="btn btn-sm ${analyzed ? "" : "btn-primary"}" type="button" data-act="analyze" data-id="${esc(v.id)}"${canAnalyze ? "" : " disabled"} title="${esc(!v.file_available ? "源视频已删除（分析成功后自动删除），无法重新分析；请重新导入" : running ? "分析进行中" : "POST /api/videos/" + v.id + "/analyze")}">${esc(analyzeLabel)}</button>
+            ${analyzed ? `<button class="btn btn-sm" type="button" data-act="export-card" data-id="${esc(v.id)}" data-format="csv">导出 CSV</button><button class="btn btn-sm" type="button" data-act="export-card" data-id="${esc(v.id)}" data-format="json">导出 JSON</button>` : ""}
+            ${v.file_available ? `<button class="btn btn-sm" type="button" data-act="open-source" data-id="${esc(v.id)}">打开源文件</button>` : `<button class="btn btn-sm" type="button" disabled title="file_available=false">源文件已删除</button>`}
+            <button class="btn btn-sm btn-ghost" type="button" data-act="copy-id" data-id="${esc(v.id)}">复制 ID</button>
+            <button class="btn btn-sm" type="button" data-act="rename-video" data-id="${esc(v.id)}">重命名</button>
+            <button class="btn btn-sm btn-danger" type="button" data-act="delete-video" data-id="${esc(v.id)}"${running ? " disabled" : ""} title="${running ? "视频正在分析中，请等待任务结束后再删除" : "DELETE /api/videos/" + v.id}">删除</button>
+          </div>
+          <div class="hint" style="margin-top:8px">重命名调用 <code class="mono">PATCH /api/videos/{id}</code>（body: <code class="mono">{name}</code>）：只改展示名称 original_name，不移动磁盘文件、不改路径/哈希/分析结果。删除调用 <code class="mono">DELETE /api/videos/{id}</code>：移除源文件（仍在时）、缩略图、抽帧/标注图、检测结果与任务记录，不可恢复；分析中返回 409。导出为整次分析，不受结果页筛选影响。</div>
+        </div>
+        <div class="api-strip"><code class="api">GET /api/videos/${esc(v.id)}</code><code class="api">GET /api/videos/${esc(v.id)}/results</code><code class="api">POST /api/videos/${esc(v.id)}/analyze</code><code class="api">GET /api/videos/${esc(v.id)}/export</code>${v.file_available ? `<code class="api">GET /media/...</code>` : ""}<code class="api">PATCH /api/videos/${esc(v.id)}</code><code class="api">DELETE /api/videos/${esc(v.id)}</code></div>
+      </div>`;
+  }
+
+  function renderVideoDrawer() {
+    if (state.lib.drawerVideoId === null) return;
+    const v = findVideo(state.lib.drawerVideoId);
+    if (!v) { closeDrawer(); return; }
+    const drawer = $("frameDrawer");
+    if (!drawer) return;
+    drawer.innerHTML = videoDrawerHtml(v);
+    showDrawer();
+  }
+
+  function openVideoDrawer(id) {
+    const v = findVideo(id);
+    if (!v) return;
+    state.lib.menuOpenId = null;
+    state.result.drawerFrameIndex = null;
+    state.lib.drawerVideoId = Number(id);
+    if ($("frameDrawer") && $("frameDrawer").classList.contains("hidden")) {
+      state.drawerLastFocus = document.activeElement;
+    }
+    renderVideoDrawer();
+    const btn = $("drawerCloseBtn");
+    if (btn && typeof btn.focus === "function") { try { btn.focus(); } catch (err) { /* ignore */ } }
+  }
+
+  function openRenameVideo(videoId) {
+    const v = findVideo(videoId);
+    if (!v) return;
+    const id = Number(videoId);
+    const oldName = v.original_name;
+    openModal({
+      title: `重命名视频 #${id}`,
+      body: `<label class="field"><span class="lbl">新名称（1–120 字符，去除首尾空白后非空，禁止控制字符）</span><input id="renameInput" type="text" maxlength="120" value="${esc(oldName)}" autocomplete="off"></label>
+        <p class="hint" style="margin-top:8px">当前名称：<strong>${esc(oldName)}</strong>。重命名只更新展示名称 <code class="mono">original_name</code>，不移动/重命名磁盘文件，不改变源文件路径/哈希、分析结果与存储占用。</p>`,
+      api: `PATCH /api/videos/${id}（body: {name}）`,
+      confirmText: "保存名称",
+      focusSelector: "#renameInput",
+      selectText: true,
+      onConfirm: async () => {
+        const input = $("renameInput");
+        const raw = input ? input.value : "";
+        if (/[\x00-\x1f\x7f]/.test(raw)) throw new Error("视频名称不能包含控制字符");
+        const name = raw.trim();
+        if (!name) throw new Error("视频名称不能为空");
+        if (name.length > 120) throw new Error("视频名称长度不能超过 120 个字符");
+        const data = await api(`/api/videos/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        const updated = (data && data.video) || {};
+        closeModal();
+        const local = findVideo(id);
+        if (local) local.original_name = updated.original_name || name;
+        toast(`已重命名视频 #${id}：「${oldName}」→「${updated.original_name || name}」`, "ok");
+        await loadVideos();
+        if (state.result.data && Number(state.result.data.video && state.result.data.video.id) === id) {
+          state.result.data.video.original_name = updated.original_name || name;
+          renderResults();
+        }
+        if (!$("frameDrawer").classList.contains("hidden")) renderDrawer();
+      },
+    });
+  }
+
+  function openDeleteVideo(videoId) {
+    const v = findVideo(videoId);
+    if (!v) return;
+    const id = Number(videoId);
+    const a = v.latest_analysis;
+    const running = isAnalyzingVideo(v);
+    const name = v.original_name;
+    const sourceState = v.file_available
+      ? `保留中（file_available=true，将删除源文件）`
+      : `已删除（file_available=false；仍将清理缩略图/抽帧/标注图/检测结果）`;
+    const kv = [
+      ["视频 ID", `#${esc(id)}`],
+      ["名称", esc(name)],
+      ["来源 / 状态", `${esc(sourceLabel(v.source))} · ${esc(videoStatusMeta(v).text)}`],
+      ["源文件状态", esc(sourceState)],
+      ["占用空间", `${esc(fmtSize(v.size_bytes))}（${esc(v.size_bytes)} 字节）`],
+      ["最近分析", a ? `#${esc(a.id)} · ${esc(statusLabel(a.status))} · 抽帧 ${esc(a.frames_total)} 帧` : "无"],
+    ];
+    openModal({
+      title: `删除视频 #${id}`,
+      danger: true,
+      confirmText: "确认删除（不可恢复）",
+      confirmDisabled: running,
+      body: `<div class="alert err"><strong>危险操作 · 不可恢复：</strong>将删除该视频的源文件（若仍在）、缩略图、抽帧图、标注图、全部检测结果与相关任务记录。${running ? "<br><strong>该视频正在分析中，请等待任务结束后再删除（后端返回 409）。</strong>" : ""}</div>
+        <p class="hint" style="margin-top:8px">只删除属于该视频的文件与记录，不影响其它视频与数据。取消 / Esc / 点击遮罩不会发送删除请求。</p>`,
+      kv,
+      api: `DELETE /api/videos/${id}`,
+      onConfirm: async () => {
+        try {
+          await api(`/api/videos/${encodeURIComponent(id)}`, { method: "DELETE" });
+        } catch (err) {
+          toast(`删除视频失败：${err.message}`, "err");
+          throw err;
+        }
+        closeModal();
+        if (Number(state.lib.drawerVideoId) === id) closeDrawer();
+        if (Number(state.result.videoId) === id) {
+          state.result.videoId = null;
+          state.result.data = null;
+          state.result.drawerFrameIndex = null;
+          state.result.autoSelected = false;
+        }
+        state.videos = state.videos.filter((x) => Number(x.id) !== id);
+        state.videosSignature = "";
+        renderLibrary();
+        renderOverview();
+        toast(`已删除视频 #${id}「${name}」及其媒体文件、检测结果与任务记录`, "ok");
+        await Promise.all([loadVideos(), loadStorage(), loadTasks(), loadHealth()]);
+        renderTopStatus();
+        if (state.view === "results") renderResults();
+        if (state.view === "overview") renderOverview();
+        if (state.view === "library") renderLibrary();
+      },
+    });
+  }
+
+  function openApiBoundary() {
+    openModal({
+      title: "接口边界与能力说明",
+      wide: true,
+      hideCancel: true,
+      confirmText: "知道了",
+      body: `<p><strong>当前后端真实接口：</strong></p>
+        <p><strong>视频管理：</strong>查看结果 <code class="mono">GET /api/videos/{id}/results</code>；开始/重新分析 <code class="mono">POST /api/videos/{id}/analyze</code>（仅 <code class="mono">file_available=true</code> 且不在分析中；分析成功后源视频已删除，不能重新分析）；导出 CSV/JSON <code class="mono">GET /api/videos/{id}/export</code>（整次分析，可选 <code class="mono">only_with_person</code>，不受前端置信度/时间筛选影响）；打开源文件 <code class="mono">GET /media/{rel_path}</code>（仅源文件未删除时）；复制视频 ID；查看任务进度 <code class="mono">GET /api/tasks/{task_id}</code>。</p>
+        <div class="alert ok" style="margin-top:10px"><strong>重命名视频：</strong><code class="mono">PATCH /api/videos/{video_id}</code>，请求 JSON <code class="mono">{"name": "新名称"}</code>；校验 1–120 字符、trim 后非空、拒绝控制字符；404 视频不存在 / 400 校验失败；只改展示名称 <code class="mono">original_name</code>，不移动/重命名磁盘文件、不改源文件路径/哈希/分析结果/存储占用；返回更新后的视频对象 <code class="mono">{"video": {...}}</code>。</div>
+        <div class="alert" style="margin-top:8px"><strong>删除视频：</strong><code class="mono">DELETE /api/videos/{video_id}</code>；删除该视频源文件（若仍在）、缩略图、抽帧图、标注图及 DB 中视频/分析/帧/检测/任务记录；同步维护 <code class="mono">GET /api/storage</code> 统计；<code class="mono">file_available=false</code> 也可删除；路径越界/不属于该视频的文件不会被删除；该视频有进行中任务或分析中返回 <code class="mono">409</code> 中文错误（等待任务结束后重试）；404 视频不存在；返回 200 JSON 含 <code class="mono">deleted_files / records / storage</code>，前端随后刷新列表与存储。操作不可恢复。</div>
+        <div class="alert info" style="margin-top:8px"><strong>检测结果：</strong><code class="mono">GET /api/videos/{id}/results</code> 一次返回全部帧，仅支持 <code class="mono">analysis_id</code> 与 <code class="mono">only_with_person</code>；最低置信度、时间范围、排序、分页均为前端计算。</div>`,
+    });
+  }
+
+  // ---------------- 视频加载 / 分析 / 导入 ----------------
+
+  function analysisOptions() {
+    const fps = Number($("optFps").value);
+    const conf = Number($("optConf").value);
+    const maxFrames = Number($("optMaxFrames").value);
+    const inputSize = Number($("optInputSize").value);
+    const iouRaw = $("optIou") ? $("optIou").value : "";
+    if (!Number.isFinite(fps) || fps < 0.05 || fps > 10) throw new Error("抽帧帧率必须在 0.05 到 10 之间");
+    if (!Number.isFinite(conf) || conf <= 0 || conf > 1) throw new Error("置信度阈值必须在 0 到 1 之间");
+    if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > 10000) throw new Error("最大帧数必须是 1 到 10000 之间的整数");
+    if (!Number.isFinite(inputSize) || inputSize <= 0) throw new Error("模型输入尺寸无效");
+    const opts = { frame_fps: fps, confidence_threshold: conf, max_frames: maxFrames, input_size: inputSize };
+    if (iouRaw !== "") {
+      const iou = Number(iouRaw);
+      if (!Number.isFinite(iou) || iou <= 0 || iou > 1) throw new Error("IoU 阈值必须在 0 到 1 之间");
+      opts.iou_threshold = iou;
+    }
+    return opts;
+  }
+
+  async function loadVideos() {
+    if (state.videosLoading) return;
+    state.videosLoading = true;
+    try {
+      const data = await api("/api/videos?limit=100&offset=0");
+      const items = data.items || [];
+      state.videos = items;
+      const signature = JSON.stringify(items);
+      if (signature !== state.videosSignature) {
+        state.videosSignature = signature;
+        renderLibrary();
+        if (state.view === "overview") renderOverview();
+        await loadStorage();
+      }
+      renderTopStatus();
+      syncResultsWithVideos();
+      if ($("frameDrawer") && !$("frameDrawer").classList.contains("hidden")) renderDrawer();
+    } catch (err) {
+      toast("加载视频列表失败：" + err.message, "err");
+    } finally {
+      state.videosLoading = false;
+    }
+  }
+
+  function syncResultsWithVideos() {
+    const analyzed = analyzedList();
+    if (state.result.videoId !== null) {
+      const current = findVideo(state.result.videoId);
+      if (!current || !current.latest_analysis || current.latest_analysis.status !== "succeeded") {
+        state.result.videoId = null;
+        state.result.data = null;
+        state.result.drawerFrameIndex = null;
+        state.result.retryKey = "";
+        state.result.autoSelected = false;
+      } else {
+        const a = current.latest_analysis;
+        const cur = state.result.data;
+        const curA = cur && cur.analysis;
+        const mismatch = !curA || Number(curA.id) !== Number(a.id) || curA.status !== a.status ||
+          (cur.video && cur.video.original_name !== current.original_name);
+        if (mismatch) {
+          const key = `${current.id}:${a.id}:${a.status}:${current.original_name}`;
+          if (key !== state.result.retryKey && !state.result.loadingKey) {
+            state.result.retryKey = key;
+            loadResults(current.id);
+          }
+        }
+      }
+    }
+    if (state.result.videoId === null && !state.result.autoSelected) {
+      state.result.autoSelected = true;
+      if (analyzed.length) loadResults(analyzed[0].id);
+      else if (state.view === "results") renderResults();
+    }
+  }
+
+  async function analyzeVideo(videoId) {
+    const v = findVideo(videoId);
+    if (!v) return;
+    if (isAnalyzingVideo(v)) { toast("视频正在分析中，请稍候", "err"); return; }
+    if (!v.file_available) {
+      toast("源视频已删除（分析完成后自动清理或超过存储上限已淘汰），无法重新分析；请重新导入视频", "err");
+      return;
+    }
+    let options;
+    try { options = analysisOptions(); } catch (err) { toast(err.message, "err"); return; }
+    try {
+      const data = await api(`/api/videos/${encodeURIComponent(videoId)}/analyze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options),
+      });
+      toast("分析任务已提交", "ok");
+      loadTasks();
+      watchTask(data.task_id, `视频 #${videoId} 人形分析`, (task) => {
+        loadVideos();
+        loadTasks();
+        if (task.status === "succeeded") {
+          toast("分析完成，已加载检测结果", "ok");
+          loadResults(videoId);
+        } else {
+          toast("分析失败：" + (task.error || task.message || "未知错误"), "err");
+        }
+      });
+    } catch (err) {
+      toast("提交分析失败：" + err.message, "err");
+    }
+  }
+
+  async function handleUpload(event) {
+    event.preventDefault();
+    const fileInput = $("uploadFile");
+    if (!fileInput || !fileInput.files || !fileInput.files.length) {
+      toast("请先选择视频文件", "err");
+      return;
+    }
+    const button = $("uploadBtn");
+    if (button) button.disabled = true;
+    try {
+      const form = new FormData();
+      form.append("file", fileInput.files[0]);
+      form.append("auto_analyze", $("uploadAuto") && $("uploadAuto").checked ? "true" : "false");
+      const data = await api("/api/videos/upload", { method: "POST", body: form });
+      fileInput.value = "";
+      toast(`已导入：${data.video.original_name}（${fmtDuration(data.video.duration_sec)}，${data.video.width}×${data.video.height}）`, "ok");
+      loadVideos();
+      loadTasks();
+      loadHealth();
+      if (data.task) {
+        watchTask(data.task.id, `导入后分析：${data.video.original_name}`, (task) => {
+          loadVideos();
+          loadTasks();
+          if (task.status === "succeeded") {
+            toast("后台分析完成", "ok");
+            loadResults(data.video.id);
+          } else {
+            toast("后台分析失败：" + (task.error || task.message || "未知错误"), "err");
+          }
+        });
+      }
+    } catch (err) {
+      toast("上传导入失败：" + err.message, "err");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function handleLocalImport(event) {
+    event.preventDefault();
+    const input = $("localPath");
+    const path = input ? input.value.trim() : "";
+    if (!path) { toast("请输入允许目录内的本地路径", "err"); return; }
+    const button = event.submitter || (event.target && event.target.querySelector("button[type=submit]"));
+    if (button) button.disabled = true;
+    try {
+      const data = await api("/api/videos/import-local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, auto_analyze: $("localAuto") && $("localAuto").checked }),
+      });
+      if (input) input.value = "";
+      toast(`已导入本地视频：${data.video.original_name}`, "ok");
+      loadVideos();
+      loadTasks();
+      loadHealth();
+      if (data.task) {
+        watchTask(data.task.id, `导入后分析：${data.video.original_name}`, (task) => {
+          loadVideos();
+          loadTasks();
+          if (task.status === "succeeded") {
+            toast("后台分析完成", "ok");
+            loadResults(data.video.id);
+          } else {
+            toast("后台分析失败：" + (task.error || task.message || "未知错误"), "err");
+          }
+        });
+      }
+    } catch (err) {
+      toast("本地导入失败：" + err.message, "err");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  // ---------------- 检测结果 ----------------
+
+  async function loadResults(videoId) {
+    const id = Number(videoId);
+    if (!id) return;
+    const key = String(id);
+    if (state.result.loadingKey === key) return;
+    state.result.loadingKey = key;
+    try {
+      const data = await api(`/api/videos/${id}/results`);
+      state.result.videoId = id;
+      state.result.data = data;
+      state.result.retryKey = "";
+      state.result.loadingKey = null;
+      if (state.result.drawerFrameIndex !== null) {
+        const frames = getFilteredFrames(data);
+        if (!frames.some((f) => f.frame_index === state.result.drawerFrameIndex)) {
+          state.result.drawerFrameIndex = null;
+          if (!$("frameDrawer").classList.contains("hidden")) closeDrawer();
+        }
+      }
+      const alertBox = $("resultsAlert");
+      if (alertBox) { alertBox.classList.add("hidden"); alertBox.textContent = ""; }
+      renderResults();
+      if (!$("frameDrawer").classList.contains("hidden")) renderDrawer();
+    } catch (err) {
+      if (state.result.loadingKey === key) state.result.loadingKey = null;
+      if (err.status === 404) {
+        state.result.data = null;
+        state.result.videoId = null;
+      }
+      const box = $("resultsAlert");
+      if (box) { box.textContent = "加载检测结果失败：" + err.message; box.classList.remove("hidden"); }
+      toast("加载检测结果失败：" + err.message, "err");
+      renderResults();
+    } finally {
+      if (state.result.loadingKey === key) state.result.loadingKey = null;
+    }
+  }
+
+  function selectResultVideo(videoId) {
+    const id = Number(videoId);
+    state.result.videoId = id || null;
+    state.result.data = null;
+    state.result.page = 1;
+    state.result.drawerFrameIndex = null;
+    state.result.retryKey = "";
+    state.result.autoSelected = true;
+    renderResults();
+    if (id) loadResults(id);
+  }
+
+  function currentResultVideo() {
+    if (state.result.videoId === null) return null;
+    return findVideo(state.result.videoId);
+  }
+
+  function frameMaxConf(frame) {
+    return (frame.detections || []).reduce((m, d) => Math.max(m, Number(d.confidence) || 0), 0);
+  }
+
+  function getFilteredFrames(data) {
+    if (!data || !Array.isArray(data.frames)) return [];
+    const r = state.result;
+    const minC = Number(r.minConf) || 0;
+    const tsRaw = r.timeStart;
+    const teRaw = r.timeEnd;
+    const ts = tsRaw === "" || tsRaw === null || tsRaw === undefined ? null : Number(tsRaw);
+    const te = teRaw === "" || teRaw === null || teRaw === undefined ? null : Number(teRaw);
+    let frames = data.frames.filter((f) => {
+      if (r.onlyPerson && Number(f.person_count) <= 0) return false;
+      if (minC > 0 && !(f.detections || []).some((d) => Number(d.confidence) >= minC)) return false;
+      if (ts !== null && Number.isFinite(ts) && Number(f.timestamp_sec) < ts) return false;
+      if (te !== null && Number.isFinite(te) && Number(f.timestamp_sec) > te) return false;
+      return true;
+    });
+    const sort = r.sort;
+    if (sort === "time-desc") frames = frames.slice().sort((a, b) => Number(b.timestamp_sec) - Number(a.timestamp_sec));
+    else if (sort === "conf-desc") frames = frames.slice().sort((a, b) => frameMaxConf(b) - frameMaxConf(a) || Number(a.timestamp_sec) - Number(b.timestamp_sec));
+    else if (sort === "persons-desc") {
+      frames = frames.slice().sort((a, b) =>
+        Number(b.person_count) - Number(a.person_count) ||
+        frameMaxConf(b) - frameMaxConf(a) ||
+        Number(a.timestamp_sec) - Number(b.timestamp_sec));
+    } else frames = frames.slice().sort((a, b) => Number(a.timestamp_sec) - Number(b.timestamp_sec));
+    return frames;
+  }
+
+  function renderResults() {
+    const alertBox = $("resultsAlert");
+    const sel = $("resultVideoSelect");
+    if (!sel) return;
+    const list = analyzedList();
+    sel.innerHTML = list.length
+      ? list.map((x) => `<option value="${esc(x.id)}">#${esc(x.id)} · ${esc(x.original_name)} · ${esc(sourceLabel(x.source))}</option>`).join("")
+      : `<option value="">暂无已分析视频</option>`;
+    if (state.result.videoId !== null && list.some((x) => Number(x.id) === Number(state.result.videoId))) {
+      sel.value = String(state.result.videoId);
+    }
+    const r = state.result;
+    const setIfIdle = (id, val) => { const el = $(id); if (el && document.activeElement !== el) el.value = val; };
+    if ($("fltOnlyPerson")) $("fltOnlyPerson").checked = Boolean(r.onlyPerson);
+    setIfIdle("fltMinConf", String(r.minConf));
+    setIfIdle("fltTimeStart", r.timeStart);
+    setIfIdle("fltTimeEnd", r.timeEnd);
+    setIfIdle("fltSort", r.sort);
+    setIfIdle("fltPageSize", String(r.pageSize));
+    if ($("resultSummaryBody")) $("resultSummaryBody").classList.toggle("hidden", Boolean(r.summaryCollapsed));
+    if ($("summaryToggle")) {
+      $("summaryToggle").textContent = r.summaryCollapsed ? "展开摘要 ▾" : "收起摘要 ▴";
+      $("summaryToggle").setAttribute("aria-expanded", String(!r.summaryCollapsed));
+    }
+    const data = r.data;
+    if (!data) {
+      if (alertBox) alertBox.classList.add("hidden");
+      if ($("resultMeta")) $("resultMeta").innerHTML = "";
+      if ($("summaryHint")) $("summaryHint").textContent = "";
+      if ($("resultSummaryBody")) $("resultSummaryBody").innerHTML = `<div class="empty">${r.loadingKey ? "正在加载检测结果…" : "暂无已完成的检测结果。请先导入视频并完成分析。"}</div>`;
+      if ($("framesGrid")) $("framesGrid").innerHTML = "";
+      if ($("pagination")) $("pagination").innerHTML = "";
+      if ($("resultsCount")) $("resultsCount").textContent = r.loadingKey ? "加载中…" : "";
+      if ($("resultsEmpty")) {
+        $("resultsEmpty").classList.remove("hidden");
+        $("resultsEmpty").textContent = r.loadingKey ? "正在加载检测结果…" : "暂无已完成的检测结果。";
+      }
+      return;
+    }
+    const analysis = data.analysis || {};
+    const video = data.video || {};
+    if (alertBox) {
+      if (analysis.status === "failed") {
+        alertBox.textContent = "该次分析失败：" + (analysis.error || "未知错误");
+        alertBox.classList.remove("hidden");
+      } else {
+        alertBox.classList.add("hidden");
+        alertBox.textContent = "";
+      }
+    }
+    if ($("resultMeta")) {
+      $("resultMeta").innerHTML = `<span class="pill ${statusClass(analysis.status)}">分析 #${esc(analysis.id)} · ${esc(statusLabel(analysis.status))}</span><span>模型 ${esc(analysis.model_name || "-")}</span><span>完成于 ${esc(fmtIso(analysis.finished_at))}</span><span>视频 #${esc(video.id)} · ${esc(video.original_name || "-")}</span>`;
+    }
+    if ($("summaryHint")) $("summaryHint").textContent = `分析 #${analysis.id} · 时间相对视频起点 · 完整明细见下方分页列表`;
+    const sumItems = [
+      ["抽帧总数", analysis.frames_total ?? 0, ""],
+      ["检出人形帧", analysis.frames_with_person ?? 0, (analysis.frames_with_person || 0) > 0 ? "hl" : ""],
+      ["检测框总数", analysis.total_detections ?? 0, ""],
+      ["单帧最多人数", analysis.max_persons ?? 0, (analysis.max_persons || 0) > 0 ? "hl" : ""],
+      ["首次出现", analysis.first_seen_sec === null || analysis.first_seen_sec === undefined ? "-" : fmtClock(analysis.first_seen_sec), ""],
+      ["末次出现", analysis.last_seen_sec === null || analysis.last_seen_sec === undefined ? "-" : fmtClock(analysis.last_seen_sec), ""],
+      ["平均推理耗时", analysis.avg_inference_ms === null || analysis.avg_inference_ms === undefined ? "-" : fmtNum(analysis.avg_inference_ms, 1) + " ms", ""],
+      ["分析总耗时", analysis.total_elapsed_ms === null || analysis.total_elapsed_ms === undefined ? "-" : fmtNum(analysis.total_elapsed_ms / 1000, 2) + " s", ""],
+    ];
+    if ($("resultSummaryBody")) {
+      $("resultSummaryBody").innerHTML = `<div class="summary-grid">${sumItems.map((it) => `<div class="sum-item ${it[2]}"><div class="label">${esc(it[0])}</div><div class="value">${esc(it[1])}</div></div>`).join("")}</div>
+        <div class="summary-config"><span>抽帧帧率 <b>${esc(analysis.frame_fps)} fps</b></span><span>置信度阈值 <b>${esc(analysis.confidence_threshold)}</b></span><span>IoU <b>${esc(analysis.iou_threshold)}</b></span><span>输入尺寸 <b>${esc(analysis.input_size)}×${esc(analysis.input_size)}</b></span><span>最大帧数 <b>${esc(analysis.max_frames)}</b></span><span>模型 <b>${esc(analysis.model_name || "-")}</b></span><span>分析 ID <b>#${esc(analysis.id)}</b></span></div>`;
+    }
+    const allFrames = Array.isArray(data.frames) ? data.frames : [];
+    const filtered = getFilteredFrames(data);
+    const pageSize = Number(r.pageSize) || 6;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (r.page > totalPages) r.page = totalPages;
+    if (r.page < 1) r.page = 1;
+    const page = r.page;
+    const start = (page - 1) * pageSize;
+    const pageFrames = filtered.slice(start, start + pageSize);
+    const minC = Number(r.minConf) || 0;
+    if ($("resultsCount")) {
+      $("resultsCount").innerHTML = `命中 <strong>${esc(filtered.length)}</strong> / ${esc(allFrames.length)} 帧 · 第 <strong>${esc(page)}</strong> / ${esc(totalPages)} 页${filtered.length ? ` · 本页 ${esc(start + 1)}–${esc(Math.min(start + pageSize, filtered.length))} 帧` : ""}`;
+    }
+    const grid = $("framesGrid");
+    if (!filtered.length) {
+      if (grid) grid.innerHTML = "";
+      if ($("resultsEmpty")) {
+        $("resultsEmpty").classList.remove("hidden");
+        $("resultsEmpty").textContent = "没有符合当前筛选条件的帧，试试放宽置信度、时间范围或取消「只看检测到人形的帧」。";
+      }
+    } else {
+      if ($("resultsEmpty")) $("resultsEmpty").classList.add("hidden");
+      if (grid) {
+        grid.innerHTML = pageFrames.map((f) => {
+          const detsAll = f.detections || [];
+          const shown = minC > 0 ? detsAll.filter((d) => Number(d.confidence) >= minC) : detsAll;
+          const maxConf = frameMaxConf(f);
+          const imgUrl = f.annotated_url || f.image_url || "";
+          const detHtml = shown.length
+            ? shown.map((d, i) => `<div class="fdet"><span>${esc(d.class_name || "person")} #${i + 1}</span><span><span class="conf">${(Number(d.confidence) * 100).toFixed(1)}%</span> · [${Math.round(Number(d.x1))},${Math.round(Number(d.y1))}→${Math.round(Number(d.x2))},${Math.round(Number(d.y2))}]</span></div>`).join("")
+            : `<div class="fdet muted">${detsAll.length ? `有 ${detsAll.length} 个检测框低于 ${minC.toFixed(2)} 阈值` : "本帧未检测到人形（COCO person）"}</div>`;
+          return `<article class="tl-item ${Number(f.person_count) ? "" : "zero"}" data-frame-index="${esc(f.frame_index)}">
+            <div class="tl-time"><b>${esc(fmtClock(f.timestamp_sec))}</b>帧 #${esc(f.frame_index)}</div>
+            <div class="tl-card">
+              <div class="tl-media" data-act="open-frame" data-idx="${esc(f.frame_index)}" role="button" tabindex="0" title="点击打开帧详情抽屉">
+                ${imgUrl ? `<img src="${esc(imgUrl)}" alt="第 ${esc(f.frame_index)} 帧 · ${esc(f.person_count)} 人" loading="lazy">` : `<div class="no-thumb">暂无标注图</div>`}
+                <span class="tb">${esc(fmtClock(f.timestamp_sec))}</span>
+                <span class="pb ${Number(f.person_count) ? "" : "zero"}">${esc(f.person_count)} 人</span>
+                <span class="zoom">点击查看详情</span>
+              </div>
+              <div class="tl-body">
+                <div class="tl-head"><strong>t = ${Number(f.timestamp_sec).toFixed(2)} 秒 · 推理 ${esc(fmtNum(f.inference_ms, 1))} ms</strong><span>${Number(f.person_count) ? `最高置信度 ${(maxConf * 100).toFixed(0)}%` : "无人形"}</span></div>
+                <div class="fdets">${detHtml}</div>
+                <div class="factions"><span class="hint">${Number(f.person_count) ? `检测框 ${detsAll.length} 个` : "本帧未检测到人形"}</span><button class="btn btn-sm" type="button" data-act="open-frame" data-idx="${esc(f.frame_index)}">帧详情 ›</button></div>
+              </div>
+            </div>
+          </article>`;
+        }).join("");
+      }
+    }
+    const pag = $("pagination");
+    if (!pag) return;
+    if (!filtered.length) { pag.innerHTML = ""; return; }
+    const pages = [];
+    for (let p = 1; p <= totalPages; p += 1) {
+      if (p === 1 || p === totalPages || Math.abs(p - page) <= 1) pages.push(p);
+    }
+    let pageBtns = "";
+    let prevP = 0;
+    pages.forEach((p) => {
+      if (prevP && p - prevP > 1) pageBtns += `<span class="hint" style="padding:0 2px">…</span>`;
+      pageBtns += `<button type="button" data-act="page" data-page="${p}" class="${p === page ? "active" : ""}" aria-current="${p === page ? "page" : "false"}">${p}</button>`;
+      prevP = p;
+    });
+    pag.innerHTML = `<span class="page-info">每页 ${esc(pageSize)} 帧 · 共 ${esc(totalPages)} 页 · 后端一次返回全部 ${esc(allFrames.length)} 帧，前端筛选/分页</span>
+      <div class="pager">
+        <button type="button" data-act="page" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>‹ 上一页</button>
+        ${pageBtns}
+        <button type="button" data-act="page" data-page="${page + 1}" ${page >= totalPages ? "disabled" : ""}>下一页 ›</button>
+      </div>
+      <code class="api">GET /api/videos/${esc(video.id)}/results?analysis_id=${esc(analysis.id)}</code>`;
+  }
+
+  function exportResults(format) {
+    const data = state.result.data;
+    if (!data || !data.analysis) { toast("请先查看某个分析结果再导出", "err"); return; }
+    const only = state.result.onlyPerson ? "true" : "false";
+    const url = `/api/videos/${encodeURIComponent(data.video.id)}/export?format=${encodeURIComponent(format)}` +
+      `&analysis_id=${encodeURIComponent(data.analysis.id)}&only_with_person=${only}`;
+    window.location.href = url;
+    toast(`已触发导出整次分析（仅有人形=${only}，不受置信度/时间筛选影响）`, "ok");
+  }
+
+  function openResultsFor(videoId) {
+    const v = findVideo(videoId);
+    if (!v || !v.latest_analysis || v.latest_analysis.status !== "succeeded") {
+      toast("该视频尚未完成分析，暂无检测结果", "err");
+      return;
+    }
+    closeDrawer();
+    state.result.autoSelected = true;
+    state.result.videoId = Number(videoId);
+    state.result.data = null;
+    state.result.page = 1;
+    state.result.drawerFrameIndex = null;
+    state.result.retryKey = "";
+    go("results");
+    loadResults(videoId);
+  }
+
+  function renderFrameDrawer() {
+    if (state.result.drawerFrameIndex === null) return;
+    const data = state.result.data;
+    const drawer = $("frameDrawer");
+    if (!data || !drawer) { closeDrawer(); return; }
+    const frames = getFilteredFrames(data);
+    const idx = frames.findIndex((f) => Number(f.frame_index) === Number(state.result.drawerFrameIndex));
+    if (idx < 0) { closeDrawer(); return; }
+    const f = frames[idx];
+    const video = data.video || {};
+    const a = data.analysis || {};
+    const minC = Number(state.result.minConf) || 0;
+    const imgUrl = f.annotated_url || f.image_url || "";
+    const rows = (f.detections || []).length
+      ? f.detections.map((d, i) => `<tr><td>${esc(d.class_name || "person")} #${i + 1}</td><td><b>${(Number(d.confidence) * 100).toFixed(1)}%</b>${minC > 0 && Number(d.confidence) < minC ? ` <span class="pill muted">低于阈值</span>` : ""}</td><td class="mono">[${Math.round(Number(d.x1))}, ${Math.round(Number(d.y1))} → ${Math.round(Number(d.x2))}, ${Math.round(Number(d.y2))}]</td></tr>`).join("")
+      : `<tr><td colspan="3" class="hint">本帧未检测到人形（COCO person）。</td></tr>`;
+    drawer.innerHTML = `<div class="drawer-head"><div><h3>帧 #${esc(f.frame_index)} · ${esc(fmtClock(f.timestamp_sec))}</h3><div class="hint">视频 #${esc(video.id)} · ${esc(video.original_name || "")} · 分析 #${esc(a.id)}</div></div><button class="btn btn-ghost btn-icon" type="button" id="drawerCloseBtn" data-act="close-drawer" aria-label="关闭抽屉">✕</button></div>
+      <div class="drawer-body">
+        <div class="drawer-media">${imgUrl ? `<img src="${esc(imgUrl)}" alt="第 ${esc(f.frame_index)} 帧标注图">` : `<div class="no-thumb">暂无标注图</div>`}</div>
+        <div class="row-between"><span class="pill ${Number(f.person_count) ? "ok" : ""}">${esc(f.person_count)} 人</span><span class="hint">时间戳 ${Number(f.timestamp_sec).toFixed(2)} 秒 · 推理 ${esc(fmtNum(f.inference_ms, 1))} ms · ${esc(f.width)}×${esc(f.height)}</span></div>
+        <div class="row-between">
+          <button class="btn btn-sm" type="button" data-act="drawer-prev" ${idx <= 0 ? "disabled" : ""}>‹ 上一帧</button>
+          <span class="hint">第 ${idx + 1} / ${frames.length} 帧（当前筛选结果）</span>
+          <button class="btn btn-sm" type="button" data-act="drawer-next" ${idx >= frames.length - 1 ? "disabled" : ""}>下一帧 ›</button>
+        </div>
+        <div class="card" style="padding:12px 13px">
+          <div class="card-head" style="margin-bottom:8px"><h3 style="font-size:13.5px">检测框明细</h3><code class="api">class_name=person · IoU ${esc(a.iou_threshold)}</code></div>
+          <div class="table-wrap"><table class="det-table"><thead><tr><th>类别</th><th>置信度</th><th>边界框 x1,y1→x2,y2</th></tr></thead><tbody>${rows}</tbody></table></div>
+          <div class="hint" style="margin-top:8px">标注图仅在有 person 的帧生成；无人形帧显示原帧图。当前筛选最低置信度：${esc(minC)}。</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" type="button" data-act="export" data-format="csv">导出 CSV（整次分析）</button>
+          <button class="btn" type="button" data-act="export" data-format="json">导出 JSON</button>
+          <button class="btn btn-ghost" type="button" data-act="close-drawer">关闭</button>
+        </div>
+        <div class="hint">导出调用 <code class="mono">GET /api/videos/${esc(video.id)}/export?format=csv|json&amp;analysis_id=${esc(a.id)}&amp;only_with_person=${state.result.onlyPerson}</code>，范围为整次分析（可选仅有人形帧），不包含页面上的置信度 / 时间筛选。</div>
+      </div>`;
+    showDrawer();
+  }
+
+  function openFrameDrawer(frameIndex) {
+    const data = state.result.data;
+    if (!data) return;
+    const frames = getFilteredFrames(data);
+    if (!frames.some((f) => Number(f.frame_index) === Number(frameIndex))) return;
+    state.lib.drawerVideoId = null;
+    state.result.drawerFrameIndex = Number(frameIndex);
+    if ($("frameDrawer") && $("frameDrawer").classList.contains("hidden")) {
+      state.drawerLastFocus = document.activeElement;
+    }
+    renderFrameDrawer();
+    const btn = $("drawerCloseBtn");
+    if (btn && typeof btn.focus === "function") { try { btn.focus(); } catch (err) { /* ignore */ } }
+  }
+
+  function stepFrame(delta) {
+    const data = state.result.data;
+    if (!data || state.result.drawerFrameIndex === null) return;
+    const frames = getFilteredFrames(data);
+    const idx = frames.findIndex((f) => Number(f.frame_index) === Number(state.result.drawerFrameIndex));
+    const next = idx + delta;
+    if (idx < 0 || next < 0 || next >= frames.length) return;
+    state.result.drawerFrameIndex = Number(frames[next].frame_index);
+    renderFrameDrawer();
+    const btn = $("drawerCloseBtn");
+    if (btn && typeof btn.focus === "function") { try { btn.focus(); } catch (err) { /* ignore */ } }
+  }
+
+  function renderDrawer() {
+    if (state.result.drawerFrameIndex !== null) renderFrameDrawer();
+    else if (state.lib.drawerVideoId !== null) renderVideoDrawer();
+  }
+
+  // ---------------- 设备/通道 / 国标录制 ----------------
+
+  function selectedChannel(selectId, label) {
+    const select = $(selectId);
+    const channelId = select ? select.value : "";
+    if (!channelId) throw new Error("请先点击「刷新设备与通道」并选择通道");
+    const channel = state.channels.find((item) => String(item.id) === String(channelId));
+    return {
+      channelId,
+      label: channel
+        ? `${channel.name || channel.id}（${channel.id}${channel.device_name ? "，" + channel.device_name : ""}）`
+        : channelId,
+      channel: channel || null,
+    };
+  }
+  function selectedGbChannel() { return selectedChannel("gbChannel", "国标通道"); }
+  function selectedNvrChannel() { return selectedChannel("nvrChannel", "NVR 通道"); }
+  function selectedActivityChannel() { return selectedChannel("actChannel", "活动通道"); }
+
+  function channelOptionHtml(ch, withStatus) {
+    const device = ch.device_name || ch.device_id || "设备";
+    const status = withStatus && ch.status ? ` · ${ch.status}` : "";
+    return `<option value="${esc(ch.id)}">${esc(ch.name || ch.id)}（${esc(ch.id)}）· ${esc(device)}${esc(status)}</option>`;
+  }
+
+  function renderChannelOptions() {
+    const ids = ["gbChannel", "nvrChannel", "actChannel"];
+    const prev = {};
+    ids.forEach((id) => { const el = $(id); prev[id] = el ? el.value : ""; });
+    if (!state.channels.length) {
+      const empty = `<option value="">未获取到通道（请先刷新设备与通道）</option>`;
+      ids.forEach((id) => { const el = $(id); if (el) el.innerHTML = empty; });
+      return;
+    }
+    ids.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.innerHTML = state.channels.map((ch) => channelOptionHtml(ch, id === "gbChannel")).join("");
+      if (prev[id] && state.channels.some((ch) => String(ch.id) === String(prev[id]))) el.value = prev[id];
+    });
+  }
+
+  async function loadGbChannels() {
+    const button = $("loadGbChannels");
+    const hint = $("gbChannelsHint");
+    if (button) button.disabled = true;
+    if (hint) hint.textContent = "正在读取 MiBeeNvr 设备与通道列表…";
+    try {
+      const data = await api("/api/gb28181/channels");
+      state.channels = data.channels || [];
+      renderChannelOptions();
+      const count = state.channels.length;
+      const deviceCount = (data.devices || []).length;
+      if (!count) {
+        if (hint) hint.textContent = "MiBeeNvr 返回 0 个通道，请确认设备已注册在线。";
+        if ($("gbRecordsBody")) $("gbRecordsBody").innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;padding:16px">未获取到通道。</td></tr>`;
+        return;
+      }
+      if (hint) hint.textContent = `已获取 ${deviceCount} 台设备、${count} 个通道。默认只单路 INVITE，录完立即 BYE。`;
+      await loadGbRecords();
+      if (state.view === "activity") loadActivitySegments();
+    } catch (err) {
+      state.channels = [];
+      renderChannelOptions();
+      if (hint) hint.textContent = "获取通道失败：" + err.message;
+      setGbResult(`获取设备/通道失败：${esc(err.message)}`, "err");
+      toast("获取国标通道失败：" + err.message, "err");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function setGbResult(html, kind) {
+    const box = $("gbResult");
+    if (!box) return;
+    box.className = "alert " + (kind === "ok" ? "ok" : kind === "err" ? "err" : "info");
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  }
+
+  function renderGbRecords(data) {
+    const body = $("gbRecordsBody");
+    const records = (data && data.recordings) || [];
+    if ($("gbRecordsMeta")) {
+      $("gbRecordsMeta").textContent = `共 ${data.total ?? records.length} 条` + ((data.channel_name || data.channel_id) ? ` · ${data.channel_name || data.channel_id}` : "");
+    }
+    if (!body) return;
+    if (!records.length) {
+      body.innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;padding:16px">该通道暂无录制片段。可使用「录制并分析」生成新片段。</td></tr>`;
+      return;
+    }
+    body.innerHTML = records.map((rec) => `<tr>
+      <td class="mono">${esc(rec.id)}</td>
+      <td>${esc(fmtIso(rec.started_at))}</td>
+      <td>${esc(fmtIso(rec.ended_at))}</td>
+      <td>${esc(fmtSeconds(rec.duration))}</td>
+      <td>${esc(fmtSize(rec.file_size))}</td>
+      <td>${esc(rec.format || "-")} · ${esc(rec.merge_status || "-")}</td>
+      <td class="actions-cell"><button class="btn btn-sm btn-primary" type="button" data-act="gb-import" data-rid="${esc(rec.id)}">下载并分析</button></td>
+    </tr>`).join("");
+  }
+
+  async function loadGbRecords() {
+    let channel;
+    try { channel = selectedGbChannel(); } catch (err) {
+      if ($("gbRecordsBody")) $("gbRecordsBody").innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;padding:16px">请选择通道后查看录制片段。</td></tr>`;
+      return;
+    }
+    const button = $("gbRefreshRecords");
+    if (button) button.disabled = true;
+    try {
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/recordings?limit=20`);
+      renderGbRecords(data);
+    } catch (err) {
+      setGbResult(`查询录制列表失败：${esc(err.message)}`, "err");
+      toast("查询录制列表失败：" + err.message, "err");
+    } finally {
+      if (button) button.disabled = false;
     }
   }
 
@@ -311,457 +1724,44 @@
       if (state.config) state.config.gb28181 = info;
       renderGbStatus(info);
       await loadHealth();
-      if (info.configured) {
-        await loadGbChannels();
-      }
+      if (info.configured) await loadGbChannels();
       toast("国标接口状态已刷新", "ok");
     } catch (err) {
-      toast("刷新国标状态失败：" + err.message, "error");
-    }
-  }
-
-  // ---------------- GB28181 国标取流 / 录制 ----------------
-
-  function setGbResult(html, kind) {
-    const box = $("gbResult");
-    const cls = kind === "ok" ? "alert-ok" : kind === "error" ? "alert-error" : "alert-info";
-    box.className = "alert " + cls;
-    box.innerHTML = html;
-    box.classList.remove("hidden");
-  }
-
-  function selectedGbChannel() {
-    const select = $("gbChannel");
-    const channelId = select.value;
-    if (!channelId) throw new Error("请先点击“刷新设备与通道”并选择通道");
-    const channel = state.gbChannels.find((item) => String(item.id) === String(channelId));
-    const label = channel
-      ? `${channel.name || channel.id}（${channel.id}，${channel.device_name || channel.device_id || "设备"}）`
-      : channelId;
-    return { channelId, label };
-  }
-
-  async function loadGbChannels() {
-    const button = $("loadGbChannels");
-    const hint = $("gbChannelsHint");
-    button.disabled = true;
-    hint.textContent = "正在读取 MiBeeNvr 设备与通道列表…";
-    try {
-      const data = await api("/api/gb28181/channels");
-      state.gbChannels = data.channels || [];
-      const select = $("gbChannel");
-      const previous = select.value;
-      if (!state.gbChannels.length) {
-        select.innerHTML = `<option value="">未获取到通道</option>`;
-        hint.textContent = "MiBeeNvr 返回 0 个通道，请确认设备已注册在线。";
-        $("gbRecordsWrap").classList.add("hidden");
-        syncActivityChannels();
-        return;
-      }
-      select.innerHTML = state.gbChannels
-        .map((ch) => {
-          const device = ch.device_name || ch.device_id || "设备";
-          const status = ch.status ? ` · ${ch.status}` : "";
-          return `<option value="${esc(ch.id)}">${esc(ch.name || ch.id)}（${esc(ch.id)}）· ${esc(device)}${esc(status)}</option>`;
-        })
-        .join("");
-      if (previous && state.gbChannels.some((ch) => String(ch.id) === String(previous))) {
-        select.value = previous;
-      }
-      const deviceCount = (data.devices || []).length;
-      hint.textContent = `已获取 ${deviceCount} 台设备、${state.gbChannels.length} 个通道。默认只单路 INVITE，录完立即 BYE。`;
-      syncActivityChannels();
-      await loadGbRecords();
-    } catch (err) {
-      state.gbChannels = [];
-      $("gbChannel").innerHTML = `<option value="">通道加载失败</option>`;
-      hint.textContent = "获取通道失败：" + err.message;
-      setGbResult(`获取设备/通道失败：${esc(err.message)}`, "error");
-      toast("获取国标通道失败：" + err.message, "error");
-      syncActivityChannels();
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  function renderGbRecords(data) {
-    const wrap = $("gbRecordsWrap");
-    const body = $("gbRecordsBody");
-    const records = data.recordings || [];
-    $("gbRecordsCount").textContent =
-      `共 ${data.total ?? records.length} 条` + ((data.channel_name || data.channel_id) ? ` · ${data.channel_name || data.channel_id}` : "");
-    wrap.classList.remove("hidden");
-    if (!records.length) {
-      body.innerHTML = `<tr><td colspan="8" class="hint">该通道暂无录制片段。可使用上方“录制并分析”生成新片段。</td></tr>`;
-      return;
-    }
-    body.innerHTML = records
-      .map((rec) => {
-        return `<tr>
-          <td>${esc(rec.id)}</td>
-          <td>${esc(fmtIso(rec.started_at))}</td>
-          <td>${esc(fmtIso(rec.ended_at))}</td>
-          <td>${esc(fmtSeconds(rec.duration))}</td>
-          <td>${esc(fmtSize(rec.file_size))}</td>
-          <td>${esc(rec.format || "-")}</td>
-          <td>${esc(rec.merge_status || "-")}</td>
-          <td><button class="btn btn-sm" type="button" data-action="import-recording" data-recording-id="${esc(rec.id)}">下载并分析</button></td>
-        </tr>`;
-      })
-      .join("");
-  }
-
-  async function loadGbRecords() {
-    let channel;
-    try {
-      channel = selectedGbChannel();
-    } catch (err) {
-      $("gbRecordsWrap").classList.add("hidden");
-      return;
-    }
-    const button = $("gbRefreshRecords");
-    button.disabled = true;
-    try {
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/recordings?limit=20`
-      );
-      renderGbRecords(data);
-    } catch (err) {
-      setGbResult(`查询录制列表失败：${esc(err.message)}`, "error");
-      toast("查询录制列表失败：" + err.message, "error");
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  // ---------------- NVR 已保存录像（设备历史录像查询 / 拉取） ----------------
-
-  function toLocalInputValue(date) {
-    const d = date instanceof Date ? date : new Date(date);
-    return (
-      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
-      `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-    );
-  }
-
-  function resetNvrRange() {
-    const end = new Date();
-    end.setMilliseconds(0);
-    const start = new Date(end.getTime() - 24 * 3600 * 1000);
-    $("nvrStart").value = toLocalInputValue(start);
-    $("nvrEnd").value = toLocalInputValue(end);
-  }
-
-  function initNvrHistoryDefaults() {
-    if (!$("nvrStart").value || !$("nvrEnd").value) {
-      resetNvrRange();
-    }
-    $("nvrFallbackText").textContent = NVR_FALLBACK_TEXT;
-  }
-
-  function nvrIsoFromInput(id, label) {
-    const raw = $(id).value;
-    if (!raw) throw new Error(`${label}不能为空`);
-    const date = new Date(raw);
-    if (Number.isNaN(date.getTime())) throw new Error(`${label}格式无效`);
-    return date.toISOString();
-  }
-
-  function setNvrResult(html, kind) {
-    const box = $("nvrResult");
-    const cls = kind === "ok" ? "alert-ok" : kind === "error" ? "alert-error" : "alert-info";
-    box.className = "alert " + cls;
-    box.innerHTML = html;
-    box.classList.remove("hidden");
-  }
-
-  function showNvrFallback(detail) {
-    const box = $("nvrFallback");
-    const text = $("nvrFallbackText");
-    if (detail) {
-      // 后端任务错误里已附手动兜底说明；这里只保留首段错误原因，避免重复整段兜底文案。
-      const reason = String(detail).replace(/如需继续分析[\s\S]*$/, "").trim();
-      text.innerHTML = `拉取失败：<strong>${esc(reason || detail)}</strong><br>${esc(NVR_FALLBACK_TEXT)}`;
-    } else {
-      text.textContent = NVR_FALLBACK_TEXT;
-    }
-    box.classList.remove("hidden");
-  }
-
-  function hideNvrFallback() {
-    $("nvrFallback").classList.add("hidden");
-    $("nvrFallbackText").textContent = NVR_FALLBACK_TEXT;
-  }
-
-  function resetNvrResults() {
-    state.nvrRecords = [];
-    state.nvrQuery = null;
-    $("nvrRecordsWrap").classList.add("hidden");
-    $("nvrRecordsBody").innerHTML = "";
-    $("nvrRecordsCount").textContent = "";
-    $("nvrResult").classList.add("hidden");
-    $("nvrResult").innerHTML = "";
-    hideNvrFallback();
-  }
-
-  function renderNvrRecords(data, channel) {
-    const records = Array.isArray(data.records) ? data.records : [];
-    state.nvrRecords = records;
-    state.nvrQuery = {
-      channelId: channel.channelId,
-      startIso: data.start,
-      endIso: data.end,
-    };
-    const wrap = $("nvrRecordsWrap");
-    const body = $("nvrRecordsBody");
-    const channelName = data.channel_name || channel.label || channel.channelId;
-    $("nvrRecordsCount").textContent =
-      `共 ${data.count ?? records.length} 段 · ${channelName}` +
-      ` · ${fmtIso(data.start)} ~ ${fmtIso(data.end)}`;
-    wrap.classList.remove("hidden");
-    if (!records.length) {
-      body.innerHTML = `<tr><td colspan="6" class="hint">该时间范围内未查询到 NVR 已保存录像。可调整起止时间后重试；也可从 MiBeeNvr 或客户端导出该时段文件后使用“导入本地视频”。</td></tr>`;
-      return;
-    }
-    body.innerHTML = records
-      .map((rec, index) => {
-        return `<tr>
-          <td>${index + 1}</td>
-          <td>${esc(rec.name || "-")}</td>
-          <td>${esc(fmtIso(rec.start_time))}</td>
-          <td>${esc(fmtIso(rec.end_time))}</td>
-          <td>${esc(fmtSeconds(rec.duration_sec))}</td>
-          <td><button class="btn btn-sm btn-primary" type="button" data-action="fetch-nvr" data-index="${index}">拉取并分析</button></td>
-        </tr>`;
-      })
-      .join("");
-  }
-
-  async function queryNvrRecords() {
-    let channel;
-    let startIso;
-    let endIso;
-    try {
-      channel = selectedGbChannel();
-      startIso = nvrIsoFromInput("nvrStart", "开始时间");
-      endIso = nvrIsoFromInput("nvrEnd", "结束时间");
-      const startMs = Date.parse(startIso);
-      const endMs = Date.parse(endIso);
-      if (endMs <= startMs) throw new Error("结束时间必须晚于开始时间");
-      if (endMs - startMs > 7 * 24 * 3600 * 1000) {
-        throw new Error("查询时间范围不能超过 7 天");
-      }
-    } catch (err) {
-      setNvrResult(`查询参数错误：${esc(err.message)}`, "error");
-      toast(err.message, "error");
-      return;
-    }
-    const button = $("nvrQuery");
-    const originalText = button.textContent;
-    button.disabled = true;
-    button.textContent = "查询中…";
-    hideNvrFallback();
-    setNvrResult(`正在查询 NVR 已保存录像：${esc(channel.label)}…`, "info");
-    try {
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/records` +
-          `?start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`
-      );
-      renderNvrRecords(data, channel);
-      if (!(data.records || []).length) {
-        setNvrResult(
-          `该时间范围内未查询到 NVR 录像：${esc(channel.label)}` +
-            `（${esc(fmtIso(data.start))} ~ ${esc(fmtIso(data.end))}）。` +
-            "可能设备未在该时段录像，请调整时间重试；也可从 MiBeeNvr 或客户端导出后使用“导入本地视频”。",
-          "info"
-        );
-      } else {
-        setNvrResult(
-          `查询成功：共 ${esc(data.count ?? data.records.length)} 段 NVR 录像（${esc(fmtIso(data.start))} ~ ${esc(fmtIso(data.end))}）。` +
-            "选择一段点击“拉取并分析”。",
-          "ok"
-        );
-      }
-    } catch (err) {
-      state.nvrRecords = [];
-      state.nvrQuery = null;
-      $("nvrRecordsWrap").classList.add("hidden");
-      $("nvrRecordsBody").innerHTML = "";
-      $("nvrRecordsCount").textContent = "";
-      setNvrResult(`查询 NVR 已保存录像失败：${esc(err.message)}`, "error");
-      showNvrFallback(err.message);
-      toast("查询 NVR 录像失败：" + err.message, "error");
-    } finally {
-      button.disabled = false;
-      button.textContent = originalText;
-    }
-  }
-
-  async function fetchNvrRecord(index, button) {
-    const rec = (state.nvrRecords || [])[index];
-    if (!rec) {
-      toast("请先查询 NVR 录像并选择一段", "error");
-      return;
-    }
-    let channel;
-    let options;
-    let startIso;
-    let endIso;
-    let mode;
-    try {
-      channel = selectedGbChannel();
-      options = analysisOptions();
-      const recStart = Date.parse(rec.start_time);
-      const recEnd = Date.parse(rec.end_time);
-      if (!Number.isFinite(recStart) || !Number.isFinite(recEnd) || recEnd <= recStart) {
-        throw new Error("该录像片段时间无效，无法拉取");
-      }
-      let startMs = recStart;
-      let endMs = recEnd;
-      const q = state.nvrQuery;
-      if (q && q.channelId === channel.channelId) {
-        const qStart = Date.parse(q.startIso);
-        const qEnd = Date.parse(q.endIso);
-        const interStart = Math.max(recStart, qStart);
-        const interEnd = Math.min(recEnd, qEnd);
-        if (Number.isFinite(interStart) && Number.isFinite(interEnd) && interEnd > interStart) {
-          startMs = interStart;
-          endMs = interEnd;
-        }
-      }
-      startIso = new Date(startMs).toISOString();
-      endIso = new Date(endMs).toISOString();
-      mode = $("nvrMode").value;
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
-    if (button) button.disabled = true;
-    const modeLabel = mode === "download" ? "下载" : "回放";
-    hideNvrFallback();
-    setNvrResult(
-      `正在提交 NVR 历史录像拉取任务：${esc(channel.label)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}，${esc(modeLabel)}）…`,
-      "info"
-    );
-    try {
-      const payload = Object.assign({}, options, {
-        start: startIso,
-        end: endIso,
-        mode: mode,
-        auto_analyze: $("nvrAutoAnalyze").checked,
-      });
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/records/fetch`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }
-      );
-      toast("NVR 历史录像拉取任务已提交", "ok");
-      setNvrResult(
-        `已提交 NVR 历史录像${esc(modeLabel)}任务：${esc(channel.label)}。单路拉取结束后会自动下载导入并进入现有人形检测流水线，进度见下方“任务状态与结果”。` +
-          "若设备侧 0 帧/BYE 或超时，会自动停止拉取并给出明确错误与手动兜底。",
-        "info"
-      );
-      watchTask(data.task_id, `NVR 历史录像：${channel.label}`, (task) => {
-        loadVideos();
-        loadTasks();
-        loadHealth();
-        loadGbRecords();
-        if (task.status === "succeeded") {
-          const result = task.result || {};
-          const videos = result.videos || [];
-          const errors = result.errors || [];
-          const first = videos.find((item) => item.analysis_id) || videos[0] || {};
-          let detail = `NVR 历史录像${modeLabel}完成：生成 ${videos.length} 个视频片段`;
-          if (result.fetch_clamped) {
-            detail += `（请求范围超过单次上限，实际拉取 ${fmtIso(result.fetch_start)} ~ ${fmtIso(result.fetch_end)}）`;
-          }
-          if (errors.length) {
-            detail += `；失败 ${errors.length} 项（${errors[0].message || "未知错误"}）`;
-          }
-          if (first.analysis_id && first.video_id) {
-            setNvrResult(
-              `${esc(detail)}。已展示视频 #${esc(first.video_id)} 的检测结果。`,
-              errors.length ? "error" : "ok"
-            );
-            toast("NVR 历史录像拉取与人形分析完成", "ok");
-            loadResults(first.video_id, $("onlyPerson").checked);
-          } else if (first.video_id) {
-            setNvrResult(
-              `${esc(detail)}。视频 #${esc(first.video_id)} 已导入（未自动分析），可在视频列表点击“分析”。`,
-              errors.length ? "error" : "ok"
-            );
-            toast("NVR 历史录像已拉取并导入", "ok");
-          } else {
-            setNvrResult(esc(detail), "ok");
-          }
-        } else {
-          const message = task.error || task.message || "未知错误";
-          const shown = message.startsWith("NVR 历史录像")
-            ? message
-            : `NVR 历史录像${modeLabel}失败：${message}`;
-          setNvrResult(esc(shown), "error");
-          showNvrFallback(message);
-          toast("NVR 历史录像拉取失败：" + message, "error");
-        }
-      });
-    } catch (err) {
-      setNvrResult(`提交 NVR 历史录像拉取失败：${esc(err.message)}`, "error");
-      showNvrFallback(err.message);
-      toast("提交 NVR 历史录像拉取失败：" + err.message, "error");
-    } finally {
-      if (button) button.disabled = false;
+      toast("刷新国标状态失败：" + err.message, "err");
     }
   }
 
   function gbDurationValue() {
-    const raw = Number($("gbDuration").value);
+    const raw = Number($("gbDuration") ? $("gbDuration").value : 0);
     const maxSeconds = Number((state.config && state.config.gb28181 && state.config.gb28181.max_record_seconds) || 300);
-    if (!Number.isInteger(raw) || raw < 1 || raw > maxSeconds) {
-      throw new Error(`录制时长必须是 1 到 ${maxSeconds} 之间的整数秒`);
-    }
+    if (!Number.isInteger(raw) || raw < 1 || raw > maxSeconds) throw new Error(`录制时长必须是 1 到 ${maxSeconds} 之间的整数秒`);
     return raw;
   }
 
   async function startGbCapture() {
-    let channel;
-    let duration;
-    let options;
+    let channel, duration, options;
     try {
       channel = selectedGbChannel();
       duration = gbDurationValue();
       options = analysisOptions();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
+    } catch (err) { toast(err.message, "err"); return; }
     const button = $("gbCapture");
-    button.disabled = true;
+    if (button) button.disabled = true;
     try {
       const payload = Object.assign({}, options, {
         duration_sec: duration,
-        auto_analyze: $("gbAutoAnalyze").checked,
+        auto_analyze: $("gbAutoAnalyze") ? $("gbAutoAnalyze").checked : true,
       });
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/capture`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }
-      );
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/capture`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
       toast("国标录制任务已提交", "ok");
-      setGbResult(
-        `已提交单路录制任务：${esc(channel.label)}，录制 ${esc(duration)} 秒；完成后自动 BYE、恢复录制关闭、下载导入并分析。进度见下方“任务状态与结果”。`,
-        "info"
-      );
+      setGbResult(`已提交单路录制任务：${esc(channel.label)}，录制 ${esc(duration)} 秒；完成后自动 BYE、恢复录制关闭、下载导入并分析。进度见任务中心。`, "info");
+      loadTasks();
       watchTask(data.task_id, `国标录制：${channel.label}（${duration}s）`, (task) => {
-        loadVideos();
-        loadTasks();
-        loadHealth();
-        loadGbRecords();
+        loadVideos(); loadTasks(); loadHealth(); loadGbRecords();
         if (task.status === "succeeded") {
           const result = task.result || {};
           const videos = result.videos || [];
@@ -770,1041 +1770,1382 @@
           let detail = `录制并处理完成：生成 ${videos.length} 个视频片段`;
           if (errors.length) detail += `，失败 ${errors.length} 项（${errors[0].message || "未知错误"}）`;
           if (first.analysis_id && first.video_id) {
-            setGbResult(
-              `${esc(detail)}。已展示视频 #${esc(first.video_id)} 的检测结果。`,
-              errors.length ? "error" : "ok"
-            );
+            setGbResult(`${esc(detail)}。已加载视频 #${esc(first.video_id)} 的检测结果。`, errors.length ? "err" : "ok");
             toast("国标录制与人形分析完成", "ok");
-            loadResults(first.video_id, $("onlyPerson").checked);
+            loadResults(first.video_id);
           } else if (first.video_id) {
-            setGbResult(
-              `${esc(detail)}。视频 #${esc(first.video_id)} 已导入（未自动分析），可在视频列表点击“分析”。`,
-              errors.length ? "error" : "ok"
-            );
+            setGbResult(`${esc(detail)}。视频 #${esc(first.video_id)} 已导入（未自动分析），可在视频库点击「开始分析」。`, errors.length ? "err" : "ok");
             toast("国标录像已下载并导入", "ok");
-          } else {
-            setGbResult(esc(detail), "ok");
-          }
+          } else setGbResult(esc(detail), "ok");
         } else {
           const message = task.error || task.message || "未知错误";
-          setGbResult(`国标录制失败：${esc(message)}`, "error");
-          toast("国标录制失败：" + message, "error");
+          setGbResult(`国标录制失败：${esc(message)}`, "err");
+          toast("国标录制失败：" + message, "err");
         }
       });
     } catch (err) {
-      setGbResult(`提交国标录制失败：${esc(err.message)}`, "error");
-      toast("提交国标录制失败：" + err.message, "error");
+      setGbResult(`提交国标录制失败：${esc(err.message)}`, "err");
+      toast("提交国标录制失败：" + err.message, "err");
     } finally {
-      button.disabled = false;
+      if (button) button.disabled = false;
     }
   }
 
   async function manualGbInvite() {
     let channel;
-    try {
-      channel = selectedGbChannel();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
+    try { channel = selectedGbChannel(); } catch (err) { toast(err.message, "err"); return; }
     const button = $("gbInvite");
-    button.disabled = true;
+    if (button) button.disabled = true;
     try {
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/invite`,
-        { method: "POST" }
-      );
-      setGbResult(
-        `已发送手动 INVITE（单路）：${esc(channel.label)}，状态 ${esc(data.status || "invite_sent")}。` +
-          "若不再需要，请立即点击“手动 BYE”停止取流。",
-        "info"
-      );
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/invite`, { method: "POST" });
+      setGbResult(`已发送手动 INVITE（单路）：${esc(channel.label)}，状态 ${esc(data.status || "invite_sent")}。若不再需要，请立即点击「手动 BYE」停止取流。`, "info");
       toast("已发送单路 INVITE", "ok");
     } catch (err) {
-      setGbResult(`发送 INVITE 失败：${esc(err.message)}`, "error");
-      toast("发送 INVITE 失败：" + err.message, "error");
-    } finally {
-      button.disabled = false;
-    }
+      setGbResult(`发送 INVITE 失败：${esc(err.message)}`, "err");
+      toast("发送 INVITE 失败：" + err.message, "err");
+    } finally { if (button) button.disabled = false; }
   }
 
   async function manualGbBye() {
     let channel;
-    try {
-      channel = selectedGbChannel();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
+    try { channel = selectedGbChannel(); } catch (err) { toast(err.message, "err"); return; }
     const button = $("gbBye");
-    button.disabled = true;
+    if (button) button.disabled = true;
     try {
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/bye`,
-        { method: "POST" }
-      );
-      setGbResult(
-        `已发送 BYE：${esc(channel.label)}，状态 ${esc(data.status || "bye_sent")}。`,
-        "ok"
-      );
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/bye`, { method: "POST" });
+      setGbResult(`已发送 BYE：${esc(channel.label)}，状态 ${esc(data.status || "bye_sent")}。`, "ok");
       toast("已发送 BYE", "ok");
       loadGbRecords();
     } catch (err) {
-      setGbResult(`发送 BYE 失败：${esc(err.message)}`, "error");
-      toast("发送 BYE 失败：" + err.message, "error");
-    } finally {
-      button.disabled = false;
-    }
+      setGbResult(`发送 BYE 失败：${esc(err.message)}`, "err");
+      toast("发送 BYE 失败：" + err.message, "err");
+    } finally { if (button) button.disabled = false; }
   }
 
   async function importGbRecording(recordingId, button) {
-    let channel;
-    let options;
+    let channel, options;
     try {
       channel = selectedGbChannel();
       options = analysisOptions();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
+    } catch (err) { toast(err.message, "err"); return; }
     if (button) button.disabled = true;
     try {
       const payload = Object.assign({}, options, {
-        auto_analyze: $("gbAutoAnalyze").checked,
+        auto_analyze: $("gbAutoAnalyze") ? $("gbAutoAnalyze").checked : true,
       });
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/recordings/${encodeURIComponent(recordingId)}/import`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }
-      );
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/recordings/${encodeURIComponent(recordingId)}/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
       toast("录像下载导入任务已提交", "ok");
-      setGbResult(
-        `已提交录制片段下载导入：${esc(recordingId)}，下载后自动进入分析流水线…`,
-        "info"
-      );
+      setGbResult(`已提交录制片段下载导入：${esc(recordingId)}，下载后自动进入分析流水线…`, "info");
+      loadTasks();
       watchTask(data.task_id, `国标录像导入：${String(recordingId).slice(-10)}`, (task) => {
-        loadVideos();
-        loadTasks();
-        loadGbRecords();
+        loadVideos(); loadTasks(); loadGbRecords();
         if (task.status === "succeeded") {
-          const result = task.result || {};
-          const first = (result.videos || [])[0] || {};
+          const first = ((task.result || {}).videos || [])[0] || {};
           if (first.analysis_id && first.video_id) {
-            setGbResult(
-              `下载并分析完成：视频 #${esc(first.video_id)}，分析 #${esc(first.analysis_id)}。`,
-              "ok"
-            );
+            setGbResult(`下载并分析完成：视频 #${esc(first.video_id)}，分析 #${esc(first.analysis_id)}。`, "ok");
             toast("国标录像下载并分析完成", "ok");
-            loadResults(first.video_id, $("onlyPerson").checked);
+            loadResults(first.video_id);
           } else if (first.video_id) {
             setGbResult(`下载并导入完成：视频 #${esc(first.video_id)}（未自动分析）。`, "ok");
-          } else {
-            setGbResult("任务完成但未返回视频信息。", "error");
-          }
+          } else setGbResult("任务完成但未返回视频信息。", "err");
         } else {
           const message = task.error || task.message || "未知错误";
-          setGbResult(`下载导入失败：${esc(message)}`, "error");
-          toast("下载导入失败：" + message, "error");
+          setGbResult(`下载导入失败：${esc(message)}`, "err");
+          toast("下载导入失败：" + message, "err");
         }
       });
     } catch (err) {
-      setGbResult(`提交下载导入失败：${esc(err.message)}`, "error");
-      toast("提交下载导入失败：" + err.message, "error");
-    } finally {
-      if (button) button.disabled = false;
-    }
+      setGbResult(`提交下载导入失败：${esc(err.message)}`, "err");
+      toast("提交下载导入失败：" + err.message, "err");
+    } finally { if (button) button.disabled = false; }
   }
 
-  // ---------------- 人形活动索引 / 播放 / 下载 ----------------
+  // ---------------- NVR 已保存录像 ----------------
 
-  function toIsoFromInput(id, label) {
-    const raw = $(id).value;
+  function toLocalInputValue(date) {
+    const d = date instanceof Date ? date : new Date(date);
+    return fmtLocalInput(d);
+  }
+  function resetNvrRange() {
+    const end = new Date();
+    end.setMilliseconds(0);
+    const start = new Date(end.getTime() - 24 * 3600 * 1000);
+    if ($("nvrStart")) $("nvrStart").value = toLocalInputValue(start);
+    if ($("nvrEnd")) $("nvrEnd").value = toLocalInputValue(end);
+  }
+  function initNvrHistoryDefaults() {
+    if (!$("nvrStart") || !$("nvrStart").value || !$("nvrEnd") || !$("nvrEnd").value) resetNvrRange();
+    if ($("nvrFallbackText")) $("nvrFallbackText").textContent = NVR_FALLBACK_TEXT;
+  }
+  function nvrIsoFromInput(id, label) {
+    const raw = $(id) ? $(id).value : "";
     if (!raw) throw new Error(`${label}不能为空`);
     const date = new Date(raw);
     if (Number.isNaN(date.getTime())) throw new Error(`${label}格式无效`);
     return date.toISOString();
   }
+  function setNvrResult(html, kind) {
+    const box = $("nvrResult");
+    if (!box) return;
+    box.className = "alert " + (kind === "ok" ? "ok" : kind === "err" ? "err" : "info");
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  }
+  function showNvrFallback(detail) {
+    const box = $("nvrFallback");
+    const text = $("nvrFallbackText");
+    if (!box || !text) return;
+    if (detail) {
+      const reason = String(detail).replace(/如需继续分析[\s\S]*$/, "").trim();
+      text.innerHTML = `拉取失败：<strong>${esc(reason || detail)}</strong><br>${esc(NVR_FALLBACK_TEXT)}`;
+    } else text.textContent = NVR_FALLBACK_TEXT;
+    box.classList.remove("hidden");
+  }
+  function hideNvrFallback() {
+    const box = $("nvrFallback");
+    if (box) box.classList.add("hidden");
+    if ($("nvrFallbackText")) $("nvrFallbackText").textContent = NVR_FALLBACK_TEXT;
+  }
+  function resetNvrResults() {
+    state.nvr.records = [];
+    state.nvr.query = null;
+    state.nvr.loading = false;
+    if ($("nvrRecordsBody")) $("nvrRecordsBody").innerHTML = `<tr><td colspan="6" class="hint" style="text-align:center;padding:18px">点击「查询 NVR 录像」查看该通道在该时段的可拉取录像。</td></tr>`;
+    if ($("nvrRecordsCount")) $("nvrRecordsCount").textContent = "";
+    if ($("nvrResult")) { $("nvrResult").classList.add("hidden"); $("nvrResult").innerHTML = ""; }
+    hideNvrFallback();
+  }
+  function renderNvrState() {
+    const r = state.nvr;
+    if ($("nvrResult")) {
+      if (r.loading) {
+        $("nvrResult").className = "alert info";
+        $("nvrResult").textContent = "正在查询 NVR 已保存录像（只读 RecordInfo）…";
+        $("nvrResult").classList.remove("hidden");
+      }
+    }
+    if (!r.query) return;
+    const q = r.query;
+    const records = r.records || [];
+    if ($("nvrRecordsCount")) $("nvrRecordsCount").textContent = `共 ${records.length} 段 · ${q.channelName || q.channelId} · ${fmtIso(q.start)} ~ ${fmtIso(q.end)}`;
+    if ($("nvrRecordsBody")) {
+      if (!records.length) $("nvrRecordsBody").innerHTML = `<tr><td colspan="6" class="hint" style="text-align:center;padding:18px">该时间范围内未查询到 NVR 已保存录像。</td></tr>`;
+      else {
+        $("nvrRecordsBody").innerHTML = records.map((rec, i) => `<tr>
+          <td>${i + 1}</td><td class="mono">${esc(rec.name || "-")}</td>
+          <td>${esc(fmtIso(rec.start_time))}</td><td>${esc(fmtIso(rec.end_time))}</td>
+          <td>${esc(fmtSeconds(rec.duration_sec))}</td>
+          <td class="actions-cell"><button class="btn btn-sm btn-primary" type="button" data-act="nvr-fetch" data-index="${i}">拉取并分析</button></td></tr>`).join("");
+      }
+    }
+  }
+
+  async function queryNvrRecords() {
+    let channel, startIso, endIso;
+    try {
+      channel = selectedNvrChannel();
+      startIso = nvrIsoFromInput("nvrStart", "开始时间");
+      endIso = nvrIsoFromInput("nvrEnd", "结束时间");
+      const startMs = Date.parse(startIso), endMs = Date.parse(endIso);
+      if (endMs <= startMs) throw new Error("结束时间必须晚于开始时间");
+      if (endMs - startMs > 7 * 24 * 3600 * 1000) throw new Error("查询时间范围不能超过 7 天");
+    } catch (err) {
+      setNvrResult(`查询参数错误：${esc(err.message)}`, "err");
+      toast(err.message, "err");
+      return;
+    }
+    const button = $("nvrQuery");
+    const originalText = button ? button.textContent : "";
+    if (button) { button.disabled = true; button.textContent = "查询中…"; }
+    hideNvrFallback();
+    state.nvr.loading = true;
+    state.nvr.records = [];
+    state.nvr.query = null;
+    setNvrResult(`正在查询 NVR 已保存录像：${esc(channel.label)}…`, "info");
+    try {
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/records?start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`);
+      state.nvr.loading = false;
+      state.nvr.records = Array.isArray(data.records) ? data.records : [];
+      state.nvr.query = { channelId: channel.channelId, channelName: data.channel_name || channel.label, start: data.start, end: data.end };
+      renderNvrState();
+      if (!state.nvr.records.length) {
+        setNvrResult(`该时间范围内未查询到 NVR 录像：${esc(channel.label)}（${esc(fmtIso(data.start))} ~ ${esc(fmtIso(data.end))}）。可能设备未在该时段录像，请调整时间重试；也可从 MiBeeNvr 或客户端导出后使用「导入检测」。`, "info");
+      } else {
+        setNvrResult(`查询成功：共 ${esc(data.count ?? state.nvr.records.length)} 段 NVR 录像（${esc(fmtIso(data.start))} ~ ${esc(fmtIso(data.end))}）。选择一段点击「拉取并分析」。`, "ok");
+      }
+    } catch (err) {
+      state.nvr.loading = false;
+      state.nvr.records = [];
+      state.nvr.query = null;
+      renderNvrState();
+      setNvrResult(`查询 NVR 已保存录像失败：${esc(err.message)}`, "err");
+      showNvrFallback(err.message);
+      toast("查询 NVR 录像失败：" + err.message, "err");
+    } finally {
+      if (button) { button.disabled = false; button.textContent = originalText; }
+    }
+  }
+
+  async function fetchNvrRecord(index, button) {
+    const rec = (state.nvr.records || [])[Number(index)];
+    if (!rec) { toast("请先查询 NVR 录像并选择一段", "err"); return; }
+    let channel, options, startIso, endIso, mode;
+    try {
+      const q = state.nvr.query || {};
+      channel = q.channelId
+        ? { channelId: q.channelId, label: q.channelName || q.channelId }
+        : selectedNvrChannel();
+      options = analysisOptions();
+      const recStart = Date.parse(rec.start_time), recEnd = Date.parse(rec.end_time);
+      if (!Number.isFinite(recStart) || !Number.isFinite(recEnd) || recEnd <= recStart) throw new Error("该录像片段时间无效，无法拉取");
+      let startMs = recStart, endMs = recEnd;
+      if (q.channelId === channel.channelId) {
+        const qStart = Date.parse(q.start), qEnd = Date.parse(q.end);
+        const interStart = Math.max(recStart, qStart), interEnd = Math.min(recEnd, qEnd);
+        if (Number.isFinite(interStart) && Number.isFinite(interEnd) && interEnd > interStart) {
+          startMs = interStart; endMs = interEnd;
+        }
+      }
+      startIso = new Date(startMs).toISOString();
+      endIso = new Date(endMs).toISOString();
+      mode = $("nvrMode") ? $("nvrMode").value : "playback";
+    } catch (err) { toast(err.message, "err"); return; }
+    if (button) button.disabled = true;
+    const modeLabel = mode === "download" ? "下载" : "回放";
+    hideNvrFallback();
+    setNvrResult(`正在提交 NVR 历史录像拉取任务：${esc(channel.label)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}，${esc(modeLabel)}）…`, "info");
+    try {
+      const payload = Object.assign({}, options, {
+        start: startIso, end: endIso, mode,
+        auto_analyze: $("nvrAutoAnalyze") ? $("nvrAutoAnalyze").checked : true,
+      });
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/records/fetch`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      toast("NVR 历史录像拉取任务已提交", "ok");
+      setNvrResult(`已提交 NVR 历史录像${esc(modeLabel)}任务：${esc(channel.label)}。单路拉取结束后会自动下载导入并进入人形检测流水线，进度见任务中心。若设备侧 0 帧/BYE 或超时，会自动停止拉取并给出明确错误与手动兜底。`, "info");
+      loadTasks();
+      watchTask(data.task_id, `NVR 历史录像：${channel.label}`, (task) => {
+        loadVideos(); loadTasks(); loadHealth(); loadGbRecords();
+        if (task.status === "succeeded") {
+          const result = task.result || {};
+          const videos = result.videos || [];
+          const errors = result.errors || [];
+          const first = videos.find((item) => item.analysis_id) || videos[0] || {};
+          let detail = `NVR 历史录像${modeLabel}完成：生成 ${videos.length} 个视频片段`;
+          if (result.fetch_clamped) detail += `（请求范围超过单次上限，实际拉取 ${fmtIso(result.fetch_start)} ~ ${fmtIso(result.fetch_end)}）`;
+          if (errors.length) detail += `；失败 ${errors.length} 项（${errors[0].message || "未知错误"}）`;
+          if (first.analysis_id && first.video_id) {
+            setNvrResult(`${esc(detail)}。已加载视频 #${esc(first.video_id)} 的检测结果。`, errors.length ? "err" : "ok");
+            toast("NVR 历史录像拉取与人形分析完成", "ok");
+            loadResults(first.video_id);
+          } else if (first.video_id) {
+            setNvrResult(`${esc(detail)}。视频 #${esc(first.video_id)} 已导入（未自动分析），可在视频库点击「开始分析」。`, errors.length ? "err" : "ok");
+            toast("NVR 历史录像已拉取并导入", "ok");
+          } else setNvrResult(esc(detail), "ok");
+        } else {
+          const message = task.error || task.message || "未知错误";
+          setNvrResult(esc(message.startsWith("NVR 历史录像") ? message : `NVR 历史录像${modeLabel}失败：${message}`), "err");
+          showNvrFallback(message);
+          toast("NVR 历史录像拉取失败：" + message, "err");
+        }
+      });
+    } catch (err) {
+      setNvrResult(`提交 NVR 历史录像拉取失败：${esc(err.message)}`, "err");
+      showNvrFallback(err.message);
+      toast("提交 NVR 历史录像拉取失败：" + err.message, "err");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  // ---------------- 活动回放：限制 / 范围 / 扫描 / 活动段 ----------------
 
   function actLimits() {
-    const cfg = (state.config && state.config.activity) || state.activity || {};
+    const cfg = (state.config && state.config.activity) || {};
+    const scanHours = Number(cfg.scan_max_hours ?? 24);
+    const dlMb = Number(cfg.download_max_mb ?? 200);
     return {
       sampleFps: Number(cfg.sample_fps ?? 1),
       mergeGap: Number(cfg.merge_gap_sec ?? 30),
       chunkSec: Number(cfg.chunk_sec ?? 60),
-      scanMaxHours: Number(cfg.scan_max_hours ?? 24),
-      scanMaxSec: Number(cfg.scan_max_sec ?? (cfg.scan_max_hours ?? 24) * 3600),
+      scanMaxHours: scanHours,
+      scanMaxSec: Number(cfg.scan_max_sec ?? scanHours * 3600),
       playbackMaxSec: Number(cfg.playback_max_sec ?? 600),
       playbackTtlSec: Number(cfg.playback_ttl_sec ?? 300),
       downloadMaxSec: Number(cfg.download_max_sec ?? 600),
-      downloadMaxMb: Number(cfg.download_max_mb ?? 200),
+      downloadMaxMb: dlMb,
+      downloadMaxBytes: Number(cfg.download_max_bytes ?? dlMb * 1024 * 1024),
       downloadTtlSec: Number(cfg.download_ttl_sec ?? 600),
     };
   }
 
-  function renderActivityConfig(config) {
-    if (!$("actBanner")) return;
-    const cfg = (config && config.activity) || {};
-    state.activity = cfg;
+  function initActivityRanges() {
+    const now = new Date();
+    now.setMilliseconds(0);
+    const start = new Date(now.getTime() - 3600 * 1000);
+    state.act.range = "lastHour";
+    state.act.customStart = fmtLocalInput(start);
+    state.act.customEnd = fmtLocalInput(now);
+    if ($("actCustomStart")) $("actCustomStart").value = state.act.customStart;
+    if ($("actCustomEnd")) $("actCustomEnd").value = state.act.customEnd;
+    const dlEnd = new Date(now.getTime());
+    const dlStart = new Date(now.getTime() - 5 * 60 * 1000);
+    state.act.dlStart = fmtLocalInput(dlStart);
+    state.act.dlEnd = fmtLocalInput(dlEnd);
+    if ($("actDlStart")) $("actDlStart").value = state.act.dlStart;
+    if ($("actDlEnd")) $("actDlEnd").value = state.act.dlEnd;
+    syncActRangeButtons();
+  }
+
+  function syncActRangeButtons() {
+    $$('[data-act="act-range"]').forEach((btn) => {
+      const on = btn.dataset.range === state.act.range;
+      btn.classList.toggle("btn-primary", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+  }
+
+  function applyActPreset(range) {
+    if (!["lastHour", "today", "yesterday", "custom"].includes(range)) return;
+    if (range !== "custom") {
+      const now = new Date();
+      now.setMilliseconds(0);
+      let start, end;
+      if (range === "today") {
+        start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+        end = now;
+      } else if (range === "yesterday") {
+        const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0);
+        start = y;
+        end = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59);
+      } else {
+        end = now;
+        start = new Date(now.getTime() - 3600 * 1000);
+      }
+      state.act.customStart = fmtLocalInput(start);
+      state.act.customEnd = fmtLocalInput(end);
+      if ($("actCustomStart")) $("actCustomStart").value = state.act.customStart;
+      if ($("actCustomEnd")) $("actCustomEnd").value = state.act.customEnd;
+    }
+    state.act.range = range;
+    state.act.scanError = null;
+    syncActRangeButtons();
+    updateScanStatus("", "");
+    renderScanPanel();
+    loadActivitySegments();
+  }
+
+  function readActRangeInputs() {
+    if ($("actCustomStart")) state.act.customStart = $("actCustomStart").value;
+    if ($("actCustomEnd")) state.act.customEnd = $("actCustomEnd").value;
+  }
+
+  function actRange() {
+    readActRangeInputs();
     const lim = actLimits();
-    const gb = (config && config.gb28181) || {};
-    const banner = $("actBanner");
-    if (gb.configured === false) {
-      banner.className = "alert alert-error";
-      banner.textContent =
-        "未配置 MiBeeNvr 国标接口：无法扫描/播放/下载。请在本机 .env 配置 MIBEENVR_* 后重启服务（所有视频流量只走 VPS MiBeeNvr 国标平台，不调用乐橙云）。";
-    } else {
-      banner.className = "alert alert-ok";
-      banner.textContent =
-        `MiBeeNvr 国标接口已配置（${gb.base_url || "http://127.0.0.1:19090"}）；` +
-        "所有视频流量只走 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云。";
+    const sRaw = state.act.customStart, eRaw = state.act.customEnd;
+    if (!sRaw || !eRaw) return { valid: false, error: "请填写开始与结束时间。" };
+    const sd = parseLocalInput(sRaw), ed = parseLocalInput(eRaw);
+    if (!sd || !ed) return { valid: false, error: "开始/结束时间格式无效，请重新选择。" };
+    if (ed <= sd) return { valid: false, error: "结束时间必须晚于开始时间。" };
+    const durationSec = (ed.getTime() - sd.getTime()) / 1000;
+    if (durationSec > lim.scanMaxSec) {
+      return {
+        valid: false,
+        error: `单次扫描时间范围不能超过 ${lim.scanMaxHours} 小时（当前 ${(durationSec / 3600).toFixed(1)} 小时），请缩小时间范围后分多次扫描。`,
+      };
     }
-    if ($("actLimitsHint")) {
-      $("actLimitsHint").textContent =
-        `单次扫描最多 ${lim.scanMaxHours} 小时；固定 ${lim.sampleFps} fps 采样，相邻检出 ≤${lim.mergeGap} 秒合并；` +
-        `按 ≤${lim.chunkSec} 秒分块串行拉流；已完成分块复用缓存，可断点续扫。`;
-    }
-    if ($("actDlLimits")) {
-      $("actDlLimits").textContent =
-        `单次播放/下载最长 ${Math.round(lim.playbackMaxSec / 60)} 分钟（${lim.playbackMaxSec} 秒），文件大小上限 ${lim.downloadMaxMb} MB；` +
-        `原始 MP4（H.265）不转码；临时文件闲置 ${lim.playbackTtlSec}/${lim.downloadTtlSec} 秒自动清理；超出上限会给出中文错误提示。`;
-    }
-    if ($("actTrafficNote")) {
-      $("actTrafficNote").textContent =
-        `所有视频流量只经 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云；` +
-        `固定 ${lim.sampleFps} fps 采样，相邻检出 ≤${lim.mergeGap} 秒合并为同一段。`;
-    }
-  }
-
-  function resetActivityScanRange() {
-    const end = new Date();
-    end.setMilliseconds(0);
-    const start = new Date(end.getTime() - 3600 * 1000);
-    $("actStart").value = toLocalInputValue(start);
-    $("actEnd").value = toLocalInputValue(end);
-  }
-
-  function resetActivityDownloadRange() {
-    const end = new Date();
-    end.setMilliseconds(0);
-    const start = new Date(end.getTime() - 600 * 1000);
-    $("actDlStart").value = toLocalInputValue(start);
-    $("actDlEnd").value = toLocalInputValue(end);
-  }
-
-  function initActivityDefaults() {
-    if (!$("actStart").value || !$("actEnd").value) resetActivityScanRange();
-    if (!$("actDlStart").value || !$("actDlEnd").value) resetActivityDownloadRange();
-  }
-
-  function syncActivityChannels() {
-    const select = $("actChannel");
-    if (!select) return;
-    const previous = select.value;
-    if (!state.gbChannels.length) {
-      select.innerHTML = `<option value="">未获取到通道（请先在上方刷新设备与通道）</option>`;
-      return;
-    }
-    select.innerHTML = state.gbChannels
-      .map((ch) => `<option value="${esc(ch.id)}">${esc(ch.name || ch.id)}（${esc(ch.id)}）</option>`)
-      .join("");
-    if (previous && state.gbChannels.some((ch) => String(ch.id) === String(previous))) {
-      select.value = previous;
-    }
-  }
-
-  function selectedActivityChannel() {
-    const select = $("actChannel");
-    const channelId = select.value;
-    if (!channelId) throw new Error("请先在上方刷新设备与通道，并在本区块选择通道");
-    const channel = state.gbChannels.find((item) => String(item.id) === String(channelId));
     return {
-      channelId,
-      label: channel ? `${channel.name || channel.id}（${channel.id}）` : channelId,
+      valid: true,
+      startDate: sd, endDate: ed, startIso: sd.toISOString(), endIso: ed.toISOString(), durationSec,
+      label: `${fmtIso(sd.toISOString())} ~ ${fmtIso(ed.toISOString())}（跨度 ${(durationSec / 3600).toFixed(2)} 小时）`,
     };
   }
 
-  function showActAlert(id, text, kind) {
-    const box = $(id);
+  function updateScanStatus(text, kind) {
+    const box = $("actScanStatus");
     if (!box) return;
-    box.className =
-      "alert " + (kind === "ok" ? "alert-ok" : kind === "error" ? "alert-error" : "alert-info");
+    if (!text) {
+      box.classList.add("hidden");
+      box.textContent = "";
+      return;
+    }
+    box.className = "alert " + (kind === "ok" ? "ok" : kind === "err" ? "err" : "info");
     box.textContent = text;
     box.classList.remove("hidden");
   }
 
-  function setActProgress(percent, text) {
-    const wrap = $("actProgressWrap");
-    if (!wrap) return;
-    wrap.classList.remove("hidden");
-    const value = Math.max(0, Math.min(100, Number(percent || 0)));
-    $("actProgressBar").style.width = value.toFixed(1) + "%";
-    $("actProgressText").textContent = text || "";
+  function scanChunkStats() {
+    const data = state.act.scanData || {};
+    const chunks = Array.isArray(data.chunks) ? data.chunks : [];
+    const total = chunks.length;
+    const succeeded = chunks.filter((c) => c.status === "succeeded").length;
+    const reused = chunks.filter((c) => c.reused).length;
+    const failed = chunks.filter((c) => c.status === "failed").length;
+    const cancelled = chunks.filter((c) => c.status === "cancelled").length;
+    const done = succeeded + failed + cancelled;
+    const coverage = data.coverage || {};
+    return { total, succeeded, reused, failed, cancelled, done, coverage };
   }
 
-  function stopActScanPoll() {
-    if (state.actScanTimer) {
-      clearTimeout(state.actScanTimer);
-      state.actScanTimer = null;
+  function renderScanPanel() {
+    const panel = $("scanPanel");
+    if (!panel) return;
+    const a = state.act;
+    const scanBtn = $("actScan");
+    if (scanBtn) {
+      scanBtn.disabled = Boolean(a.scanning);
+      scanBtn.textContent = a.scanning ? "扫描中…" : ((a.segments.length || ["done", "cancelled"].includes(a.scanStatus)) ? "重新扫描（按需）" : "开始扫描（按需）");
     }
+    const chSelect = $("actChannel");
+    const awaitable = (() => {
+      try {
+        if (!chSelect || !chSelect.value) return { channelId: "", label: "未选择通道" };
+        return selectedActivityChannel();
+      } catch (err) { return { channelId: "", label: "未选择通道" }; }
+    })();
+    const range = actRange();
+    const stats = scanChunkStats();
+    const data = a.scanData || {};
+    const task = data.task || {};
+    const totalSec = range.valid ? Math.round((range.endDate.getTime() - range.startDate.getTime()) / 1000) : 0;
+    if (a.scanning) {
+      const progress = Math.max(0, Math.min(100, Number(data.progress ?? task.progress ?? (stats.total ? (stats.done / stats.total) * 100 : 0))));
+      const chunkInfo = stats.total
+        ? `分块 ${stats.succeeded}/${stats.total} 已完成（复用 ${stats.reused}）`
+        : "正在准备分块…";
+      const cov = stats.coverage && stats.coverage.covered_percent !== undefined
+        ? ` · 覆盖 ${stats.coverage.covered_percent}%（${fmtSeconds(stats.coverage.covered_seconds)} / ${fmtSeconds(stats.coverage.total_seconds)}）`
+        : "";
+      const etaText = a.scanEta ? ` · 预计剩余约 ${a.scanEta} 秒` : "";
+      panel.innerHTML = `<div class="scan-line"><span><strong>后台扫描中（按需触发）…</strong> ${esc(awaitable.label)} · ${esc(range.valid ? range.label : "自定时段")}</span><span class="row"><span class="mono">${progress.toFixed(0)}%</span><button class="btn btn-sm btn-danger" type="button" data-act="act-scan-cancel" id="actScanCancel" ${a.scanCancelReq ? "disabled" : ""}>${a.scanCancelReq ? "取消请求中…" : "取消扫描"}</button></span></div>
+        <div class="progress" id="actProgressWrap" role="progressbar" aria-valuenow="${progress.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><i id="actProgressBar" style="width:${progress.toFixed(1)}%"></i></div>
+        <div class="scan-line" id="actProgressText"><span>${esc(task.message || "正在扫描（1 fps）…")} · ${esc(chunkInfo)}${esc(cov)}${esc(etaText)}</span><span class="row"><code class="api ok">GET /api/activity/scans/${esc(a.scanTaskId || "{task_id}")}</code></span></div>
+        ${a.scanCancelReq ? `<div class="alert info" id="actScanCancelNote"><strong>已请求取消：</strong>将在当前分块/拉取安全停止后结束（当前与未开始分块标记 cancelled，已完成分块与已发现片段保留；再次扫描同一范围只补扫未覆盖区间）。</div>` : ""}`;
+      return;
+    }
+    if (a.scanStatus === "failed" || a.scanError) {
+      panel.innerHTML = `<div class="alert err"><strong>扫描失败：</strong>${esc(a.scanError || task.error || task.message || "未知错误")}</div>
+        <div class="scan-line"><span class="hint">可调整通道/时间范围后重试；同一时刻只允许 1 个扫描任务（已有运行中任务时返回 409）。</span><span class="row"><code class="api ok">POST /api/activity/scans</code></span></div>`;
+      return;
+    }
+    if (a.scanStatus === "cancelled") {
+      panel.innerHTML = `<div class="scan-line"><span><strong>扫描已取消</strong> · ${esc(awaitable.label)} · ${esc(range.valid ? range.label : "")}</span><span class="row"><span class="pill err">已取消</span><span class="pill">${esc(a.segments.length)} 段已发现</span><code class="api ok">GET /api/activity/scans/${esc(a.scanTaskId || "{task_id}")}</code></span></div>
+        <div class="scan-line"><span>任务状态 <code class="mono">cancelled</code>${task.error ? ` · error=${esc(task.error)}` : ""} · 已完成分块 ${esc(stats.succeeded)}/${esc(stats.total || 0)}（复用 ${esc(stats.reused)}）${stats.coverage && stats.coverage.covered_percent !== undefined ? ` · 覆盖 ${esc(stats.coverage.covered_percent)}%` : ""}，已发现片段保留；未完成分块标记 cancelled，重新扫描同一范围只补扫未覆盖区间（已覆盖分块复用缓存）。</span></div>`;
+      return;
+    }
+    if (a.scanStatus === "done" && data.task) {
+      const cov = stats.coverage && stats.coverage.covered_percent !== undefined ? stats.coverage.covered_percent : 0;
+      const totalDur = a.segments.reduce((n, s) => n + Number(s.duration_sec || 0), 0);
+      const maxP = a.segments.reduce((m, s) => Math.max(m, Number(s.max_persons || 0)), 0);
+      const samples = a.segments.reduce((n, s) => n + Number(s.samples || 0), 0);
+      panel.innerHTML = `<div class="scan-line"><span><strong>扫描完成</strong> · ${esc(awaitable.label)} · ${esc(range.valid ? range.label : "")}</span><span class="row"><span class="pill ${a.segments.length ? "ok" : "muted"}">${esc(a.segments.length)} 段活动</span><code class="api ok">GET /api/activity/scans/${esc(a.scanTaskId || "{task_id}")}</code></span></div>
+        <div class="scan-line"><span>${esc(task.message || "扫描完成")} · 分块 ${esc(stats.succeeded)}/${esc(stats.total || 0)}（复用 ${esc(stats.reused)}）· 覆盖 ${esc(cov)}% · 共 ${esc(a.segments.length)} 段 · 累计 ${esc(fmtDuration(totalDur))} · 单段最多 ${esc(maxP)} 人 · 检出采样帧 ${esc(samples)} 帧 · 相邻 ≤${esc(actLimits().mergeGap)} 秒已由后端合并</span></div>`;
+      return;
+    }
+    if (!range.valid) {
+      panel.innerHTML = `<div class="alert err"><strong>无法扫描（400）：</strong>${esc(range.error)}</div>
+        <div class="scan-line"><span class="hint">单次扫描范围最多 ${esc(actLimits().scanMaxHours)} 小时；请缩短自定义起止时间或改用预设范围后重新点击「开始扫描（按需）」。同一时刻只允许 1 个扫描任务（已有运行中任务时返回 409）。</span></div>`;
+      return;
+    }
+    panel.innerHTML = `<div class="scan-line"><span><strong>${a.segments.length ? "已加载已有活动段" : "尚未扫描"}</strong> · 已选 ${esc(awaitable.label)} · ${esc(range.label)}</span><span class="row"><span class="pill">等待按需触发</span><code class="api ok">POST /api/activity/scans</code><code class="api ok">GET /api/activity/config</code></span></div>
+      <div class="scan-line"><span class="hint">本模块不会自动全量扫描：点击「开始扫描（按需）」后调用 POST /api/activity/scans（202），固定 ${esc(actLimits().sampleFps)} fps、分块 ${esc(actLimits().chunkSec)} 秒串行拉取（单次范围 ≤${esc(actLimits().scanMaxHours)} 小时），进度/预计剩余时间/分块通过 GET /api/activity/scans/{task_id} 轮询；相邻间隔 ≤${esc(actLimits().mergeGap)} 秒的活动段由后端自动合并为一段。扫描只写活动索引，不写入视频库、不产生 video 记录。</span></div>`;
   }
 
   async function startActivityScan() {
+    const a = state.act;
+    if (a.scanning) { toast("已有扫描任务正在进行（409）：请等待完成或先取消当前扫描", "err"); return; }
     let channel;
-    let startIso;
-    let endIso;
-    try {
-      channel = selectedActivityChannel();
-      startIso = toIsoFromInput("actStart", "扫描开始时间");
-      endIso = toIsoFromInput("actEnd", "扫描结束时间");
-      const duration = (Date.parse(endIso) - Date.parse(startIso)) / 1000;
-      if (!(duration > 0)) throw new Error("扫描结束时间必须晚于开始时间");
-      const lim = actLimits();
-      if (duration > lim.scanMaxSec) {
-        throw new Error(
-          `单次扫描最多 ${lim.scanMaxHours} 小时（当前 ${(duration / 3600).toFixed(1)} 小时），请缩小时间范围后分多次扫描`
-        );
-      }
-    } catch (err) {
-      showActAlert("actScanStatus", err.message, "error");
-      toast(err.message, "error");
+    try { channel = selectedActivityChannel(); } catch (err) {
+      a.scanError = err.message;
+      updateScanStatus(err.message, "err");
+      toast(err.message, "err");
+      renderScanPanel();
       return;
     }
-    stopActScanPoll();
-    state.actScanSeq += 1;
-    const seq = state.actScanSeq;
-    const button = $("actScan");
-    button.disabled = true;
-    $("actScanCancel").classList.remove("hidden");
-    $("actSegmentsWrap").classList.add("hidden");
-    setActProgress(1, "正在提交扫描任务…");
-    showActAlert("actScanStatus", `正在扫描：${channel.label}（${fmtIso(startIso)} ~ ${fmtIso(endIso)}）…`, "info");
+    const range = actRange();
+    if (!range.valid) {
+      a.scanStatus = "failed";
+      a.scanError = range.error;
+      updateScanStatus("无法扫描：" + range.error, "err");
+      toast(range.error, "err");
+      renderScanPanel();
+      return;
+    }
+    if (a.download.status === "running") { toast("下载任务进行中（全局串行锁），请等待完成后再扫描", "err"); return; }
+    await closePlayback(true);
+    a.scanSeq += 1;
+    const seq = a.scanSeq;
+    a.scanning = true;
+    a.scanCancelReq = false;
+    a.scanError = null;
+    a.scanStatus = "running";
+    a.scanTaskId = null;
+    a.scanData = null;
+    a.scanStartedAt = Date.now();
+    a.scanEta = null;
+    a.segments = [];
+    a.segmentsMeta = null;
+    a.selectedSegId = null;
+    updateScanStatus(`正在扫描：${channel.label}（${range.label}）…`, "info");
+    renderScanPanel();
+    renderActivitySegments();
     try {
       const data = await api("/api/activity/scans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel_id: channel.channelId, start: startIso, end: endIso }),
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel_id: channel.channelId, start: range.startIso, end: range.endIso }),
       });
-      if (seq !== state.actScanSeq) return;
-      state.actScanTaskId = data.task_id;
-      setActProgress(Number(data.task && data.task.progress) || 0, "扫描任务已提交，等待开始…");
-      pollActivityScan(data.task_id, seq);
+      if (seq !== a.scanSeq) return;
+      a.scanTaskId = data.task_id;
+      a.scanData = { task: data.task || {}, chunks: [], coverage: null, progress: Number((data.task && data.task.progress) || 0), message: (data.task && data.task.message) || "" };
+      renderScanPanel();
+      loadTasks();
+      scheduleScanPoll(data.task_id, seq);
     } catch (err) {
-      if (seq !== state.actScanSeq) return;
-      state.actScanTaskId = null;
-      button.disabled = false;
-      $("actScanCancel").classList.add("hidden");
-      showActAlert("actScanStatus", `提交扫描失败：${err.message}`, "error");
-      toast("提交扫描失败：" + err.message, "error");
+      if (seq !== a.scanSeq) return;
+      a.scanning = false;
+      a.scanStatus = "failed";
+      a.scanError = err.message;
+      updateScanStatus(`提交扫描失败${err.status === 409 ? "（409 串行锁）" : ""}：${err.message}`, "err");
+      toast("提交扫描失败：" + err.message, "err");
+      renderScanPanel();
     }
   }
 
+  function stopScanPoll() {
+    if (state.act.scanTimer) { clearTimeout(state.act.scanTimer); state.act.scanTimer = null; }
+  }
+  function scheduleScanPoll(taskId, seq) {
+    stopScanPoll();
+    state.act.scanTimer = setTimeout(() => pollActivityScan(taskId, seq), 1000);
+  }
+
   async function pollActivityScan(taskId, seq) {
-    if (seq !== state.actScanSeq || state.actScanTaskId !== taskId) return;
+    const a = state.act;
+    if (seq !== a.scanSeq || !a.scanning || a.scanTaskId !== taskId) return;
     try {
       const data = await api(`/api/activity/scans/${encodeURIComponent(taskId)}`);
-      if (seq !== state.actScanSeq) return;
+      if (seq !== a.scanSeq || !a.scanning || a.scanTaskId !== taskId) return;
+      a.scanData = data;
       const task = data.task || {};
-      const progress = Math.max(0, Math.min(100, Number(data.progress ?? task.progress ?? 0)));
       const chunks = data.chunks || [];
+      const total = chunks.length;
       const done = chunks.filter((c) => ["succeeded", "failed", "cancelled"].includes(c.status)).length;
-      const reused = chunks.filter((c) => c.reused).length;
-      const cov = data.coverage
-        ? `；覆盖 ${data.coverage.covered_percent}%（${fmtSeconds(data.coverage.covered_seconds)}）`
-        : "";
-      setActProgress(
-        progress,
-        `${task.message || "扫描中…"}（分块已完成 ${done}/${chunks.length || "?"}，复用 ${reused}${cov}）`
-      );
+      const progress = Math.max(0, Math.min(100, Number(data.progress ?? task.progress ?? (total ? (done / total) * 100 : 0))));
+      if (progress > 0) {
+        const elapsed = (Date.now() - a.scanStartedAt) / 1000;
+        a.scanEta = Math.max(1, Math.round((elapsed / progress) * (100 - progress)));
+      }
       if (["succeeded", "failed", "cancelled"].includes(task.status)) {
         finishActivityScan(task, data);
         return;
       }
-      state.actScanTimer = setTimeout(() => pollActivityScan(taskId, seq), 1000);
+      renderScanPanel();
+      scheduleScanPoll(taskId, seq);
     } catch (err) {
-      if (seq !== state.actScanSeq) return;
-      finishActivityScan({ status: "failed", error: err.message, message: err.message }, null);
+      if (seq !== a.scanSeq) return;
+      const task = (a.scanData && a.scanData.task) || { status: "failed", error: err.message, message: err.message };
+      finishActivityScan(task, a.scanData);
     }
   }
 
   function finishActivityScan(task, data) {
-    stopActScanPoll();
-    state.actScanTaskId = null;
-    if ($("actScanCancel")) $("actScanCancel").classList.add("hidden");
-    if ($("actScan")) $("actScan").disabled = false;
-    if (task.status === "succeeded") {
-      showActAlert("actScanStatus", `扫描完成：${task.message || ""}`, "ok");
-      if (data && data.coverage) {
-        setActProgress(
-          100,
-          `已扫描覆盖 ${data.coverage.covered_percent}%（${fmtSeconds(data.coverage.covered_seconds)} / ${fmtSeconds(data.coverage.total_seconds)}）`
-        );
-      }
-      loadActivitySegments();
-    } else if (task.status === "cancelled") {
-      showActAlert("actScanStatus", `扫描已取消：${task.message || task.error || "用户取消"}`, "info");
-      loadActivitySegments();
+    const a = state.act;
+    stopScanPoll();
+    a.scanning = false;
+    a.scanCancelReq = false;
+    a.scanEta = null;
+    if (data) a.scanData = data;
+    const status = task.status || "failed";
+    if (status === "succeeded") {
+      a.scanStatus = "done";
+      a.scanError = null;
+      updateScanStatus(`扫描完成：${task.message || "已完成"}`, "ok");
+      toast("人形活动扫描完成", "ok");
+    } else if (status === "cancelled") {
+      a.scanStatus = "cancelled";
+      a.scanError = null;
+      updateScanStatus(`扫描已取消：${task.message || task.error || "用户取消扫描"}（已完成分块与已发现片段保留）`, "info");
+      toast("扫描已取消，已完成分块与已发现片段保留", "info");
     } else {
-      const message = task.error || task.message || "未知错误";
-      showActAlert("actScanStatus", `扫描失败：${message}`, "error");
-      toast("人形活动扫描失败：" + message, "error");
-      loadActivitySegments();
+      a.scanStatus = "failed";
+      a.scanError = task.error || task.message || "未知错误";
+      updateScanStatus(`扫描失败：${a.scanError}`, "err");
+      toast("人形活动扫描失败：" + a.scanError, "err");
     }
+    renderScanPanel();
+    loadTasks();
+    loadActivitySegments();
   }
 
   async function cancelActivityScan() {
-    const taskId = state.actScanTaskId;
-    if (!taskId) {
-      toast("当前没有进行中的扫描任务", "error");
-      return;
-    }
+    const a = state.act;
+    if (!a.scanning || !a.scanTaskId) { toast("当前没有进行中的扫描任务", "err"); return; }
+    if (a.scanCancelReq) return;
     try {
-      const data = await api(`/api/activity/scans/${encodeURIComponent(taskId)}/cancel`, {
-        method: "POST",
-      });
-      showActAlert("actScanStatus", data.message || "已请求取消扫描…", "info");
+      const data = await api(`/api/activity/scans/${encodeURIComponent(a.scanTaskId)}/cancel`, { method: "POST" });
+      a.scanCancelReq = true;
+      updateScanStatus(data.message || "已请求取消扫描，将在当前分块/拉取安全停止后结束", "info");
+      renderScanPanel();
+      toast(data.message || "已请求取消扫描", "info");
     } catch (err) {
-      showActAlert("actScanStatus", `取消扫描失败：${err.message}`, "error");
+      updateScanStatus(`取消扫描失败：${err.message}`, "err");
+      toast("取消扫描失败：" + err.message, "err");
+      renderScanPanel();
     }
-  }
-
-  function renderActivitySegments(data, channel) {
-    const segments = Array.isArray(data.segments) ? data.segments : [];
-    state.actSegments = segments;
-    const wrap = $("actSegmentsWrap");
-    const body = $("actSegmentsBody");
-    wrap.classList.remove("hidden");
-    const cov = data.coverage || {};
-    $("actSegmentsCount").textContent =
-      `共 ${data.count ?? segments.length} 段 · ${channel.label} · ${fmtIso(data.start)} ~ ${fmtIso(data.end)}` +
-      ` · 已覆盖 ${cov.covered_percent ?? 0}%（${fmtSeconds(cov.covered_seconds ?? 0)}）`;
-    if (!segments.length) {
-      body.innerHTML = `<tr><td colspan="9" class="hint">该时间范围内没有已索引的人形活动时间段。可点击“扫描所选时间段人形活动”生成索引；扫描按需拉取 NVR 录像并复用已完成分块。</td></tr>`;
-      return;
-    }
-    body.innerHTML = segments
-      .map((seg, index) => {
-        return `<tr>
-          <td>${esc(fmtIso(seg.start_time))}</td>
-          <td>${esc(fmtIso(seg.end_time))}</td>
-          <td>${esc(fmtSeconds(seg.duration_sec))}</td>
-          <td>${esc(seg.max_persons)}</td>
-          <td>${esc(fmtNum(seg.avg_persons, 1))}</td>
-          <td>${esc(fmtNum(seg.max_confidence, 2))}</td>
-          <td>${esc(seg.samples)} 帧 @${esc(seg.sample_fps)}fps</td>
-          <td>${seg.reused ? '<span class="pill pill-info">复用缓存</span>' : '<span class="pill pill-muted">新检出</span>'}</td>
-          <td>
-            <div class="actions">
-              <button class="btn btn-sm btn-primary" type="button" data-act="play" data-index="${index}">播放</button>
-              <button class="btn btn-sm" type="button" data-act="download-seg" data-index="${index}">填入下载</button>
-            </div>
-          </td>
-        </tr>`;
-      })
-      .join("");
   }
 
   async function loadActivitySegments() {
+    const a = state.act;
     let channel;
-    let startIso;
-    let endIso;
-    try {
-      channel = selectedActivityChannel();
-      startIso = toIsoFromInput("actStart", "查询开始时间");
-      endIso = toIsoFromInput("actEnd", "查询结束时间");
-      if (!(Date.parse(endIso) > Date.parse(startIso))) {
-        throw new Error("查询结束时间必须晚于开始时间");
-      }
-    } catch (err) {
-      showActAlert("actScanStatus", `查询活动时间段失败：${err.message}`, "error");
+    try { channel = selectedActivityChannel(); } catch (err) {
+      a.segments = [];
+      a.segmentsMeta = { error: "请先在上方刷新设备与通道，并选择通道" };
+      renderActivitySegments();
+      renderScanPanel();
+      return;
+    }
+    const range = actRange();
+    if (!range.valid) {
+      a.segments = [];
+      a.segmentsMeta = { error: range.error };
+      renderActivitySegments();
       return;
     }
     try {
-      const params = new URLSearchParams({
-        channel_id: channel.channelId,
-        start: startIso,
-        end: endIso,
-      });
+      const params = new URLSearchParams({ channel_id: channel.channelId, start: range.startIso, end: range.endIso });
       const data = await api(`/api/activity/segments?${params.toString()}`);
-      renderActivitySegments(data, channel);
+      a.segments = Array.isArray(data.segments) ? data.segments : [];
+      a.segmentsMeta = data;
+      if (a.selectedSegId && !a.segments.some((s) => s.id === a.selectedSegId)) a.selectedSegId = null;
+      renderActivitySegments();
+      renderScanPanel();
     } catch (err) {
-      showActAlert("actScanStatus", `查询活动时间段失败：${err.message}`, "error");
-      toast("查询活动时间段失败：" + err.message, "error");
+      a.segments = [];
+      a.segmentsMeta = { error: err.message };
+      renderActivitySegments();
+      toast("查询活动时间段失败：" + err.message, "err");
     }
   }
 
-  function stopActPlaybackPoll() {
-    if (state.actPlaybackTimer) {
-      clearTimeout(state.actPlaybackTimer);
-      state.actPlaybackTimer = null;
+  function localTimeParts(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+      return { dateKey: String(iso || "-").slice(0, 10), clock: String(iso || "-").slice(11, 19), secOfDay: 0, date: d };
     }
+    return {
+      dateKey: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+      clock: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
+      shortClock: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+      secOfDay: d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(),
+      date: d,
+    };
   }
 
-  function showPlayerError(message) {
-    const box = $("actPlayerError");
-    box.textContent = message;
-    box.classList.remove("hidden");
+  function groupSegmentsByDay(segments) {
+    const map = new Map();
+    segments.forEach((seg, idx) => {
+      const start = localTimeParts(seg.start_time);
+      if (!map.has(start.dateKey)) map.set(start.dateKey, []);
+      map.get(start.dateKey).push({ seg, idx, start });
+    });
+    const dates = Array.from(map.keys()).sort().reverse();
+    return dates.map((date) => ({
+      date,
+      items: map.get(date).sort((x, y) => Date.parse(x.seg.start_time) - Date.parse(y.seg.start_time)),
+    }));
   }
+
+  function renderActivitySegments() {
+    const a = state.act;
+    const timeline = $("actTimeline");
+    const wrap = $("segmentsWrap");
+    const hint = $("segmentsHint");
+    if (!timeline || !wrap) return;
+    const segments = a.segments;
+    const meta = a.segmentsMeta || {};
+    const cov = meta.coverage || {};
+    const covText = cov && cov.covered_percent !== undefined
+      ? ` · 已覆盖 ${cov.covered_percent}%（${fmtSeconds(cov.covered_seconds)} / ${fmtSeconds(cov.total_seconds)}）`
+      : "";
+    if (hint) {
+      hint.textContent = a.scanning && !segments.length
+        ? "正在按需扫描…"
+        : `共 ${segments.length} 段${covText}`;
+    }
+    if (meta.error) {
+      timeline.innerHTML = `<div class="empty act-empty-inline">${esc(meta.error)}</div>`;
+      wrap.innerHTML = "";
+      return;
+    }
+    if (!segments.length) {
+      const msg = a.scanning
+        ? "正在按需扫描（1 fps）… 进度与预计剩余时间见上方进度条。"
+        : "尚未发现已索引的人形活动片段。请选择通道与时间范围（跨度 ≤24 小时），点击「开始扫描（按需）」生成索引；不会自动全量扫描。";
+      timeline.innerHTML = `<div class="empty act-empty-inline">${esc(msg)}</div>`;
+      wrap.innerHTML = "";
+      return;
+    }
+    const groups = groupSegmentsByDay(segments);
+    const timelineHtml = [];
+    const listHtml = [];
+    groups.forEach((group) => {
+      let ticks = "";
+      for (let h = 0; h <= 24; h += 2) {
+        const left = ((h / 24) * 100).toFixed(3);
+        ticks += `<span class="hour-tick" style="left:${left}%"></span>`;
+        if (h % 4 === 0) {
+          if (h === 24) ticks += `<span class="hour-lab" style="left:auto;right:4px;transform:none">24</span>`;
+          else ticks += `<span class="hour-lab" style="left:${left}%">${pad(h)}</span>`;
+        }
+      }
+      const blocks = group.items.map(({ seg, idx, start }) => {
+        const left = Math.min(99.2, (start.secOfDay / 86400) * 100);
+        const width = Math.max(0.8, Math.min(100 - left, (Number(seg.duration_sec || 0) / 86400) * 100));
+        const active = a.selectedSegId === seg.id;
+        const title = `${start.shortClock}–${localTimeParts(seg.end_time).shortClock} · ${fmtDuration(seg.duration_sec)} · 最大 ${seg.max_persons} 人 · 最高置信度 ${(Number(seg.max_confidence || 0) * 100).toFixed(0)}% · 原始 H.265 不转码`;
+        return `<button class="act-block ${active ? "active" : ""}" type="button" data-act="play-seg" data-index="${idx}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%" title="${esc(title)}">${esc(fmtDuration(seg.duration_sec))}</button>`;
+      }).join("");
+      const total = group.items.reduce((n, it) => n + Number(it.seg.duration_sec || 0), 0);
+      const maxP = group.items.reduce((m, it) => Math.max(m, Number(it.seg.max_persons || 0)), 0);
+      timelineHtml.push(`<div class="day-group"><div class="day-title">${esc(group.date)}<span>${group.items.length} 段 · 合计 ${esc(fmtDuration(total))} · 最大 ${esc(maxP)} 人</span></div><div class="act-track" role="group" aria-label="${esc(group.date)} 24 小时有人活动时间线">${ticks}${blocks}</div></div>`);
+
+      listHtml.push(`<div class="day-group"><div class="day-title">${esc(group.date)}<span>${group.items.length} 段 · 合计 ${esc(fmtDuration(total))} · 最大 ${esc(maxP)} 人</span></div>`);
+      group.items.forEach(({ seg, idx, start }) => {
+        const end = localTimeParts(seg.end_time);
+        const active = a.selectedSegId === seg.id;
+        const pb = a.playback;
+        const pbLoading = pb.status === "loading" && pb.segId === seg.id;
+        const pbReady = pb.status === "ready" && pb.segId === seg.id;
+        const confMax = (Number(seg.max_confidence || 0) * 100).toFixed(0);
+        const confAvg = (Number(seg.avg_confidence || 0) * 100).toFixed(0);
+        const playLabel = pbLoading ? "◌ 拉取中…" : (pbReady ? "● 已加载播放器" : "▶ 播放");
+        const playableText = "可尝试页内播放：原始 MP4（H.265/HEVC，不转码）；浏览器无法解码时中文提示 + 下载兜底";
+        listHtml.push(`<button class="seg ${active ? "active" : ""}" type="button" data-act="play-seg" data-index="${idx}" aria-pressed="${active}">
+          <span class="time-col">${esc(start.shortClock)}<small>至 ${esc(end.shortClock)}</small><small>${esc(fmtDuration(seg.duration_sec))}</small></span>
+          <span class="bar-col"></span>
+          <span class="seg-body">
+            <span class="seg-title">片段 #${esc(seg.id)} · ${esc(seg.model_name || "模型未知")} <span class="pill ${pbReady ? "ok" : "warn"}">原始 MP4 · H.265 · ${pbReady ? "已加载" : "可播/下载兜底"}</span>${seg.reused ? `<span class="pill info">命中缓存 reused=true</span>` : `<span class="pill">新检出 reused=false</span>`}<span class="seg-play">${esc(playLabel)}</span></span>
+            <span class="seg-meta"><span>起止 <b>${esc(start.clock)}–${esc(end.clock)}</b></span><span>时长 <b>${esc(fmtDuration(seg.duration_sec))}</b>（${esc(fmtSeconds(seg.duration_sec))}）</span><span>最大人数 <b>${esc(seg.max_persons)} 人</b>（均 ${esc(fmtNum(seg.avg_persons, 1))}）</span><span>最高置信度 <b>${esc(confMax)}%</b>（均 ${esc(confAvg)}%）</span></span>
+            <span class="seg-meta"><span>采样 <b>${esc(seg.samples)} 帧</b> @ ${esc(seg.sample_fps)} fps</span><span>可播性：${esc(playableText)}</span><span class="mono">start_time=${esc(seg.start_time)}</span></span>
+          </span>
+        </button>`);
+      });
+      listHtml.push(`</div>`);
+    });
+    timeline.innerHTML = timelineHtml.join("") + `<div class="act-legend"><span><i style="background:#4f6ff0"></i>原始 MP4 · H.265 · 点击片段拉取播放（不支持则提示 + 下载兜底）</span><span>条宽 = 时长 / 24h；相邻间隔 ≤${esc(actLimits().mergeGap)}s 已由后端合并</span></div>`;
+    wrap.innerHTML = listHtml.join("") + `<div class="api-strip" style="margin-top:10px"><code class="api ok">GET /api/activity/segments?channel_id=&amp;start=&amp;end=</code><code class="api ok">POST /api/activity/play</code><code class="api ok">GET /api/tasks/{task_id}</code></div>`;
+  }
+
+  function selectedActivitySegment() {
+    return state.act.segments.find((s) => s.id === state.act.selectedSegId) || null;
+  }
+  function findActSegment(id) {
+    return state.act.segments.find((s) => s.id === id) || null;
+  }
+
+  // ---------------- 活动回放：播放器 ----------------
 
   function videoErrorMessage(video) {
-    const err = video.error;
+    const err = video && video.error;
     if (!err) return "视频无法播放";
     if (err.code === 1) return "视频加载被中止";
     if (err.code === 2) return "网络错误，视频加载失败";
-    if (err.code === 3) {
-      return "浏览器无法解码该视频（活动片段为原始 H.265/HEVC 时不支持）。请点击“下载该文件（原始 MP4，不转码）”用本地播放器（VLC / PotPlayer 等）打开。";
-    }
-    if (err.code === 4) {
-      return "浏览器不支持该视频格式（活动片段为原始 H.265/HEVC 时不支持）。请点击“下载该文件（原始 MP4，不转码）”用本地播放器（VLC / PotPlayer 等）打开。";
-    }
+    if (err.code === 3) return "当前浏览器无法解码该 H.265/HEVC 原始 MP4（不转码，error.code=3 DECODE）。请点击「下载该文件（原始 MP4，不转码）」用本地播放器（VLC / PotPlayer 等）打开。";
+    if (err.code === 4) return "当前浏览器不支持该 H.265/HEVC 原始 MP4（不转码，error.code=4 SRC_NOT_SUPPORTED）。请点击「下载该文件（原始 MP4，不转码）」用本地播放器（VLC / PotPlayer 等）打开。";
     return "视频播放失败";
   }
 
-  async function deletePlaybackTemp(playbackId) {
-    if (!playbackId) return;
-    try {
-      await api(`/api/activity/play/${encodeURIComponent(playbackId)}`, { method: "DELETE" });
-    } catch (err) {
-      // 文件可能已被 TTL 清理；忽略
-    }
-  }
-
-  async function closeActivityPlayback() {
-    state.actPlaybackSeq += 1;
-    stopActPlaybackPoll();
-    const playbackId = state.actPlaybackId;
-    state.actPlaybackId = null;
-    state.actPlaybackTaskId = null;
+  async function closePlayback(silent) {
+    const pb = state.act.playback || actPlaybackIdle();
+    state.act.playbackSeq += 1;
+    if (pb.timer) { clearTimeout(pb.timer); pb.timer = null; }
+    const id = pb.playbackId;
+    const url = pb.deleteUrl || (id ? `/api/activity/play/${encodeURIComponent(id)}` : "");
+    const had = Boolean(id || pb.status === "loading" || pb.status === "ready" || pb.status === "error");
+    const needDelete = Boolean(id && !pb.deleteReason);
+    state.act.playback = actPlaybackIdle(state.act.playbackSeq);
+    state.act.playerNotice = "";
     const video = $("actPlayer");
     if (video) {
-      try {
-        video.pause();
-      } catch (err) {
-        // ignore
-      }
+      try { video.pause(); } catch (err) { /* ignore */ }
       video.removeAttribute("src");
-      try {
-        video.load();
-      } catch (err) {
-        // ignore
+      try { video.load(); } catch (err) { /* ignore */ }
+    }
+    if (needDelete && url) {
+      try { await fetch(url, { method: "DELETE" }); } catch (err) { /* TTL 兜底 */ }
+    }
+    renderPlayer();
+    renderActivitySegments();
+    if (!silent && had) toast(id ? "已关闭播放器并清理播放临时文件（DELETE）" : "已关闭播放器", id ? "ok" : "info");
+  }
+
+  async function handlePlayerEnded() {
+    const pb = state.act.playback;
+    if (!pb || pb.status !== "ready" || !pb.playbackId) return;
+    const id = pb.playbackId;
+    const url = pb.deleteUrl || `/api/activity/play/${encodeURIComponent(id)}`;
+    state.act.playbackSeq += 1;
+    clearTimeout(pb.timer);
+    state.act.playback = actPlaybackIdle(state.act.playbackSeq);
+    state.act.playerNotice = "播放结束（ended），播放临时文件已清理（DELETE delete_url）；不进入视频库。";
+    const video = $("actPlayer");
+    if (video) {
+      try { video.pause(); } catch (err) { /* ignore */ }
+      video.removeAttribute("src");
+      try { video.load(); } catch (err) { /* ignore */ }
+    }
+    try { await fetch(url, { method: "DELETE" }); } catch (err) { /* TTL 兜底 */ }
+    renderPlayer();
+    renderActivitySegments();
+    toast("播放结束，已清理播放临时文件", "ok");
+  }
+
+  function handlePlayerError() {
+    const video = $("actPlayer");
+    const pb = state.act.playback;
+    if (!video || !pb || pb.status !== "ready" || !pb.playbackId) return;
+    if (!video.getAttribute("src")) return;
+    const msg = videoErrorMessage(video);
+    pb.decodeFailed = true;
+    pb.error = msg;
+    pb.message = "浏览器无法解码";
+    renderPlayer();
+    renderActivitySegments();
+    toast("浏览器无法解码该 H.265/HEVC 原始 MP4，请使用下载兜底", "err");
+  }
+
+  function renderPlayer() {
+    const pb = state.act.playback || actPlaybackIdle();
+    const seg = (pb.segId && findActSegment(pb.segId)) || selectedActivitySegment();
+    const sub = $("actPlayerSub");
+    const pill = $("actPlayerPill");
+    const overlay = $("actPlayerOverlay");
+    const errBox = $("actPlayerError");
+    const link = $("actPlayerDownloadLink");
+    const info = $("actPlayerInfo");
+    const closeBtn = $("actPlayerClose");
+    if (sub) {
+      sub.textContent = seg
+        ? `${fmtIso(seg.start_time)} ~ ${fmtIso(seg.end_time)} · 时长 ${fmtSeconds(seg.duration_sec)} · 最大 ${seg.max_persons} 人 · 模型 ${seg.model_name || "-"}`
+        : "从左侧选择一段有人活动的时间段开始播放";
+    }
+    if (pill) {
+      if (pb.status === "loading") { pill.className = "pill info"; pill.textContent = `拉取中 ${Math.round(Number(pb.progress || 0))}%`; }
+      else if (pb.status === "ready" && pb.decodeFailed) { pill.className = "pill err"; pill.textContent = "无法解码 · 可下载兜底"; }
+      else if (pb.status === "ready") { pill.className = "pill ok"; pill.textContent = `播放就绪${pb.codec ? " · " + pb.codec : ""}`; }
+      else if (pb.status === "error") { pill.className = "pill err"; pill.textContent = "拉取失败"; }
+      else { pill.className = "pill"; pill.textContent = "未播放"; }
+    }
+    if (link) {
+      if (pb.downloadUrl && (pb.status === "ready" || pb.status === "error")) {
+        link.href = pb.downloadUrl;
+        link.setAttribute("download", pb.filename || "playback.mp4");
+        link.textContent = "下载该文件（原始 MP4，不转码）";
+        link.classList.remove("hidden");
+      } else {
+        link.classList.add("hidden");
+        link.setAttribute("href", "#");
+        link.removeAttribute("download");
       }
     }
-    const link = $("actPlayerDownloadLink");
-    if (link) {
-      link.classList.add("hidden");
-      link.setAttribute("href", "#");
+    if (errBox) {
+      if (pb.error && (pb.status === "ready" || pb.status === "error")) {
+        errBox.textContent = pb.error;
+        errBox.classList.remove("hidden");
+      } else {
+        errBox.classList.add("hidden");
+        errBox.textContent = "";
+      }
     }
-    if ($("actPlayerError")) $("actPlayerError").classList.add("hidden");
-    if (playbackId) await deletePlaybackTemp(playbackId);
+    if (overlay) {
+      if (pb.status === "loading") {
+        overlay.classList.remove("hidden");
+        overlay.innerHTML = `<div class="pill info">拉取中 ${esc(Math.round(Number(pb.progress || 0)))}%</div><div class="player-overlay-note">${esc(pb.message || "正在经 VPS 国标拉取原始 MP4（不转码）…")}${pb.notice ? `<br>${esc(pb.notice)}` : ""}</div><div class="hint" style="color:#c3cede">任务 ${esc(pb.taskId || "")} · 轮询 GET /api/tasks/{task_id}</div>`;
+      } else if (pb.status === "ready" && !pb.decodeFailed) {
+        overlay.classList.add("hidden");
+        overlay.innerHTML = "";
+      } else if (pb.status === "ready" && pb.decodeFailed) {
+        overlay.classList.remove("hidden");
+        overlay.innerHTML = `<div class="ico">!</div><strong style="font-size:14px">当前浏览器无法解码该 H.265/HEVC 原始 MP4</strong><div class="player-overlay-note">后端按原样返回 MiBeeNvr 拉取的原始 MP4（${esc(pb.codec || "hevc")}，不转码）；浏览器 &lt;video&gt; 触发 error.code=3/4（DECODE / SRC_NOT_SUPPORTED）。请点击下方「下载该文件（原始 MP4，不转码）」用本地播放器（VLC / PotPlayer 等）打开。</div>`;
+      } else if (pb.status === "error") {
+        overlay.classList.remove("hidden");
+        overlay.innerHTML = `<div class="ico">!</div><strong style="font-size:14px">拉取播放文件失败</strong><div class="player-overlay-note">${esc(pb.error || pb.message || "未知错误")}</div>${seg ? `<button class="btn btn-sm" type="button" data-act="play-seg" data-index="${state.act.segments.indexOf(seg)}">重试拉取</button>` : ""}`;
+      } else {
+        overlay.classList.remove("hidden");
+        overlay.innerHTML = `<div class="player-overlay-note">${esc(state.act.playerNotice || "未选择片段：点击左侧活动段或时间线片段 → POST /api/activity/play → 轮询 GET /api/tasks/{task_id} → 页内播放原始 MP4（不转码）。")}</div>`;
+      }
+    }
+    if (info) {
+      if (pb.status === "loading") {
+        info.innerHTML = `正在拉取活动片段（原始 MP4，不转码）… ${esc(pb.message || "")}${pb.notice ? ` · <strong>${esc(pb.notice)}</strong>` : ""}`;
+      } else if (pb.status === "ready") {
+        info.innerHTML = `<strong>片段：</strong>${esc((seg && seg.start_time) || "")} ~ ${esc((seg && seg.end_time) || "")} · 时长 ${esc(fmtSeconds(pb.durationSec))} · 原始 ${esc(pb.codec || "MP4")}（未转码） · ${esc(fmtSize(pb.sizeBytes))}${pb.clamped ? " · 已按时长上限截断" : ""}${pb.notice ? ` · ${esc(pb.notice)}` : ""}<br><strong>临时文件：</strong><code>${esc(pb.fileUrl || "")}</code> · <code>download_url=${esc(pb.downloadUrl || "")}</code> · <code>delete_url=${esc(pb.deleteUrl || "")}</code> · 有效期至 ${esc(fmtIso(pb.expiresAt))}（TTL ${esc(pb.ttlSec || actLimits().playbackTtlSec)} 秒）；关闭/切换/播放结束（ended）调用 <code>DELETE ${esc(pb.deleteUrl || "")}</code> 清理，TTL 兜底。播放文件不进入视频库。`;
+      } else if (pb.status === "error") {
+        info.innerHTML = `<strong>拉取失败：</strong>${esc(pb.error || pb.message || "未知错误")}。失败不会写入视频库；可重试或改用下方任意时间段下载（单次 ≤10 分钟，不进入视频库）。`;
+      } else {
+        info.innerHTML = state.act.playerNotice ? esc(state.act.playerNotice) : playerIdleInfo();
+      }
+    }
+    if (closeBtn) closeBtn.disabled = pb.status === "idle" && !pb.playbackId;
   }
 
-  async function closeActivityPlaybackPanel() {
-    await closeActivityPlayback();
-    $("actPlayerWrap").classList.add("hidden");
-    $("actPlayerInfo").textContent = "";
-  }
-
-  async function startActivityPlayback(segment) {
+  async function startActivityPlayback(index) {
+    const seg = state.act.segments[Number(index)];
+    if (!seg) return;
     let channel;
-    try {
-      channel = selectedActivityChannel();
-    } catch (err) {
-      toast(err.message, "error");
+    try { channel = selectedActivityChannel(); } catch (err) { toast(err.message, "err"); return; }
+    if (state.act.download.status === "running") { toast("下载任务进行中（全局串行锁），请等待完成后再播放", "err"); return; }
+    const current = state.act.playback;
+    if (current.status === "ready" && current.segId === seg.id) {
+      const video = $("actPlayer");
+      if (video) {
+        try { const p = video.play(); if (p && typeof p.catch === "function") p.catch(() => {}); } catch (err) { /* ignore */ }
+      }
       return;
     }
-    await closeActivityPlayback();
-    state.actPlaybackSeq += 1;
-    const seq = state.actPlaybackSeq;
-    $("actPlayerWrap").classList.remove("hidden");
-    $("actPlayerError").classList.add("hidden");
-    $("actPlayerDownloadLink").classList.add("hidden");
-    $("actPlayerInfo").textContent =
-      `正在拉取活动片段：${channel.label} ${fmtIso(segment.start_time)} ~ ${fmtIso(segment.end_time)}（原始 MP4，不转码）…`;
+    await closePlayback(true);
+    const seq = state.act.playbackSeq + 1;
+    state.act.playbackSeq = seq;
+    state.act.selectedSegId = seg.id;
+    state.act.playerNotice = "";
+    state.act.playback = Object.assign(actPlaybackIdle(seq), {
+      status: "loading", segId: seg.id, progress: 0, message: "正在提交播放拉取任务…",
+    });
+    renderPlayer();
+    renderActivitySegments();
     try {
       const data = await api("/api/activity/play", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          channel_id: channel.channelId,
-          start: segment.start_time,
-          end: segment.end_time,
-        }),
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel_id: channel.channelId, start: seg.start_time, end: seg.end_time }),
       });
-      if (seq !== state.actPlaybackSeq) return;
-      state.actPlaybackTaskId = data.task_id;
-      if (data.notice) showActAlert("actScanStatus", data.notice, "info");
-      pollActivityPlayback(data.task_id, seq, channel, segment);
+      const cur = state.act.playback;
+      if (!cur || cur.seq !== seq || cur.status !== "loading") return;
+      cur.taskId = data.task_id;
+      cur.notice = data.notice || "";
+      cur.clamped = Boolean(data.clamped);
+      cur.message = (data.task && data.task.message) || "正在经 VPS 国标拉取原始 MP4（不转码）…";
+      loadTasks();
+      renderPlayer();
+      pollActivityPlayback(data.task_id, seq, channel, seg);
     } catch (err) {
-      if (seq !== state.actPlaybackSeq) return;
-      $("actPlayerInfo").textContent = "拉取活动片段失败";
-      showPlayerError(err.message);
-      toast("拉取活动片段失败：" + err.message, "error");
+      const cur = state.act.playback;
+      if (!cur || cur.seq !== seq) return;
+      cur.status = "error";
+      cur.error = err.message;
+      cur.message = "拉取活动片段失败";
+      renderPlayer();
+      renderActivitySegments();
+      toast("拉取活动片段失败：" + err.message, "err");
     }
   }
 
-  async function pollActivityPlayback(taskId, seq, channel, segment) {
-    if (seq !== state.actPlaybackSeq) return;
+  async function pollActivityPlayback(taskId, seq, channel, seg) {
+    const cur = state.act.playback;
+    if (!cur || cur.seq !== seq || cur.taskId !== taskId) return;
     try {
       const task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
-      if (seq !== state.actPlaybackSeq) return;
+      const now = state.act.playback;
+      if (!now || now.seq !== seq || now.taskId !== taskId) return;
       if (task.status === "queued" || task.status === "running") {
-        $("actPlayerInfo").textContent = `正在拉取原始 MP4（不转码）：${task.message || "处理中…"}`;
-        state.actPlaybackTimer = setTimeout(
-          () => pollActivityPlayback(taskId, seq, channel, segment),
-          1000
-        );
+        now.status = "loading";
+        now.progress = Number(task.progress || 0);
+        now.message = task.message || "正在经 VPS 国标拉取原始 MP4（不转码）…";
+        renderPlayer();
+        now.timer = setTimeout(() => pollActivityPlayback(taskId, seq, channel, seg), 1000);
         return;
       }
       if (task.status !== "succeeded") {
-        $("actPlayerInfo").textContent = "拉取活动片段失败";
-        showPlayerError(task.error || task.message || "未知错误");
-        toast("拉取活动片段失败：" + (task.error || task.message || "未知错误"), "error");
+        now.status = "error";
+        now.error = task.error || task.message || "拉取活动片段失败";
+        now.message = "拉取活动片段失败";
+        renderPlayer();
+        renderActivitySegments();
+        toast("拉取活动片段失败：" + now.error, "err");
+        loadTasks();
         return;
       }
       const result = task.result || {};
-      state.actPlaybackId = result.playback_id || null;
-      const source = result.file_url || "";
-      if (!source) {
-        showPlayerError("任务完成但未返回播放地址");
+      now.playbackId = result.playback_id || null;
+      now.fileUrl = result.file_url || "";
+      now.downloadUrl = result.download_url || "";
+      now.deleteUrl = result.delete_url || (now.playbackId ? `/api/activity/play/${encodeURIComponent(now.playbackId)}` : "");
+      now.filename = result.filename || "playback.mp4";
+      now.expiresAt = result.expires_at || null;
+      now.ttlSec = result.ttl_sec || actLimits().playbackTtlSec;
+      now.durationSec = Number(result.duration_sec || 0);
+      now.sizeBytes = Number(result.size_bytes || 0);
+      now.codec = result.video_codec || "";
+      now.clamped = Boolean(result.clamped);
+      now.notice = result.notice || now.notice || "";
+      now.progress = 100;
+      now.decodeFailed = false;
+      now.error = null;
+      now.message = "播放文件就绪";
+      if (!now.fileUrl) {
+        now.status = "error";
+        now.error = "任务完成但未返回播放地址";
+        renderPlayer();
         return;
       }
-      const link = $("actPlayerDownloadLink");
-      link.href = result.download_url || source;
-      link.setAttribute("download", result.filename || "playback.mp4");
-      link.classList.remove("hidden");
-      $("actPlayerInfo").textContent =
-        `片段：${channel.label} · ${fmtIso(result.start)} ~ ${fmtIso(result.end)} · 时长 ${fmtSeconds(result.duration_sec)}` +
-        ` · 原始 ${result.video_codec || "MP4"}（未转码） · ${fmtSize(result.size_bytes)}` +
-        `${result.clamped ? " · 已按时长上限截断" : ""} · 临时文件有效至 ${fmtIso(result.expires_at)}（闲置自动清理）`;
-      if (result.notice) showActAlert("actScanStatus", result.notice, "info");
-      $("actPlayerError").classList.add("hidden");
+      now.status = "ready";
+      loadTasks();
+      renderPlayer();
+      renderActivitySegments();
       const video = $("actPlayer");
-      video.src = source;
-      video.load();
-      const playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {
-          // 自动播放可能被浏览器策略拦截；用户可点击播放器播放
-        });
+      if (video) {
+        video.src = now.fileUrl;
+        try { video.load(); } catch (err) { /* ignore */ }
+        try {
+          const p = video.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } catch (err) { /* 自动播放策略限制，用户可点击播放 */ }
       }
+      toast("播放文件已就绪：原始 MP4（不转码）；关闭/切换/播放结束自动 DELETE 清理", "ok");
     } catch (err) {
-      if (seq !== state.actPlaybackSeq) return;
-      $("actPlayerInfo").textContent = "查询播放任务失败";
-      showPlayerError(err.message);
+      const now = state.act.playback;
+      if (!now || now.seq !== seq) return;
+      now.status = "error";
+      now.error = err.message;
+      now.message = "查询播放任务失败";
+      renderPlayer();
+      renderActivitySegments();
+      toast("查询播放任务失败：" + err.message, "err");
     }
   }
 
-  function stopActDownloadPoll() {
-    if (state.actDownloadTimer) {
-      clearTimeout(state.actDownloadTimer);
-      state.actDownloadTimer = null;
-    }
+  // ---------------- 活动回放：任意时间段下载 ----------------
+
+  function readDownloadInputs() {
+    if ($("actDlStart")) state.act.dlStart = $("actDlStart").value;
+    if ($("actDlEnd")) state.act.dlEnd = $("actDlEnd").value;
   }
 
-  async function startActivityDownload() {
-    let channel;
-    let startIso;
-    let endIso;
-    try {
-      channel = selectedActivityChannel();
-      startIso = toIsoFromInput("actDlStart", "下载开始时间");
-      endIso = toIsoFromInput("actDlEnd", "下载结束时间");
-      const duration = (Date.parse(endIso) - Date.parse(startIso)) / 1000;
-      if (!(duration > 0)) throw new Error("下载结束时间必须晚于开始时间");
-      const lim = actLimits();
-      if (duration > lim.downloadMaxSec) {
-        throw new Error(
-          `下载时长 ${duration.toFixed(0)} 秒超过单次上限 ${lim.downloadMaxSec} 秒（10 分钟），请缩短时间段后重试`
-        );
-      }
-    } catch (err) {
-      showActAlert("actDlStatus", err.message, "error");
-      toast(err.message, "error");
+  function downloadCalc() {
+    readDownloadInputs();
+    const lim = actLimits();
+    const sRaw = state.act.dlStart, eRaw = state.act.dlEnd;
+    if (!sRaw || !eRaw) return { valid: false, reason: "请填写开始与结束时间。" };
+    const sd = parseLocalInput(sRaw), ed = parseLocalInput(eRaw);
+    if (!sd || !ed) return { valid: false, reason: "时间格式无效，请重新选择。" };
+    if (ed <= sd) return { valid: false, reason: "结束时间必须晚于开始时间。" };
+    const durationSec = Math.round((ed.getTime() - sd.getTime()) / 1000);
+    if (durationSec <= 0) return { valid: false, reason: "结束时间必须晚于开始时间。" };
+    const estBytes = Math.round(durationSec * DL_EST_BYTES_PER_SEC);
+    return {
+      valid: true, durationSec, estBytes,
+      overLimit: durationSec > lim.downloadMaxSec,
+      overSize: estBytes > lim.downloadMaxBytes,
+      startIso: sd.toISOString(), endIso: ed.toISOString(),
+      maxSec: lim.downloadMaxSec, maxMb: lim.downloadMaxMb, maxBytes: lim.downloadMaxBytes,
+    };
+  }
+
+  function updateDownloadEstimate() {
+    if (!$("actDlEstimate")) return;
+    const calc = downloadCalc();
+    const running = state.act.download.status === "running";
+    const btn = $("actDlBtn");
+    const est = $("actDlEstimate");
+    const check = $("actDlCheck");
+    if (!calc.valid) {
+      est.innerHTML = `<div class="estimate-row"><span style="color:var(--err);font-size:12.5px">${esc(calc.reason || "请填写有效的开始/结束时间（结束时间必须晚于开始时间）")}</span></div>`;
+      if (check) check.innerHTML = `<div class="hint">限制来自 <code>GET /api/activity/config</code>：单次下载 ≤ ${esc(actLimits().downloadMaxSec)} 秒（10 分钟）、原始文件 ≤ ${esc(actLimits().downloadMaxMb)} MB、不转码；不进入视频库。</div>`;
+      if (btn) btn.disabled = true;
       return;
     }
-    stopActDownloadPoll();
-    state.actDownloadSeq += 1;
-    const seq = state.actDownloadSeq;
-    const button = $("actDlBtn");
-    button.disabled = true;
-    const link = $("actDlLink");
-    link.classList.add("hidden");
-    link.setAttribute("href", "#");
+    est.innerHTML = `<div class="estimate-row"><span>时段时长</span><span class="big mono">${esc(fmtDuration(calc.durationSec))} <span class="muted" style="font-size:11px;font-weight:500">（${esc(calc.durationSec)} 秒）</span></span></div>
+      <div class="estimate-row"><span>原始 MP4 估算大小 <span class="muted">（不转码；按 2 Mbps 估算，实际以设备码率为准）</span></span><span class="mono" style="font-weight:700">≈ ${esc(fmtSize(calc.estBytes))}</span></div>
+      <div class="estimate-row"><span>下载时段（本地时间）</span><span class="mono" style="font-size:11.5px">${esc(state.act.dlStart.replace("T", " "))} ~ ${esc(state.act.dlEnd.replace("T", " "))}</span></div>
+      <div class="estimate-row"><span>单次限制（GET /api/activity/config）</span><span class="mono" style="font-size:11.5px">≤ ${esc(calc.maxSec)} 秒 / ≤ ${esc(calc.maxMb)} MB · transcode=false</span></div>`;
+    if (check) {
+      if (calc.overLimit) {
+        check.innerHTML = `<div class="alert err" id="dlOverLimit"><strong>下载时长 ${esc(calc.durationSec)} 秒超过单次上限 ${esc(calc.maxSec)} 秒（10 分钟），请缩短时间段后重试：</strong>超出 ${esc(calc.durationSec - calc.maxSec)} 秒，下载按钮已禁用。原始 MP4 不转码，超限不会截断，后端将返回 400 拒绝。请分成多段分别下载。</div>`;
+      } else if (calc.overSize) {
+        check.innerHTML = `<div class="alert err" id="dlOverSize"><strong>预计原始文件大小 ≈${esc(fmtSize(calc.estBytes))} 超过单次上限 ${esc(calc.maxMb)} MB：</strong>下载按钮已禁用，请缩短时间段（实际大小以设备码率为准，后端超限会拒绝并清理 VPS 本次录像）。</div>`;
+      } else {
+        check.innerHTML = `<div class="alert ok"><strong>时长与大小校验通过：</strong>${esc(calc.durationSec)} 秒 / ${esc(calc.maxSec)} 秒 · 估算 ≈${esc(fmtSize(calc.estBytes))} / ${esc(calc.maxMb)} MB。下载为<strong>原始 MP4 不转码</strong>，<strong>不进入视频库</strong>（不新增 videos 记录、不写入 data/videos、不占用 1GB 视频库配额）；临时文件位于 data/downloads/，完整下载后立即删除（<code>delete_reason=download_completed</code>），TTL ${esc(actLimits().downloadTtlSec)} 秒兜底；VPS 录像下载后立即删除并复核。</div>`;
+      }
+    }
+    if (btn) btn.disabled = Boolean(calc.overLimit || calc.overSize || running);
+  }
+
+  function renderDownloadProgress() {
+    const wrap = $("actDlProgressWrap");
+    if (!wrap) return;
+    const d = state.act.download;
+    if (d.status !== "running") { wrap.innerHTML = ""; return; }
+    const p = Math.max(0, Math.min(100, Math.round(Number(d.progress || 0))));
+    wrap.innerHTML = `<div class="dl-progress"><div class="prow"><strong>${esc(d.message || "正在下载原始 MP4…")}</strong><span class="mono">${p}%</span></div><div class="progress" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i id="dlProgressBar" style="width:${p}%"></i></div><div class="prow"><span>任务 <code class="mono">nvr_download</code> · 原始 MP4（H.265，不转码）· ${esc(fmtDuration(d.durationSec || 0))} · 轮询 <code class="mono">GET /api/tasks/{task_id}</code></span><code class="api ok">POST /api/gb28181/channels/{channel_id}/download</code></div></div>`;
+  }
+
+  function renderDownloadResult() {
+    const box = $("actDlResult");
+    if (!box) return;
+    const d = state.act.download;
+    if (d.status === "running") { box.innerHTML = ""; return; }
+    if (d.status === "error") {
+      box.innerHTML = `<div class="alert err"><strong>下载失败：</strong>${esc(d.error || d.message || "未知错误")}</div>`;
+      return;
+    }
+    if (d.status === "deleted") {
+      box.innerHTML = `<div class="alert ok"><strong>下载临时文件已清理：</strong>delete_reason=${esc(d.deleteReason || "cancelled")}；未进入视频库、未占用 1GB 配额。</div>`;
+      return;
+    }
+    if (d.status === "ready") {
+      const exp = d.expiresAt ? `expires_at=${esc(d.expiresAt)}` : `TTL ${esc(d.ttlSec || actLimits().downloadTtlSec)} 秒`;
+      box.innerHTML = `<div class="alert ${d.saved ? "ok" : "info"}"><strong>${d.saved ? "已触发保存（完整下载后服务端自动删除临时文件）：" : "下载文件就绪（临时链接，用完即删）："}</strong>原始 MP4（不转码，${esc(fmtSeconds(d.durationSec))} / ≈${esc(fmtSize(d.sizeBytes))}）· <code>download_id=${esc(d.downloadId || "")}</code> · ${esc(d.filename || "")}<br>${d.saved ? "完整 GET 完成后服务端立即删除本地临时文件并标记 <code>delete_reason=download_completed</code>；未进入视频库。" : "临时文件位于 <code>data/downloads/</code>：不进入视频库、不新增 videos 记录、不写入 data/videos、不占用视频库 1GB 配额；完整下载完成后服务端立即删除本地临时文件（delete_reason=download_completed），TTL " + esc(d.ttlSec || actLimits().downloadTtlSec) + " 秒兜底。VPS 本次拉取录像已删除并复核。"}</div>
+        <div class="row" style="margin-top:7px">
+          <a id="actDlLink" class="btn btn-sm btn-primary link-btn" href="${esc(d.downloadUrl || "#")}" download="${esc(d.filename || "nvr.mp4")}" data-act="act-dl-save">保存原始 MP4（download_url）</a>
+          <button class="btn btn-sm" type="button" id="actDlDeleteBtn" data-act="act-dl-delete">删除临时文件（DELETE）</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-act="act-dl-info">查看临时链接</button>
+        </div>
+        <div class="hint" style="word-break:break-all">download_url=<code>${esc(d.downloadUrl || "")}</code> · delete_url=<code>${esc(d.deleteUrl || "")}</code> · ${exp}</div>`;
+      return;
+    }
+    box.innerHTML = "";
+  }
+
+  function fillDownloadFromSegment() {
+    const pb = state.act.playback;
+    const seg = selectedActivitySegment() || (pb && pb.segId ? findActSegment(pb.segId) : null);
+    if (!seg) { toast("请先选择一段活动片段", "err"); return; }
     const lim = actLimits();
-    showActAlert(
-      "actDlStatus",
-      `已提交下载任务：${channel.label}（${fmtIso(startIso)} ~ ${fmtIso(endIso)}，原始 MP4 不转码，大小上限 ${lim.downloadMaxMb} MB）…`,
-      "info"
-    );
+    const sd = new Date(seg.start_time);
+    let ed = new Date(seg.end_time);
+    let truncated = false;
+    if ((ed.getTime() - sd.getTime()) / 1000 > lim.downloadMaxSec) {
+      ed = new Date(sd.getTime() + lim.downloadMaxSec * 1000);
+      truncated = true;
+    }
+    state.act.dlStart = fmtLocalInput(sd);
+    state.act.dlEnd = fmtLocalInput(ed);
+    if ($("actDlStart")) $("actDlStart").value = state.act.dlStart;
+    if ($("actDlEnd")) $("actDlEnd").value = state.act.dlEnd;
+    updateDownloadEstimate();
+    if (truncated) toast("片段超过单次下载上限 10 分钟：已填入前 10 分钟，可自行缩短后下载", "err");
+    else toast("已带入选中片段的起止时间（原始 MP4，不转码）", "ok");
+    const card = $("downloadCard");
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function submitDownload() {
+    const calc = downloadCalc();
+    updateDownloadEstimate();
+    if (!calc.valid) { toast(calc.reason || "时间段无效", "err"); return; }
+    if (calc.overLimit) { toast(`下载时长 ${calc.durationSec} 秒超过单次上限 ${calc.maxSec} 秒（10 分钟），请缩短时间段后重试`, "err"); return; }
+    if (calc.overSize) { toast(`预计原始文件大小 ≈${fmtSize(calc.estBytes)} 超过单次上限 ${calc.maxMb} MB，请缩短时间段`, "err"); return; }
+    if (state.act.download.status === "running") { toast("已有下载任务进行中", "err"); return; }
+    if (state.act.scanning) { toast("扫描任务进行中（全局串行锁），请等待完成或取消后再下载", "err"); return; }
+    if (state.act.playback.status === "loading") { toast("播放拉取进行中（全局串行锁），请稍候", "err"); return; }
+    let channel;
+    try { channel = selectedActivityChannel(); } catch (err) { toast(err.message, "err"); return; }
+    const d = state.act.download;
+    openModal({
+      title: "确认下载原始 MP4（不转码 · 不进入视频库）",
+      focusSelector: "#modalConfirmBtn",
+      body: `<p>将下载通道 <strong>${esc(channel.label)}</strong> 在所选时段的<strong>原始 MP4（H.265/HEVC 编码，不转码）</strong>。单次最长 10 分钟（当前 ${esc(fmtDuration(calc.durationSec))}，符合上限）且原始文件 ≤${esc(calc.maxMb)} MB。</p>
+        <p class="hint">下载文件通过临时链接直接保存：<strong>不进入视频库</strong>（不新增 videos 记录、不写入 data/videos、不占用 1GB 视频库配额）；临时文件位于 data/downloads/，完整下载后服务端立即删除（TTL ${esc(actLimits().downloadTtlSec)} 秒兜底）；VPS 本次拉取录像立即删除并复核。</p>`,
+      kv: [
+        ["通道", esc(channel.label)],
+        ["下载时段", `${esc(state.act.dlStart.replace("T", " "))} ~ ${esc(state.act.dlEnd.replace("T", " "))}`],
+        ["时长 / 上限", `${esc(fmtDuration(calc.durationSec))}（${esc(calc.durationSec)} 秒）/ ${esc(calc.maxSec)} 秒（10 分钟）`],
+        ["估算大小 / 上限", `≈ ${esc(fmtSize(calc.estBytes))}（按 2 Mbps 估算）/ ${esc(calc.maxMb)} MB`],
+        ["格式", "原始 MP4 · H.265/HEVC · 不转码（transcode=false）"],
+        ["存储策略", `临时下载目录 data/downloads/；完整下载后立即删除（delete_reason=download_completed）；TTL ${esc(actLimits().downloadTtlSec)} 秒兜底；不进入视频库；服务端不存录像`],
+        ["流量路径", "只走 VPS 国标平台（MiBeeNvr GB28181），不走乐橙"],
+      ],
+      api: `POST /api/gb28181/channels/${channel.channelId}/download（body: {start, end}）`,
+      confirmText: "开始下载",
+      onConfirm: async () => {
+        closeModal();
+        await startDownload(calc, channel);
+      },
+    });
+    if (state.act.download.status === "ready") setModalError("当前已有未清理的下载临时文件；确认后将先调用 DELETE 清理旧临时文件，再提交新下载。");
+  }
+
+  async function startDownload(calc, channel) {
+    const seq = state.act.downloadSeq + 1;
+    state.act.downloadSeq = seq;
+    const old = state.act.download;
+    if (old && old.status === "ready" && old.deleteUrl) {
+      try { await fetch(old.deleteUrl, { method: "DELETE" }); } catch (err) { /* ignore */ }
+    }
+    state.act.download = Object.assign(actDownloadIdle(seq), {
+      status: "running", progress: 3, message: "正在提交下载任务…", durationSec: calc.durationSec,
+    });
+    const statusBox = $("actDlStatus");
+    if (statusBox) {
+      statusBox.className = "alert info";
+      statusBox.textContent = `已提交下载任务：${channel.label}（${fmtIso(calc.startIso)} ~ ${fmtIso(calc.endIso)}，原始 MP4 不转码，大小上限 ${calc.maxMb} MB）…`;
+      statusBox.classList.remove("hidden");
+    }
+    renderDownloadProgress();
+    renderDownloadResult();
+    updateDownloadEstimate();
     try {
-      const data = await api(
-        `/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/download`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ start: startIso, end: endIso }),
-        }
-      );
-      if (seq !== state.actDownloadSeq) return;
-      state.actDownloadTaskId = data.task_id;
+      const data = await api(`/api/gb28181/channels/${encodeURIComponent(channel.channelId)}/download`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start: calc.startIso, end: calc.endIso }),
+      });
+      const cur = state.act.download;
+      if (!cur || cur.seq !== seq) return;
+      cur.taskId = data.task_id;
+      cur.message = (data.task && data.task.message) || "正在查询 NVR 录像范围…";
+      loadTasks();
+      renderDownloadProgress();
       pollActivityDownload(data.task_id, seq);
     } catch (err) {
-      if (seq !== state.actDownloadSeq) return;
-      button.disabled = false;
-      showActAlert("actDlStatus", `提交下载失败：${err.message}`, "error");
-      toast("提交下载失败：" + err.message, "error");
+      const cur = state.act.download;
+      if (!cur || cur.seq !== seq) return;
+      cur.status = "error";
+      cur.error = err.message;
+      cur.message = "提交下载失败：" + err.message;
+      const box = $("actDlStatus");
+      if (box) { box.className = "alert err"; box.textContent = cur.message; box.classList.remove("hidden"); }
+      renderDownloadProgress();
+      renderDownloadResult();
+      updateDownloadEstimate();
+      toast("提交下载失败：" + err.message, "err");
     }
   }
 
   async function pollActivityDownload(taskId, seq) {
-    if (seq !== state.actDownloadSeq) return;
+    const cur = state.act.download;
+    if (!cur || cur.seq !== seq || cur.status !== "running" || cur.taskId !== taskId) return;
     try {
       const task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
-      if (seq !== state.actDownloadSeq) return;
+      const now = state.act.download;
+      if (!now || now.seq !== seq || now.status !== "running") return;
       if (task.status === "queued" || task.status === "running") {
-        showActAlert("actDlStatus", `下载任务进行中：${task.message || "处理中…"}`, "info");
-        state.actDownloadTimer = setTimeout(() => pollActivityDownload(taskId, seq), 1000);
+        now.progress = Number(task.progress || now.progress || 0);
+        now.message = task.message || "正在经 MiBeeNvr 拉取原始 MP4（不转码）…";
+        const box = $("actDlStatus");
+        if (box) { box.className = "alert info"; box.textContent = `下载任务进行中：${now.message}`; box.classList.remove("hidden"); }
+        renderDownloadProgress();
+        now.timer = setTimeout(() => pollActivityDownload(taskId, seq), 1000);
         return;
       }
-      const button = $("actDlBtn");
-      if (button) button.disabled = false;
+      const lim = actLimits();
       if (task.status !== "succeeded") {
-        const message = task.error || task.message || "未知错误";
-        showActAlert("actDlStatus", `下载失败：${message}`, "error");
-        toast("下载失败：" + message, "error");
+        now.status = "error";
+        now.error = task.error || task.message || "未知错误";
+        now.message = `下载失败：${now.error}`;
+        now.progress = 0;
+        const box = $("actDlStatus");
+        if (box) { box.className = "alert err"; box.textContent = now.message; box.classList.remove("hidden"); }
+        renderDownloadProgress();
+        renderDownloadResult();
+        updateDownloadEstimate();
+        toast("下载失败：" + now.error, "err");
+        loadTasks();
         return;
       }
       const result = task.result || {};
-      const link = $("actDlLink");
-      link.href = result.download_url || "#";
-      link.setAttribute("download", result.filename || "nvr.mp4");
-      link.classList.remove("hidden");
-      showActAlert(
-        "actDlStatus",
-        `录像已就绪：${result.filename || "nvr.mp4"} · ${fmtSize(result.size_bytes)} · ${fmtSeconds(result.duration_sec)}` +
-          ` · 原始 ${result.video_codec || "MP4"}（未转码）；已开始保存到本机，也可点击下方按钮重试；` +
-          "服务端临时文件会在下载完成/过期后自动清理。",
-        "ok"
-      );
+      state.act.download = Object.assign(actDownloadIdle(seq), {
+        status: "ready", progress: 100, message: "下载文件就绪", taskId,
+        downloadId: result.download_id || null,
+        downloadUrl: result.download_url || null,
+        deleteUrl: result.delete_url || null,
+        filename: result.filename || "nvr.mp4",
+        sizeBytes: Number(result.size_bytes || 0),
+        durationSec: Number(result.duration_sec || now.durationSec || 0),
+        expiresAt: result.expires_at || null,
+        ttlSec: Number(result.ttl_sec || lim.downloadTtlSec),
+        codec: result.video_codec || "",
+        saved: false,
+      });
+      const ready = state.act.download;
+      const box = $("actDlStatus");
+      if (box) {
+        box.className = "alert ok";
+        box.textContent = `录像已就绪：${ready.filename} · ${fmtSize(ready.sizeBytes)} · ${fmtSeconds(ready.durationSec)} · 原始 ${ready.codec || "MP4"}（未转码）；临时链接位于 data/downloads/，完整下载后立即删除（delete_reason=download_completed），TTL ${ready.ttlSec} 秒兜底；不进入视频库、不占用 1GB 配额。`;
+        box.classList.remove("hidden");
+      }
+      renderDownloadProgress();
+      renderDownloadResult();
+      updateDownloadEstimate();
+      loadTasks();
+      toast("下载文件已就绪（原始 MP4，不进入视频库）", "ok");
+    } catch (err) {
+      const now = state.act.download;
+      if (!now || now.seq !== seq) return;
+      now.status = "error";
+      now.error = err.message;
+      now.message = "查询下载任务失败：" + err.message;
+      const box = $("actDlStatus");
+      if (box) { box.className = "alert err"; box.textContent = now.message; box.classList.remove("hidden"); }
+      renderDownloadProgress();
+      renderDownloadResult();
+      updateDownloadEstimate();
+      toast("查询下载任务失败：" + err.message, "err");
+    }
+  }
+
+  async function deleteDownloadTemp() {
+    const d = state.act.download;
+    if (!d || !d.deleteUrl || !["ready", "deleted"].includes(d.status)) { toast("当前没有未清理的下载临时文件", "err"); return; }
+    const url = d.deleteUrl;
+    try {
       try {
-        link.click();
+        await api(url, { method: "DELETE" });
       } catch (err) {
-        // 浏览器可能拦截自动触发；保留下载链接供手动点击
+        if (err.status !== 404) throw err;
       }
-    } catch (err) {
-      if (seq !== state.actDownloadSeq) return;
-      const button = $("actDlBtn");
-      if (button) button.disabled = false;
-      showActAlert("actDlStatus", `查询下载任务失败：${err.message}`, "error");
-    }
-  }
-
-  function handleActivitySegmentsClick(event) {
-    const button = event.target.closest("button[data-act]");
-    if (!button) return;
-    const segment = state.actSegments[Number(button.dataset.index)];
-    if (!segment) return;
-    if (button.dataset.act === "play") {
-      startActivityPlayback(segment);
-    } else if (button.dataset.act === "download-seg") {
-      $("actDlStart").value = toLocalInputValue(new Date(segment.start_time));
-      $("actDlEnd").value = toLocalInputValue(new Date(segment.end_time));
-      showActAlert(
-        "actDlStatus",
-        `已填入活动时间段（${fmtIso(segment.start_time)} ~ ${fmtIso(segment.end_time)}），点击“下载所选时间段”开始下载原始 MP4。`,
-        "info"
-      );
-      $("actDownloadWrap").scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }
-
-  // ---------------- 视频列表 / 分析 ----------------
-
-  function analysisOptions() {
-    const fps = Number($("optFps").value);
-    const conf = Number($("optConf").value);
-    const maxFrames = Number($("optMaxFrames").value);
-    const inputSize = Number($("optInputSize").value);
-    if (!Number.isFinite(fps) || fps <= 0) throw new Error("抽帧帧率必须是大于 0 的数字");
-    if (!Number.isFinite(conf) || conf <= 0 || conf > 1) throw new Error("置信度阈值必须在 0 到 1 之间");
-    if (!Number.isInteger(maxFrames) || maxFrames < 1) throw new Error("最大帧数必须是正整数");
-    return {
-      frame_fps: fps,
-      confidence_threshold: conf,
-      max_frames: maxFrames,
-      input_size: inputSize,
-    };
-  }
-
-  async function loadVideos() {
-    if (state.videosLoading) return;
-    state.videosLoading = true;
-    try {
-      const data = await api("/api/videos?limit=100&offset=0");
-      state.videos = data.items || [];
-      $("videosCount").textContent = state.videos.length ? `共 ${data.total} 个视频` : "";
-      const signature = JSON.stringify(state.videos);
-      if (signature !== state.videosSignature) {
-        state.videosSignature = signature;
-        renderVideos();
+      const now = state.act.download;
+      if (!now || now.seq !== d.seq) return;
+      now.status = "deleted";
+      now.deleteReason = "cancelled";
+      now.saved = false;
+      const box = $("actDlStatus");
+      if (box) {
+        box.className = "alert info";
+        box.textContent = `已调用 DELETE ${url}：下载临时文件已清理（delete_reason=cancelled）；未进入视频库。`;
+        box.classList.remove("hidden");
       }
-      syncResultsWithVideos();
-      loadStorage();
+      renderDownloadResult();
+      renderDownloadProgress();
+      updateDownloadEstimate();
+      toast("下载临时文件已清理（delete_reason=cancelled）；未进入视频库", "ok");
     } catch (err) {
-      toast("加载视频列表失败：" + err.message, "error");
-    } finally {
-      state.videosLoading = false;
+      toast("清理下载临时文件失败：" + err.message, "err");
     }
   }
 
-  function syncResultsWithVideos() {
-    if (state.currentVideoId === null) {
-      if (!state.autoSelected) {
-        state.autoSelected = true;
-        // 首次加载自动展示最新已分析视频的检测汇总，无需点击“查看结果”。
-        const analyzed = state.videos.find(
-          (video) => video.latest_analysis && video.latest_analysis.status === "succeeded"
-        );
-        if (analyzed) loadResults(analyzed.id, $("onlyPerson").checked);
-      }
-      return;
-    }
-    const current = state.videos.find((video) => Number(video.id) === state.currentVideoId);
-    const latest = current && current.latest_analysis;
-    const rendered = state.currentResults && state.currentResults.analysis;
-    const latestKey = latest ? `${latest.id}:${latest.status}` : "";
-    const renderedKey = rendered ? `${rendered.id}:${rendered.status}` : "";
-    if (latestKey && latestKey !== renderedKey && latestKey !== state.resultsRetryKey) {
-      state.resultsRetryKey = latestKey;
-      loadResults(state.currentVideoId, $("onlyPerson").checked);
-    }
+  function markDownloadSaved() {
+    const d = state.act.download;
+    if (!d || d.status !== "ready") return;
+    d.saved = true;
+    renderDownloadResult();
+    toast(`已触发保存 ${d.filename || "原始 MP4"}；完整下载完成后服务端自动删除临时文件（delete_reason=download_completed），不进入视频库`, "ok");
   }
 
-  function renderVideos() {
-    const grid = $("videosGrid");
-    const empty = $("videosEmpty");
-    if (!state.videos.length) {
-      grid.innerHTML = "";
-      empty.classList.remove("hidden");
-      return;
-    }
-    empty.classList.add("hidden");
-    grid.innerHTML = state.videos
-      .map((video) => {
-        const a = video.latest_analysis;
-        const thumb = video.thumbnail_url
-          ? `<img src="${esc(video.thumbnail_url)}" alt="${esc(video.original_name)} 缩略图" loading="lazy">`
-          : `<div class="no-thumb">暂无缩略图</div>`;
-        let summaryHtml = `<span class="pill">尚未分析</span>`;
-        if (a) {
-          if (a.status === "failed") {
-            summaryHtml = `<span class="pill pill-err">分析失败</span> <span>${esc(a.error || "未知错误")}</span>`;
-          } else if (a.status === "running") {
-            summaryHtml = `<span class="pill pill-info">分析中</span>`;
-          } else {
-            summaryHtml =
-              `检测到人形 <strong>${esc(a.frames_with_person)}</strong> / ${esc(a.frames_total)} 帧 · ` +
-              `单帧最多 <strong>${esc(a.max_persons)}</strong> 人 · 检测框 <strong>${esc(a.total_detections)}</strong> 个` +
-              (a.avg_inference_ms !== null && a.avg_inference_ms !== undefined
-                ? ` · 平均推理 <strong>${fmtNum(a.avg_inference_ms, 1)}</strong> ms`
-                : "");
-          }
-        }
-        const fileMissing = video.file_available === false || !video.file_url;
-        const analyzeDisabled = fileMissing || (a && (a.status === "running" || a.status === "queued")) ? " disabled" : "";
-        const resultsDisabled = !a ? " disabled" : "";
-        const fileAction = fileMissing
-          ? `<span class="pill pill-muted" title="分析完成后源视频已自动删除；检测结果、缩略图、抽帧与标注图仍保留">源视频已删除</span>`
-          : `<a class="btn btn-sm btn-ghost" href="${esc(video.file_url)}" target="_blank" rel="noopener">原文件</a>`;
-        return `
-          <article class="video-card" data-video-id="${esc(video.id)}">
-            <div class="video-thumb">
-              ${thumb}
-              <span class="duration-tag">${esc(fmtDuration(video.duration_sec))}</span>
-            </div>
-            <div class="video-body">
-              <div class="video-title">
-                <div class="name" title="${esc(video.original_name)}">${esc(video.original_name)}</div>
-                <span class="pill ${statusClass(video.status)}">${esc(statusLabel(video.status))}</span>
-              </div>
-              <div class="video-meta">
-                <span>${esc(sourceLabel(video.source))}</span>
-                <span>${esc(video.width)}×${esc(video.height)}</span>
-                <span>${fmtSize(video.size_bytes)}</span>
-                <span>${esc(fmtIso(video.imported_at))}</span>
-              </div>
-              <div class="video-summary">${summaryHtml}</div>
-              <div class="video-actions">
-                <button class="btn btn-primary btn-sm" type="button" data-action="analyze"${analyzeDisabled}>分析</button>
-                <button class="btn btn-sm" type="button" data-action="results"${resultsDisabled}>查看结果</button>
-                ${fileAction}
-              </div>
-            </div>
-          </article>`;
-      })
-      .join("");
+  function showDownloadInfo() {
+    const d = state.act.download;
+    if (!d || d.status !== "ready") { toast("当前没有可查看的临时下载链接", "err"); return; }
+    openModal({
+      title: "下载临时链接与清理策略",
+      wide: true, hideCancel: true, confirmText: "关闭",
+      body: `<p><strong>原始 MP4 临时链接（不转码、不进入视频库）：</strong></p>
+        <dl class="modal-kv"><dt>download_url</dt><dd><code class="mono">${esc(d.downloadUrl || "-")}</code></dd><dt>delete_url</dt><dd><code class="mono">${esc(d.deleteUrl || "-")}</code></dd><dt>expires_at</dt><dd>${esc(d.expiresAt || "-")}（TTL ${esc(d.ttlSec || actLimits().downloadTtlSec)} 秒）</dd><dt>清理语义</dt><dd>完整 GET 完成后自动删除（delete_reason=download_completed）；主动清理为 cancelled；失败/闲置由 TTL 标记 expired；VPS 录像已删除并复核 vps_deleted=true</dd></dl>
+        <p class="hint">带 Range 的请求不立即删除，保留至 TTL/显式 DELETE 以支持续传；文件不存在/已清理返回 404；下载文件不进入视频库、不占用 1GB 视频库配额。</p>`,
+    });
   }
 
-  async function analyzeVideo(videoId) {
-    let options;
-    try {
-      options = analysisOptions();
-    } catch (err) {
-      toast(err.message, "error");
-      return;
-    }
-    try {
-      const data = await api(`/api/videos/${encodeURIComponent(videoId)}/analyze`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(options),
-      });
-      toast("分析任务已提交", "ok");
-      const label = `视频 #${videoId} 人形分析`;
-      watchTask(data.task_id, label, (task) => {
-        loadVideos();
-        loadTasks();
-        if (task.status === "succeeded") {
-          toast("分析完成，已加载检测结果", "ok");
-          loadResults(videoId, $("onlyPerson").checked);
-        } else {
-          toast("分析失败：" + (task.error || task.message || "未知错误"), "error");
-        }
-      });
-    } catch (err) {
-      toast("提交分析失败：" + err.message, "error");
-    }
-  }
-
-  // ---------------- 检测结果 ----------------
-
-  async function loadResults(videoId, onlyPerson) {
-    const requestKey = `${videoId}:${onlyPerson ? "true" : "false"}`;
-    if (state.resultsLoadingKey === requestKey) return;
-    state.resultsLoadingKey = requestKey;
-    try {
-      const data = await api(
-        `/api/videos/${encodeURIComponent(videoId)}/results?only_with_person=${onlyPerson ? "true" : "false"}`
-      );
-      state.currentVideoId = Number(videoId);
-      state.currentResults = data;
-      state.resultsRetryKey = "";
-      renderResults(data, Boolean(onlyPerson));
-    } catch (err) {
-      toast("加载检测结果失败：" + err.message, "error");
-    } finally {
-      state.resultsLoadingKey = null;
-    }
-  }
-
-  function summaryItem(label, value, extraClass, small) {
-    return `
-      <div class="summary-item ${extraClass || ""}">
-        <div class="label">${esc(label)}</div>
-        <div class="value ${small ? "small" : ""}">${esc(value)}</div>
-      </div>`;
-  }
-
-  function renderResults(data, onlyPerson) {
-    const section = $("resultsSection");
-    const analysis = data.analysis || {};
-    const video = data.video || {};
-    section.classList.remove("hidden");
-    $("resultsTitle").textContent = `检测结果 · ${video.original_name || "视频 #" + video.id}`;
-    $("resultsSubtitle").textContent =
-      `分析 #${analysis.id || "-"} · ${statusLabel(analysis.status)} · 模型 ${analysis.model_name || "-"}`;
-    const alertBox = $("resultsAlert");
-    if (analysis.status === "failed") {
-      alertBox.textContent = "该次分析失败：" + (analysis.error || "未知错误");
-      alertBox.classList.remove("hidden");
-    } else {
-      alertBox.classList.add("hidden");
-      alertBox.textContent = "";
-    }
-
-    const summary = [
-      summaryItem("抽帧总数", analysis.frames_total ?? 0),
-      summaryItem("检测到人形的帧", analysis.frames_with_person ?? 0, (analysis.frames_with_person || 0) > 0 ? "highlight" : ""),
-      summaryItem("检测框总数", analysis.total_detections ?? 0),
-      summaryItem("单帧最大人数", analysis.max_persons ?? 0, (analysis.max_persons || 0) > 0 ? "highlight" : ""),
-      summaryItem("首次出现", analysis.first_seen_sec === null || analysis.first_seen_sec === undefined ? "-" : fmtClock(analysis.first_seen_sec)),
-      summaryItem("末次出现", analysis.last_seen_sec === null || analysis.last_seen_sec === undefined ? "-" : fmtClock(analysis.last_seen_sec)),
-      summaryItem("平均推理耗时", analysis.avg_inference_ms === null || analysis.avg_inference_ms === undefined ? "-" : fmtNum(analysis.avg_inference_ms, 1) + " ms"),
-      summaryItem("分析总耗时", analysis.total_elapsed_ms === null || analysis.total_elapsed_ms === undefined ? "-" : fmtNum(analysis.total_elapsed_ms / 1000, 2) + " s"),
-      summaryItem("抽帧 / 阈值", `${analysis.frame_fps ?? "-"} fps · ${analysis.confidence_threshold ?? "-"}`, "", true),
-    ];
-    $("resultsSummary").innerHTML = summary.join("");
-
-    const frames = data.frames || [];
-    $("resultsHint").textContent =
-      `时间相对视频起点；框为 COCO person；IoU 阈值 ${analysis.iou_threshold ?? "-"}，` +
-      `每帧 ${analysis.input_size ?? "-"}×${analysis.input_size ?? "-"} 输入，帧数 ${frames.length}` +
-      (onlyPerson ? "（仅显示有人形的帧）" : "");
-    $("onlyPerson").checked = onlyPerson;
-
-    const grid = $("framesGrid");
-    const empty = $("framesEmpty");
-    if (!frames.length) {
-      grid.innerHTML = "";
-      empty.classList.remove("hidden");
-      empty.textContent = analysis.status === "failed" ? "分析失败，没有可显示的检测帧。" : "没有符合条件的帧。";
-      return;
-    }
-    empty.classList.add("hidden");
-    grid.innerHTML = frames
-      .map((frame) => {
-        const imgUrl = frame.annotated_url || frame.image_url;
-        const dets = frame.detections || [];
-        const detHtml = dets.length
-          ? dets
-              .map(
-                (d, idx) =>
-                  `<div class="det-row"><span>${esc(d.class_name || "person")} #${idx + 1}</span>` +
-                  `<span><span class="conf">${(Number(d.confidence) * 100).toFixed(1)}%</span> · ` +
-                  `[${Math.round(d.x1)},${Math.round(d.y1)}→${Math.round(d.x2)},${Math.round(d.y2)}]</span></div>`
-              )
-              .join("")
-          : `<div class="hint">本帧未检测到人形</div>`;
-        return `
-          <article class="frame-card">
-            <div class="frame-media">
-              <img src="${esc(imgUrl)}" alt="第 ${esc(frame.frame_index)} 帧 ${esc(frame.person_count)} 人" loading="lazy" data-zoom="${esc(imgUrl)}">
-              <span class="time-badge">${esc(fmtClock(frame.timestamp_sec))}</span>
-              <span class="count-badge">${esc(frame.person_count)} 人</span>
-            </div>
-            <div class="frame-info">
-              <div class="meta"><span>帧 #${esc(frame.frame_index)}</span><span>推理 ${fmtNum(frame.inference_ms, 1)} ms</span></div>
-              ${detHtml}
-            </div>
-          </article>`;
-      })
-      .join("");
-  }
-
-  function exportResults(format) {
-    const data = state.currentResults;
-    if (!data || !data.analysis) {
-      toast("请先查看某个分析结果再导出", "error");
-      return;
-    }
-    const only = $("onlyPerson").checked ? "true" : "false";
-    const url = `/api/videos/${encodeURIComponent(data.video.id)}/export?format=${encodeURIComponent(format)}` +
-      `&analysis_id=${encodeURIComponent(data.analysis.id)}&only_with_person=${only}`;
-    window.location.href = url;
-  }
-
-  // ---------------- 任务轮询 ----------------
+  // ---------------- 任务轮询 / 自动刷新 / 事件 / 初始化 ----------------
 
   function watchTask(taskId, label, onDone) {
     if (!taskId) return;
     state.watched.set(taskId, { label, onDone, task: null });
-    renderActiveTasks();
+    loadTasks();
     scheduleAutoRefresh();
-    if (!state.polling && !state.pollTimer) {
-      pollLoop();
-    }
+    if (!state.polling && !state.pollTimer) pollLoop();
   }
 
   async function pollLoop() {
@@ -1816,24 +3157,19 @@
         try {
           const task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
           info.task = task;
-          if (task.status === "succeeded" || task.status === "failed") {
+          if (task.status === "succeeded" || task.status === "failed" || task.status === "cancelled") {
             state.watched.delete(taskId);
             if (typeof info.onDone === "function") {
-              try {
-                info.onDone(task);
-              } catch (err) {
-                toast("任务完成处理异常：" + err.message, "error");
-              }
+              try { info.onDone(task); } catch (err) { toast("任务完成处理异常：" + err.message, "err"); }
             }
           }
         } catch (err) {
           state.watched.delete(taskId);
-          toast("查询任务状态失败：" + err.message, "error");
+          toast("查询任务状态失败：" + err.message, "err");
         }
       }
     } finally {
       state.polling = false;
-      renderActiveTasks();
       if (state.watched.size > 0) {
         state.pollTimer = setTimeout(pollLoop, 1000);
       } else {
@@ -1843,122 +3179,39 @@
     }
   }
 
-  function renderActiveTasks() {
-    const box = $("activeTasks");
-    if (!state.watched.size) {
-      box.innerHTML = "";
-      return;
-    }
-    box.innerHTML = Array.from(state.watched.entries())
-      .map(([taskId, info]) => {
-        const task = info.task || { status: "queued", progress: 0, message: "等待后台开始…" };
-        const progress = Math.max(0, Math.min(100, Number(task.progress || 0)));
-        const message = task.error || task.message || "等待后台开始…";
-        return `
-          <div class="task-item ${esc(task.status || "queued")}">
-            <div class="task-top">
-              <span class="task-title">${esc(info.label)} <span class="task-meta">· ${esc(String(taskId).slice(0, 8))}</span></span>
-              <span class="pill ${statusClass(task.status)}">${esc(statusLabel(task.status))} ${progress}%</span>
-            </div>
-            <div class="progress"><span style="width:${progress}%"></span></div>
-            <div class="task-message${task.status === "failed" ? " error" : ""}">${esc(message)}</div>
-          </div>`;
-      })
-      .join("");
-  }
-
   async function loadTasks() {
     if (state.tasksLoading) return;
     state.tasksLoading = true;
     try {
-      const data = await api("/api/tasks?limit=20");
+      const data = await api("/api/tasks?limit=50");
       const tasks = data.items || [];
-      state.tasks = tasks;
       const signature = JSON.stringify(tasks);
-      if (signature === state.tasksSignature) return;
-      state.tasksSignature = signature;
-      const box = $("tasksList");
-      if (!tasks.length) {
-        box.innerHTML = `<div class="hint">暂无任务记录。</div>`;
-        return;
+      if (signature !== state.tasksSignature) {
+        state.tasksSignature = signature;
+        state.tasks = tasks;
+        renderTopStatus();
+        renderTasks();
+        if (state.view === "overview") renderOverview();
       }
-      box.innerHTML = tasks
-        .map((task) => {
-          const typeText = {
-            analysis: "视频分析",
-            gb28181_capture: "国标录制取流",
-            gb28181_import: "国标录像下载导入",
-            gb28181_history: "NVR 已保存录像拉取",
-            activity_scan: "人形活动扫描",
-            activity_playback: "活动片段播放拉取",
-            nvr_download: "NVR 时间段下载",
-          }[task.type] || task.type || "任务";
-          const timeText = fmtIso(task.finished_at || task.started_at || task.created_at);
-          let extra = "";
-          if (
-            task.type === "gb28181_capture" ||
-            task.type === "gb28181_import" ||
-            task.type === "gb28181_history"
-          ) {
-            const result = task.result || {};
-            if (Array.isArray(result.videos) && result.videos.length) {
-              extra = " · 视频 " + result.videos.map((v) => "#" + v.video_id).join(" ");
-              const analyzed = result.videos.filter((v) => v.analysis_id).length;
-              if (analyzed) extra += ` · 已分析 ${analyzed}`;
-            }
-            if (Array.isArray(result.errors) && result.errors.length) {
-              extra += ` · 失败 ${result.errors.length} 项`;
-            }
-          } else if (task.type === "analysis" && task.result && task.result.analysis_id) {
-            extra = ` · 分析 #${task.result.analysis_id}`;
-          } else if (task.type === "activity_scan" && task.result && typeof task.result === "object") {
-            const r = task.result;
-            if (r.chunks_total) {
-              extra = ` · 分块 ${r.chunks_scanned || 0} 新扫 / ${r.chunks_reused || 0} 复用 · 活动段 ${r.segments_found ?? 0} 个`;
-            }
-          } else if (task.result && typeof task.result === "object" && task.result.size_bytes) {
-            extra = ` · ${fmtSize(task.result.size_bytes)} · ${fmtSeconds(task.result.duration_sec || 0)}`;
-          }
-          const message = task.error || task.message || "";
-          return `
-            <div class="task-item ${esc(task.status)}">
-              <div class="task-top">
-                <span class="task-title">${esc(typeText)} <span class="task-meta">· ${esc(String(task.id).slice(0, 8))}${task.video_id ? " · 视频 #" + esc(task.video_id) : ""} · ${esc(timeText)}</span></span>
-                <span class="pill ${statusClass(task.status)}">${esc(statusLabel(task.status))}</span>
-              </div>
-              <div class="task-message${task.status === "failed" ? " error" : ""}">${esc(message + extra)}</div>
-            </div>`;
-        })
-        .join("");
     } catch (err) {
-      $("tasksList").innerHTML = `<div class="hint">加载任务失败：${esc(err.message)}</div>`;
+      if (state.view === "tasks" && $("taskHistory") && !$("taskHistory").innerHTML) {
+        $("taskHistory").innerHTML = `<div class="hint">加载任务失败：${esc(err.message)}</div>`;
+      }
     } finally {
       state.tasksLoading = false;
     }
   }
 
-  // ---------------- 自动轮询 ----------------
-
   function hasActiveWork() {
     if (state.watched.size > 0) return true;
-    if (
-      state.videos.some(
-        (video) =>
-          video.status === "analyzing" ||
-          (video.latest_analysis &&
-            ["queued", "running"].includes(video.latest_analysis.status))
-      )
-    ) {
-      return true;
-    }
-    return state.tasks.some((task) => task.status === "queued" || task.status === "running");
+    if (state.videos.some((v) => isAnalyzingVideo(v))) return true;
+    if (state.tasks.some((t) => t.status === "queued" || t.status === "running")) return true;
+    return false;
   }
 
   function scheduleAutoRefresh() {
-    if (state.autoRefreshTimer) {
-      clearTimeout(state.autoRefreshTimer);
-      state.autoRefreshTimer = null;
-    }
+    clearTimeout(state.autoRefreshTimer);
+    state.autoRefreshTimer = null;
     const delay = hasActiveWork() ? AUTO_REFRESH_ACTIVE_MS : AUTO_REFRESH_IDLE_MS;
     state.autoRefreshTimer = setTimeout(() => {
       state.autoRefreshTimer = null;
@@ -1977,212 +3230,321 @@
     }
   }
 
-  // ---------------- 本地导入 ----------------
-
-  async function handleUpload(event) {
-    event.preventDefault();
-    const fileInput = $("uploadFile");
-    if (!fileInput.files || !fileInput.files.length) {
-      toast("请先选择视频文件", "error");
-      return;
-    }
-    const button = $("uploadBtn");
-    button.disabled = true;
-    try {
-      const form = new FormData();
-      form.append("file", fileInput.files[0]);
-      form.append("auto_analyze", $("uploadAuto").checked ? "true" : "false");
-      const data = await api("/api/videos/upload", { method: "POST", body: form });
-      fileInput.value = "";
-      toast(`已导入：${data.video.original_name}（${fmtDuration(data.video.duration_sec)}，${data.video.width}×${data.video.height}）`, "ok");
-      loadVideos();
-      loadHealth();
-      if (data.task) {
-        watchTask(data.task.id, `导入后分析：${data.video.original_name}`, (task) => {
-          loadVideos();
-          loadTasks();
-          if (task.status === "succeeded") {
-            toast("后台分析完成", "ok");
-            loadResults(data.video.id, $("onlyPerson").checked);
-          } else {
-            toast("后台分析失败：" + (task.error || "未知错误"), "error");
-          }
-        });
-      }
-    } catch (err) {
-      toast("上传导入失败：" + err.message, "error");
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  async function handleLocalImport(event) {
-    event.preventDefault();
-    const path = $("localPath").value.trim();
-    if (!path) {
-      toast("请输入允许目录内的本地路径", "error");
-      return;
-    }
-    const button = event.submitter || event.target.querySelector("button[type=submit]");
-    if (button) button.disabled = true;
-    try {
-      const data = await api("/api/videos/import-local", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, auto_analyze: $("localAuto").checked }),
-      });
-      $("localPath").value = "";
-      toast(`已导入本地视频：${data.video.original_name}`, "ok");
-      loadVideos();
-      loadHealth();
-      if (data.task) {
-        watchTask(data.task.id, `导入后分析：${data.video.original_name}`, (task) => {
-          loadVideos();
-          loadTasks();
-          if (task.status === "succeeded") {
-            toast("后台分析完成", "ok");
-            loadResults(data.video.id, $("onlyPerson").checked);
-          } else {
-            toast("后台分析失败：" + (task.error || "未知错误"), "error");
-          }
-        });
-      }
-    } catch (err) {
-      toast("本地导入失败：" + err.message, "error");
-    } finally {
-      if (button) button.disabled = false;
-    }
-  }
-
   // ---------------- 事件绑定 ----------------
 
+  async function handleClick(ev) {
+    const target = ev.target;
+    if (!(target instanceof Element)) return;
+    const goEl = target.closest("[data-go]");
+    if (goEl && !goEl.disabled) {
+      if (state.lib.menuOpenId !== null) state.lib.menuOpenId = null;
+      go(goEl.dataset.go);
+      return;
+    }
+    const el = target.closest("[data-act]");
+    if (!el) {
+      if (state.lib.menuOpenId !== null) {
+        state.lib.menuOpenId = null;
+        renderLibrary();
+      }
+      return;
+    }
+    const act = el.dataset.act;
+    const id = el.dataset.id !== undefined ? Number(el.dataset.id) : null;
+    if (act === "card-menu") {
+      state.lib.menuOpenId = state.lib.menuOpenId === id ? null : id;
+      renderLibrary();
+      return;
+    }
+    if (state.lib.menuOpenId !== null) {
+      state.lib.menuOpenId = null;
+      renderLibrary();
+    }
+    switch (act) {
+      case "refresh":
+        await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadStorage()]);
+        if (state.config && state.config.gb28181 && state.config.gb28181.configured) loadGbChannels();
+        toast("已刷新健康状态、存储、视频与任务", "ok");
+        break;
+      case "storage-refresh":
+        await loadStorage();
+        toast("已刷新存储占用（GET /api/storage）", "ok");
+        break;
+      case "health-refresh":
+        await loadHealth();
+        toast("已刷新健康状态（GET /api/health）", "ok");
+        break;
+      case "tasks-refresh":
+        state.tasksSignature = "";
+        await loadTasks();
+        toast("已刷新任务列表", "ok");
+        break;
+      case "video-detail": openVideoDrawer(id); break;
+      case "open-results": openResultsFor(id); break;
+      case "analyze": analyzeVideo(id); break;
+      case "export-card": exportCard(el.dataset.format || "csv", id); break;
+      case "open-source": openSource(id); break;
+      case "copy-id": copyVideoId(id); break;
+      case "api-boundary": openApiBoundary(); break;
+      case "lib-reset":
+        state.lib.search = ""; state.lib.source = ""; state.lib.status = ""; state.lib.sort = "newest";
+        renderLibrary();
+        break;
+      case "toggle-summary":
+        state.result.summaryCollapsed = !state.result.summaryCollapsed;
+        renderResults();
+        break;
+      case "flt-reset":
+        state.result.onlyPerson = false; state.result.minConf = 0;
+        state.result.timeStart = ""; state.result.timeEnd = "";
+        state.result.sort = "time-asc"; state.result.pageSize = 6; state.result.page = 1;
+        if ($("fltOnlyPerson")) $("fltOnlyPerson").checked = false;
+        if ($("fltTimeStart")) $("fltTimeStart").value = "";
+        if ($("fltTimeEnd")) $("fltTimeEnd").value = "";
+        renderResults();
+        break;
+      case "page":
+        state.result.page = Number(el.dataset.page);
+        renderResults();
+        if ($("framesGrid")) $("framesGrid").scrollIntoView({ behavior: "smooth", block: "start" });
+        break;
+      case "open-frame": openFrameDrawer(Number(el.dataset.idx)); break;
+      case "close-drawer": closeDrawer(); break;
+      case "drawer-prev": stepFrame(-1); break;
+      case "drawer-next": stepFrame(1); break;
+      case "modal-cancel": if (!state.modal.busy) closeModal(); break;
+      case "modal-backdrop": if (ev.target === el && !state.modal.busy) closeModal(); break;
+      case "modal-confirm": await handleModalConfirm(); break;
+      case "export": exportResults(el.dataset.format || "csv"); break;
+      case "rename-video": openRenameVideo(id); break;
+      case "delete-video": openDeleteVideo(id); break;
+      case "gb-import": importGbRecording(el.dataset.rid, el); break;
+      case "nvr-fetch": fetchNvrRecord(Number(el.dataset.index), el); break;
+      case "act-range": applyActPreset(el.dataset.range); break;
+      case "act-scan": startActivityScan(); break;
+      case "act-scan-cancel": cancelActivityScan(); break;
+      case "play-seg": startActivityPlayback(Number(el.dataset.index)); break;
+      case "act-player-close": closePlayback(false); break;
+      case "act-fill-download": fillDownloadFromSegment(); break;
+      case "act-download-submit": submitDownload(); break;
+      case "act-dl-save":
+        setTimeout(() => markDownloadSaved(), 0);
+        break;
+      case "act-dl-delete": deleteDownloadTemp(); break;
+      case "act-dl-info": showDownloadInfo(); break;
+      default: break;
+    }
+  }
+
+  function handleInput(ev) {
+    const t = ev.target;
+    if (!t || !t.id) return;
+    switch (t.id) {
+      case "libSearch":
+        state.lib.search = t.value;
+        renderLibrary();
+        break;
+      case "fltTimeStart":
+        state.result.timeStart = t.value;
+        state.result.page = 1;
+        renderResults();
+        break;
+      case "fltTimeEnd":
+        state.result.timeEnd = t.value;
+        state.result.page = 1;
+        renderResults();
+        break;
+      case "actCustomStart":
+        state.act.customStart = t.value;
+        state.act.range = "custom";
+        state.act.scanError = null;
+        syncActRangeButtons();
+        renderScanPanel();
+        break;
+      case "actCustomEnd":
+        state.act.customEnd = t.value;
+        state.act.range = "custom";
+        state.act.scanError = null;
+        syncActRangeButtons();
+        renderScanPanel();
+        break;
+      case "actDlStart":
+        state.act.dlStart = t.value;
+        updateDownloadEstimate();
+        break;
+      case "actDlEnd":
+        state.act.dlEnd = t.value;
+        updateDownloadEstimate();
+        break;
+      default: break;
+    }
+  }
+
+  function handleChange(ev) {
+    const t = ev.target;
+    if (!t || !t.id) return;
+    switch (t.id) {
+      case "libSource": state.lib.source = t.value; renderLibrary(); break;
+      case "libStatus": state.lib.status = t.value; renderLibrary(); break;
+      case "libSort": state.lib.sort = t.value; renderLibrary(); break;
+      case "resultVideoSelect": selectResultVideo(t.value); break;
+      case "fltOnlyPerson":
+        state.result.onlyPerson = t.checked;
+        state.result.page = 1;
+        renderResults();
+        break;
+      case "fltMinConf":
+        state.result.minConf = Number(t.value) || 0;
+        state.result.page = 1;
+        renderResults();
+        break;
+      case "fltSort":
+        state.result.sort = t.value;
+        state.result.page = 1;
+        renderResults();
+        break;
+      case "fltPageSize":
+        state.result.pageSize = Number(t.value) || 6;
+        state.result.page = 1;
+        renderResults();
+        break;
+      case "taskTypeFilter":
+        state.taskTypeFilter = t.value;
+        renderTasks();
+        break;
+      case "gbChannel":
+        loadGbRecords();
+        break;
+      case "actChannel":
+        if (state.act.playback.status !== "idle" || state.act.playback.playbackId) closePlayback(true);
+        state.act.selectedSegId = null;
+        state.act.scanStatus = "idle";
+        state.act.scanError = null;
+        state.act.scanData = null;
+        state.act.segments = [];
+        state.act.segmentsMeta = null;
+        updateScanStatus("", "");
+        renderScanPanel();
+        loadActivitySegments();
+        break;
+      case "actCustomStart":
+      case "actCustomEnd":
+        state.act.customStart = $("actCustomStart") ? $("actCustomStart").value : state.act.customStart;
+        state.act.customEnd = $("actCustomEnd") ? $("actCustomEnd").value : state.act.customEnd;
+        state.act.range = "custom";
+        syncActRangeButtons();
+        loadActivitySegments();
+        renderScanPanel();
+        break;
+      case "actDlStart":
+      case "actDlEnd":
+        state.act.dlStart = $("actDlStart") ? $("actDlStart").value : state.act.dlStart;
+        state.act.dlEnd = $("actDlEnd") ? $("actDlEnd").value : state.act.dlEnd;
+        updateDownloadEstimate();
+        break;
+      default: break;
+    }
+  }
+
+  function handleKeydown(ev) {
+    if (ev.key !== "Escape") return;
+    if (state.modal.open) {
+      if (!state.modal.busy) { closeModal(); ev.preventDefault(); }
+      return;
+    }
+    if ($("frameDrawer") && !$("frameDrawer").classList.contains("hidden")) {
+      closeDrawer();
+      ev.preventDefault();
+      return;
+    }
+    if (state.lib.menuOpenId !== null) {
+      const id = state.lib.menuOpenId;
+      state.lib.menuOpenId = null;
+      renderLibrary();
+      const trigger = document.querySelector(`.vcard[data-video-id="${id}"] [data-act="card-menu"]`);
+      if (trigger && typeof trigger.focus === "function") { try { trigger.focus(); } catch (err) { /* ignore */ } }
+      ev.preventDefault();
+    }
+  }
+
   function bindEvents() {
-    $("uploadForm").addEventListener("submit", handleUpload);
-    $("localForm").addEventListener("submit", handleLocalImport);
-    $("refreshVideos").addEventListener("click", loadVideos);
-    $("refreshTasks").addEventListener("click", loadTasks);
-    $("refreshGbStatus").addEventListener("click", refreshGbStatus);
-    $("loadGbChannels").addEventListener("click", loadGbChannels);
-    $("gbChannel").addEventListener("change", () => {
-      resetNvrResults();
-      loadGbRecords();
+    document.addEventListener("click", (ev) => { handleClick(ev); });
+    document.addEventListener("input", handleInput);
+    document.addEventListener("change", handleChange);
+    document.addEventListener("keydown", handleKeydown);
+    window.addEventListener("resize", positionCardMenu);
+    window.addEventListener("scroll", positionCardMenu, true);
+    window.addEventListener("beforeunload", () => {
+      const pb = state.act.playback;
+      if (pb && pb.playbackId && !pb.deleteReason) {
+        const url = pb.deleteUrl || `/api/activity/play/${encodeURIComponent(pb.playbackId)}`;
+        try { fetch(url, { method: "DELETE", keepalive: true }).catch(() => {}); } catch (err) { /* ignore */ }
+      }
     });
-    $("gbRefreshRecords").addEventListener("click", loadGbRecords);
-    $("nvrQuery").addEventListener("click", queryNvrRecords);
-    $("nvrUseLast24h").addEventListener("click", () => {
+    if ($("uploadForm")) $("uploadForm").addEventListener("submit", handleUpload);
+    if ($("localForm")) $("localForm").addEventListener("submit", handleLocalImport);
+    if ($("loadGbChannels")) $("loadGbChannels").addEventListener("click", loadGbChannels);
+    if ($("refreshGbStatus")) $("refreshGbStatus").addEventListener("click", refreshGbStatus);
+    if ($("gbCapture")) $("gbCapture").addEventListener("click", startGbCapture);
+    if ($("gbInvite")) $("gbInvite").addEventListener("click", manualGbInvite);
+    if ($("gbBye")) $("gbBye").addEventListener("click", manualGbBye);
+    if ($("gbRefreshRecords")) $("gbRefreshRecords").addEventListener("click", loadGbRecords);
+    if ($("nvrQuery")) $("nvrQuery").addEventListener("click", queryNvrRecords);
+    if ($("nvrUseLast24h")) $("nvrUseLast24h").addEventListener("click", () => {
       resetNvrRange();
       toast("已重置为近 24 小时", "ok");
     });
-    $("nvrGoImport").addEventListener("click", () => {
-      $("localImportCard").scrollIntoView({ behavior: "smooth", block: "start" });
-      $("uploadFile").focus();
-      toast("请在上方“导入本地视频”上传或填写本地路径，并勾选“导入后自动分析”", "ok");
+    if ($("nvrGoImport")) $("nvrGoImport").addEventListener("click", () => {
+      go("import");
+      if ($("uploadFile")) $("uploadFile").focus();
+      toast("请在「导入检测」上传或填写本地路径，并勾选「导入后自动分析」", "ok");
     });
-    $("nvrRecordsBody").addEventListener("click", (event) => {
-      const button = event.target.closest('button[data-action="fetch-nvr"]');
-      if (!button) return;
-      fetchNvrRecord(Number(button.dataset.index), button);
-    });
-    $("gbCapture").addEventListener("click", startGbCapture);
-    $("gbInvite").addEventListener("click", manualGbInvite);
-    $("gbBye").addEventListener("click", manualGbBye);
-    $("gbRecordsBody").addEventListener("click", (event) => {
-      const button = event.target.closest('button[data-action="import-recording"]');
-      if (!button) return;
-      importGbRecording(button.dataset.recordingId, button);
-    });
-    $("exportCsv").addEventListener("click", () => exportResults("csv"));
-    $("exportJson").addEventListener("click", () => exportResults("json"));
-    $("closeResults").addEventListener("click", () => {
-      state.currentVideoId = null;
-      state.currentResults = null;
-      state.resultsRetryKey = "";
-      $("resultsSection").classList.add("hidden");
-    });
-    $("onlyPerson").addEventListener("change", () => {
-      if (state.currentVideoId !== null) {
-        loadResults(state.currentVideoId, $("onlyPerson").checked);
+    const video = $("actPlayer");
+    if (video) {
+      video.addEventListener("error", handlePlayerError);
+      video.addEventListener("ended", () => { handlePlayerEnded(); });
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(state.autoRefreshTimer);
+        state.autoRefreshTimer = null;
+      } else {
+        refreshLiveData();
       }
-    });
-    $("videosGrid").addEventListener("click", (event) => {
-      const button = event.target.closest("button[data-action]");
-      if (!button) return;
-      const card = button.closest("[data-video-id]");
-      if (!card) return;
-      const videoId = Number(card.dataset.videoId);
-      if (button.dataset.action === "analyze") {
-        analyzeVideo(videoId);
-      } else if (button.dataset.action === "results") {
-        loadResults(videoId, $("onlyPerson").checked);
-        $("resultsSection").scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-    });
-    $("framesGrid").addEventListener("click", (event) => {
-      const img = event.target.closest("img[data-zoom]");
-      if (!img) return;
-      window.open(img.dataset.zoom, "_blank", "noopener");
-    });
-
-    // 人形活动索引 / 播放 / 下载
-    $("actScan").addEventListener("click", startActivityScan);
-    $("actLoadSegments").addEventListener("click", loadActivitySegments);
-    $("actScanCancel").addEventListener("click", cancelActivityScan);
-    $("actUseLastHour").addEventListener("click", () => {
-      resetActivityScanRange();
-      showActAlert("actScanStatus", "已将扫描/查询范围重置为最近 1 小时（本地时间）。", "info");
-    });
-    $("actRefreshConfig").addEventListener("click", async () => {
-      try {
-        await loadConfig();
-        toast("活动索引/播放/下载限制已刷新", "ok");
-      } catch (err) {
-        toast("刷新限制失败：" + err.message, "error");
-      }
-    });
-    $("actSegmentsBody").addEventListener("click", handleActivitySegmentsClick);
-    $("actPlayerClose").addEventListener("click", closeActivityPlaybackPanel);
-    $("actDlBtn").addEventListener("click", startActivityDownload);
-    $("actPlayer").addEventListener("error", () => {
-      const video = $("actPlayer");
-      if (!video.getAttribute("src")) return;
-      showPlayerError(videoErrorMessage(video));
-    });
-    $("actPlayer").addEventListener("ended", async () => {
-      const playbackId = state.actPlaybackId;
-      state.actPlaybackId = null;
-      state.actPlaybackTaskId = null;
-      $("actPlayerInfo").textContent = "播放结束，临时播放文件已自动清理。";
-      $("actPlayerDownloadLink").classList.add("hidden");
-      $("actPlayerError").classList.add("hidden");
-      if (playbackId) await deletePlaybackTemp(playbackId);
     });
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      if (state.autoRefreshTimer) {
-        clearTimeout(state.autoRefreshTimer);
-        state.autoRefreshTimer = null;
-      }
-      return;
-    }
-    refreshLiveData();
-  });
-
-  document.addEventListener("DOMContentLoaded", async () => {
+  async function init() {
     bindEvents();
     initNvrHistoryDefaults();
-    initActivityDefaults();
+    initActivityRanges();
     try {
       await loadConfig();
     } catch (err) {
-      showTopError("加载配置失败：" + err.message);
-      toast("加载配置失败：" + err.message, "error");
+      showGlobalError("加载配置失败：" + err.message);
+      toast("加载配置失败：" + err.message, "err");
     }
-    await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadStorage()]);
+    await loadHealth();
+    await Promise.all([loadVideos(), loadTasks()]);
+    await loadStorage();
     if (state.config && state.config.gb28181 && state.config.gb28181.configured) {
       await loadGbChannels();
+    } else {
+      renderChannelOptions();
     }
+    let initial = "overview";
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const hash = window.location.hash ? window.location.hash.replace(/^#/, "") : "";
+      const candidate = (hash || params.get("view") || "overview").replace(/[^a-z]/g, "");
+      if (VIEW_META[candidate]) initial = candidate;
+    } catch (err) { /* ignore */ }
+    go(initial);
+    updateDownloadEstimate();
+    if (state.view === "activity") loadActivitySegments();
     scheduleAutoRefresh();
-  });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { init(); });
+  else init();
 })();

@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, NoReturn
@@ -44,6 +45,7 @@ from .schemas import (
     GbImportRequest,
     LocalImportRequest,
     NvrDownloadRequest,
+    VideoRenameRequest,
     dump_model,
 )
 from .security import (
@@ -52,6 +54,7 @@ from .security import (
     sanitize_original_name,
     validate_video_extension,
 )
+from .storage import VideoDeleteError
 from .tasks import TaskManager
 from .timeutil import utc_now
 from .tunnel import MiBeeNvrTunnel, TunnelConfig
@@ -69,6 +72,8 @@ def _static_asset_version() -> str:
         if (STATIC_DIR / name).is_file()
     ]
     return str(max(mtimes)) if mtimes else __version__
+
+_RENAME_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _ANALYSIS_FIELDS = (
     "id",
@@ -642,6 +647,77 @@ def create_app(
             "video": _video_public(video, analysis, data_dir=settings.data_dir),
             "latest_analysis": _analysis_public(analysis),
             "latest_task": _task_public(task),
+        }
+
+    @app.patch("/api/videos/{video_id}")
+    def rename_video(
+        video_id: int,
+        req: VideoRenameRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """只修改展示名称 original_name；不移动/重命名磁盘文件，不改路径/哈希/分析结果。"""
+        get_video_or_404(video_id)
+        raw = req.name if req is not None else ""
+        if not isinstance(raw, str):
+            raise HTTPException(status_code=400, detail="视频名称必须是字符串")
+        if _RENAME_CONTROL_RE.search(raw):
+            raise HTTPException(status_code=400, detail="视频名称不能包含控制字符")
+        name = raw.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="视频名称不能为空")
+        if len(name) > 120:
+            raise HTTPException(status_code=400, detail="视频名称长度不能超过 120 个字符")
+        updated = db.rename_video(video_id, name)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="视频不存在")
+        analysis = db.get_latest_analysis(video_id)
+        return {
+            "video": _video_public(updated, analysis, data_dir=settings.data_dir),
+        }
+
+    @app.delete("/api/videos/{video_id}")
+    def delete_video(video_id: int) -> dict[str, Any]:
+        """删除视频记录、任务记录与全部归属媒体文件（源文件/缩略图/抽帧/标注图）。"""
+        video = get_video_or_404(video_id)
+
+        def active_conflict(current: dict[str, Any]) -> HTTPException | None:
+            active_tasks = db.list_active_video_tasks(video_id)
+            if active_tasks:
+                task_id = str(active_tasks[0].get("id") or "")
+                return HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"视频正在分析或有进行中的任务（任务 {task_id[:8]}），"
+                        "请等待任务结束后再删除"
+                    ),
+                )
+            if db.has_running_analysis(video_id) or current.get("status") == "analyzing":
+                return HTTPException(
+                    status_code=409,
+                    detail="视频正在分析中，请等待分析结束后再删除",
+                )
+            return None
+
+        conflict = active_conflict(video)
+        if conflict is not None:
+            raise conflict
+        with pipeline.storage.lock:
+            video = get_video_or_404(video_id)
+            conflict = active_conflict(video)
+            if conflict is not None:
+                raise conflict
+            try:
+                result = pipeline.storage.delete_video_completely(video_id)
+            except VideoDeleteError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if not result.get("deleted"):
+            raise HTTPException(status_code=404, detail="视频不存在")
+        return {
+            "deleted": True,
+            "video_id": video_id,
+            "deleted_files": result.get("deleted_files", []),
+            "skipped_paths": result.get("skipped_paths", []),
+            "records": result.get("records", {}),
+            "storage": pipeline.storage.summary(),
         }
 
     @app.post("/api/videos/{video_id}/analyze", status_code=202)

@@ -332,8 +332,8 @@ def test_unconfigured_gb28181_endpoints(tmp_path: Path, sample_video: Path):
         index = client.get("/")
         assert index.status_code == 200
         assert "监控视频分析" in index.text
-        assert "gbCard" in index.text and "gbCapture" in index.text
-        assert "localImportCard" in index.text and "videosCard" in index.text
+        assert "view-gb" in index.text and "gbCapture" in index.text
+        assert "view-import" in index.text and "view-library" in index.text
         assert "MIBEENVR_" not in index.text
         app_js = client.get("/static/app.js").text
         assert "/api/gb28181/channels" in app_js

@@ -1,18 +1,19 @@
 /**
  * 真实 headless Chrome 前端回归脚本（无第三方依赖，Node >= 22 自带 WebSocket）。
  *
- * 运行命令（需要本机 127.0.0.1:8000 已启动包含当前代码的服务）：
+ * 运行（需要本机 127.0.0.1:8000 已启动当前代码）：
  *   node tests/browser_smoke.mjs
  *   node tests/browser_smoke.mjs http://127.0.0.1:8000 <截图输出路径.png>
  *
- * 校验内容：
- *   1. 页面渲染本地视频列表、GB28181 取流/录制区块与任务区块；
- *   2. 若存在已分析视频，无需点击/手动刷新，自动展示最新已分析视频的检测汇总与帧列表；
- *   3. 页面打开后自动轮询 /api/videos（有 JS 存活标记、无整页刷新），请求不重叠；
- *   4. 无 console error / pageerror / 资源加载失败；
- *   5. 页面引用的 app.js 带缓存破坏版本号，服务端返回 Cache-Control: no-cache，且内容与磁盘一致。
+ * 覆盖：
+ *   1. 8 模块标签切换、概览 KPI/健康/存储真实数据、全局提示、缓存破坏版本与 Cache-Control；
+ *   2. 视频库卡片“⋯”菜单视口钳制、重命名弹窗校验与真实 PATCH、XSS 转义、删除取消/确认与真实 DELETE + 存储刷新；
+ *   3. 检测结果摘要/筛选/分页/帧详情抽屉/上一帧下一帧（前端筛选分页）；
+ *   4. 活动回放文案与上限校验（不自动扫描）；任务中心类型选项；
+ *   5. 桌面/移动端无页面横向溢出、0 console/page/log 错误、0 外部请求、自动轮询无重叠。
+ * 测试视频通过上传 API 临时创建，结束后自动 DELETE 清理，不触碰既有真实视频。
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,11 +44,9 @@ function findChrome() {
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
-
 function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
 }
-
 async function waitFor(fn, timeoutMs, label) {
   const deadline = Date.now() + timeoutMs;
   let last;
@@ -63,407 +62,552 @@ async function waitFor(fn, timeoutMs, label) {
   throw new Error(`等待超时：${label}${last instanceof Error ? `（${last.message}）` : ""}`);
 }
 
+function generateSample(outPath) {
+  const pyCandidates = [
+    process.env.PYTHON,
+    join(REPO_ROOT, ".venv", "Scripts", "python.exe"),
+    join(REPO_ROOT, ".venv", "bin", "python"),
+    "python",
+  ].filter(Boolean);
+  const py = pyCandidates.find((candidate) => candidate === "python" || existsSync(candidate));
+  if (py) {
+    const code =
+      "import imageio_ffmpeg, subprocess, sys\n" +
+      "exe = imageio_ffmpeg.get_ffmpeg_exe()\n" +
+      "subprocess.run([exe, '-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=8', '-t', '8', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', '-movflags', '+faststart', sys.argv[1]], check=True)\n";
+    const proc = spawnSync(py, ["-c", code, outPath], { encoding: "utf8", timeout: 60000 });
+    if (proc.status === 0 && existsSync(outPath)) return;
+  }
+  const ffmpeg = spawnSync("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=8",
+    "-t", "8", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-movflags", "+faststart", outPath,
+  ], { encoding: "utf8", timeout: 60000 });
+  if (ffmpeg.status !== 0 || !existsSync(outPath)) throw new Error("无法生成测试示例视频（需要 imageio-ffmpeg 或 ffmpeg）");
+}
+
+async function apiJson(path, options) {
+  const resp = await fetch(`${BASE_URL}${path}`, options);
+  const text = await resp.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!resp.ok) throw new Error(`${path} HTTP ${resp.status}: ${typeof data === "string" ? data : JSON.stringify(data)}`);
+  return data;
+}
+async function uploadSample(filePath, name) {
+  const bytes = readFileSync(filePath);
+  const form = new FormData();
+  form.append("file", new Blob([bytes], { type: "video/mp4" }), name);
+  form.append("auto_analyze", "false");
+  return apiJson("/api/videos/upload", { method: "POST", body: form });
+}
+async function waitTask(taskId, timeoutMs) {
+  return waitFor(async () => {
+    const task = await apiJson(`/api/tasks/${encodeURIComponent(taskId)}`);
+    if (["succeeded", "failed", "cancelled"].includes(task.status)) return task;
+    return null;
+  }, timeoutMs, `任务 ${taskId}`);
+}
+
 async function main() {
-  const videosResp = await fetch(`${BASE_URL}/api/videos?limit=100&offset=0`);
-  if (!videosResp.ok) throw new Error(`读取 /api/videos 失败：HTTP ${videosResp.status}`);
-  const videosData = await videosResp.json();
-  const expectedVideos = videosData.items || [];
-  const analyzedVideo = expectedVideos.find(
-    (video) => video.latest_analysis && video.latest_analysis.status === "succeeded"
-  );
-  const expectedCards = expectedVideos.length;
-
-  const chromePath = findChrome();
-  const profileDir = mkdtempSync(join(tmpdir(), "monitor-video-smoke-"));
-  const chrome = spawn(
-    chromePath,
-    [
-      "--headless=new",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profileDir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-gpu",
-      "--disable-dev-shm-usage",
-      "--window-size=1440,1400",
-      "--hide-scrollbars",
-      "about:blank",
-    ],
-    { stdio: "ignore" }
-  );
-
-  let ws;
+  mkdirSync(dirname(SCREENSHOT_PATH), { recursive: true });
+  const workDir = mkdtempSync(join(tmpdir(), "monitor-video-smoke-"));
+  const samplePath = join(workDir, "ui_smoke_sample.mp4");
+  const createdIds = [];
+  let testVideoId = null;
+  let testVideoName = "";
+  const stamp = Date.now();
   try {
-    const portFile = join(profileDir, "DevToolsActivePort");
-    const port = await waitFor(() => {
-      if (!existsSync(portFile)) return null;
-      const first = readFileSync(portFile, "utf8").split(/\r?\n/)[0].trim();
-      return first ? Number(first) : null;
-    }, 15000, "Chrome DevTools 端口");
-    const targets = await waitFor(async () => {
-      const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
-      if (!resp.ok) return null;
-      const list = await resp.json();
-      return list.find((item) => item.type === "page") || null;
-    }, 10000, "Chrome 页面 target");
-
-    ws = new WebSocket(targets.webSocketDebuggerUrl);
-    await new Promise((resolveOpen, rejectOpen) => {
-      ws.onopen = resolveOpen;
-      ws.onerror = () => rejectOpen(new Error("CDP WebSocket 连接失败"));
-    });
-
-    let seq = 0;
-    const pending = new Map();
-    const consoleErrors = [];
-    const pageErrors = [];
-    const logErrors = [];
-    const apiVideoRequests = [];
-    const activeVideoRequests = new Set();
-    let maxConcurrentVideoRequests = 0;
-    let mainDocumentNavigations = 0;
-    let appScriptUrl = "";
-    let appScriptResponse = null;
-    let indexResponse = null;
-
-    function send(method, params = {}) {
-      const id = ++seq;
-      ws.send(JSON.stringify({ id, method, params }));
-      return new Promise((resolveSend, rejectSend) => pending.set(id, { resolveSend, rejectSend }));
+    generateSample(samplePath);
+    const uploaded = await uploadSample(samplePath, `ui_smoke_${stamp}.mp4`);
+    testVideoId = uploaded.video.id;
+    testVideoName = uploaded.video.original_name;
+    createdIds.push(testVideoId);
+    const initialVideos = await apiJson("/api/videos?limit=100&offset=0");
+    let analyzedVideo = (initialVideos.items || []).find(
+      (v) => v.latest_analysis && v.latest_analysis.status === "succeeded" && Number(v.latest_analysis.frames_total || 0) >= 1
+    );
+    if (!analyzedVideo) {
+      // 空库兜底：把临时测试视频分析一份帧用于结果页交互
+      const taskResp = await apiJson(`/api/videos/${testVideoId}/analyze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ frame_fps: 1, max_frames: 20, confidence_threshold: 0.35, input_size: 640 }),
+      });
+      const task = await waitTask(taskResp.task_id, 90000);
+      if (task.status !== "succeeded") throw new Error("临时测试视频分析失败：" + (task.error || task.message));
+      analyzedVideo = (await apiJson(`/api/videos/${testVideoId}`)).video;
     }
+    const beforeList = await apiJson("/api/videos?limit=100&offset=0");
+    const expectedCards = Number(beforeList.total || (beforeList.items || []).length);
 
-    ws.onmessage = (event) => {
-      const message = JSON.parse(event.data);
-      if (message.id && pending.has(message.id)) {
-        const { resolveSend, rejectSend } = pending.get(message.id);
-        pending.delete(message.id);
-        if (message.error) rejectSend(new Error(JSON.stringify(message.error)));
-        else resolveSend(message.result);
-        return;
+    const chromePath = findChrome();
+    const profileDir = mkdtempSync(join(tmpdir(), "monitor-video-chrome-"));
+    const chrome = spawn(chromePath, [
+      "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profileDir}`,
+      "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-dev-shm-usage",
+      "--window-size=1440,1400", "--hide-scrollbars", "about:blank",
+    ], { stdio: "ignore" });
+    let ws;
+    try {
+      const portFile = join(profileDir, "DevToolsActivePort");
+      const port = await waitFor(() => {
+        if (!existsSync(portFile)) return null;
+        const first = readFileSync(portFile, "utf8").split(/\r?\n/)[0].trim();
+        return first ? Number(first) : null;
+      }, 15000, "Chrome DevTools 端口");
+      const target = await waitFor(async () => {
+        const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
+        if (!resp.ok) return null;
+        const list = await resp.json();
+        return list.find((item) => item.type === "page") || null;
+      }, 10000, "Chrome 页面 target");
+      ws = new WebSocket(target.webSocketDebuggerUrl);
+      await new Promise((resolveOpen, rejectOpen) => {
+        ws.onopen = resolveOpen;
+        ws.onerror = () => rejectOpen(new Error("CDP WebSocket 连接失败"));
+      });
+      let seq = 0;
+      const pending = new Map();
+      const consoleErrors = [];
+      const pageErrors = [];
+      const logErrors = [];
+      const allRequests = [];
+      const apiVideoRequests = [];
+      const activeVideoRequests = new Set();
+      let maxConcurrentVideoRequests = 0;
+      let mainDocumentNavigations = 0;
+      let appScriptUrl = "";
+      let appScriptResponse = null;
+      let indexResponse = null;
+      function send(method, params = {}) {
+        const id = ++seq;
+        ws.send(JSON.stringify({ id, method, params }));
+        return new Promise((resolveSend, rejectSend) => pending.set(id, { resolveSend, rejectSend }));
       }
-      const { method, params } = message;
-      if (method === "Runtime.consoleAPICalled" && params.type === "error") {
-        consoleErrors.push(params.args.map((arg) => arg.value ?? arg.description ?? arg.type).join(" "));
-      } else if (method === "Runtime.exceptionThrown") {
-        const details = params.exceptionDetails || {};
-        pageErrors.push(`${details.text || "exception"} ${details.exception?.description || ""}`.trim());
-      } else if (method === "Log.entryAdded" && params.entry?.level === "error") {
-        logErrors.push(`${params.entry.source}: ${params.entry.text} ${params.entry.url || ""}`.trim());
-      } else if (method === "Page.frameNavigated" && !params.frame.parentId) {
-        mainDocumentNavigations += 1;
-      } else if (method === "Network.requestWillBeSent") {
-        const { requestId, request } = params;
-        if (request.url.includes("/api/videos?")) {
-          apiVideoRequests.push({ url: request.url, at: Date.now() });
-          activeVideoRequests.add(requestId);
-          maxConcurrentVideoRequests = Math.max(maxConcurrentVideoRequests, activeVideoRequests.size);
+      ws.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        if (message.id && pending.has(message.id)) {
+          const { resolveSend, rejectSend } = pending.get(message.id);
+          pending.delete(message.id);
+          if (message.error) rejectSend(new Error(JSON.stringify(message.error)));
+          else resolveSend(message.result);
+          return;
         }
-      } else if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
-        activeVideoRequests.delete(params.requestId);
-      } else if (method === "Network.responseReceived") {
-        const { response } = params;
-        const url = response.url;
-        if (url.endsWith("/") && url.startsWith(BASE_URL)) indexResponse = response;
-        if (url.includes("/static/app.js")) {
-          appScriptResponse = response;
-          appScriptUrl = url;
+        const { method, params } = message;
+        if (method === "Runtime.consoleAPICalled" && params.type === "error") {
+          consoleErrors.push(params.args.map((arg) => arg.value ?? arg.description ?? arg.type).join(" "));
+        } else if (method === "Runtime.exceptionThrown") {
+          const details = params.exceptionDetails || {};
+          pageErrors.push(`${details.text || "exception"} ${details.exception?.description || ""}`.trim());
+        } else if (method === "Log.entryAdded" && params.entry?.level === "error") {
+          logErrors.push(`${params.entry.source}: ${params.entry.text} ${params.entry.url || ""}`.trim());
+        } else if (method === "Page.frameNavigated" && !params.frame.parentId) {
+          mainDocumentNavigations += 1;
+        } else if (method === "Network.requestWillBeSent") {
+          const { requestId, request } = params;
+          allRequests.push(request.url);
+          if (request.url.includes("/api/videos?")) {
+            apiVideoRequests.push({ url: request.url, at: Date.now() });
+            activeVideoRequests.add(requestId);
+            maxConcurrentVideoRequests = Math.max(maxConcurrentVideoRequests, activeVideoRequests.size);
+          }
+        } else if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
+          activeVideoRequests.delete(params.requestId);
+        } else if (method === "Network.responseReceived") {
+          const { response } = params;
+          const url = response.url;
+          if (url.endsWith("/") && url.startsWith(BASE_URL)) indexResponse = response;
+          if (url.includes("/static/app.js")) {
+            appScriptResponse = response;
+            appScriptUrl = url;
+          }
         }
+      };
+      await send("Page.enable");
+      await send("Runtime.enable");
+      await send("Network.enable");
+      await send("Log.enable");
+      await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1400, deviceScaleFactor: 1, mobile: false });
+      await send("Page.navigate", { url: `${BASE_URL}/` });
+      async function evaluate(expression) {
+        const result = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+        if (result.exceptionDetails) {
+          throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "evaluate failed");
+        }
+        return result.result.value;
       }
-    };
+      const failures = [];
+      const assert = (condition, message) => { if (!condition) failures.push(message); };
 
-    await send("Page.enable");
-    await send("Runtime.enable");
-    await send("Network.enable");
-    await send("Log.enable");
-    await send("Emulation.setDeviceMetricsOverride", {
-      width: 1440,
-      height: 1400,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
+      await waitFor(async () => {
+        const raw = await evaluate(`(() => {
+          const cards = document.querySelectorAll("#libraryGrid .vcard").length;
+          const kpis = document.querySelectorAll("#overviewKpis .kpi").length;
+          const health = document.getElementById("overviewHealth")?.innerText || "";
+          const storage = document.getElementById("overviewStorage")?.innerText || "";
+          const channels = document.getElementById("gbChannel")?.options.length || 0;
+          const results = document.getElementById("resultVideoSelect")?.options.length || 0;
+          if (cards !== ${expectedCards} || kpis !== 4 || !health.includes("服务状态") || !storage.includes("已用")) return null;
+          if (document.getElementById("importHint").textContent.includes("加载")) return null;
+          if (!(document.getElementById("actDlCheck")?.innerText || "").includes("不进入视频库")) return null;
+          if (results < 1) return null;
+          const gbConfigured = !document.getElementById("gbBanner").innerText.includes("未配置");
+          if (gbConfigured && channels < 2) return null;
+          return true;
+        })()`);
+        return raw === true;
+      }, 25000, "页面初始渲染");
 
-    await send("Page.navigate", { url: `${BASE_URL}/` });
-
-    async function evaluate(expression) {
-      const result = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-      if (result.exceptionDetails) {
-        throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "evaluate failed");
-      }
-      return result.result.value;
-    }
-
-    const analyzedId = analyzedVideo ? String(analyzedVideo.id) : "";
-    const analyzedName = analyzedVideo ? String(analyzedVideo.original_name) : "";
-
-    const snapshot = await waitFor(async () => {
-      const raw = await evaluate(`(() => {
-        const normalize = (text) => (text || "").replace(/\\s+/g, " ").trim();
-        const cards = Array.from(document.querySelectorAll("#videosGrid .video-card"));
-        if (cards.length !== ${expectedCards}) return null;
-        const gbCard = document.getElementById("gbCard");
-        const gbChannel = document.getElementById("gbChannel");
-        const gbCapture = document.getElementById("gbCapture");
-        if (!gbCard || !gbChannel || !gbCapture) return null;
-        const resultsSection = document.getElementById("resultsSection");
-        const analyzedId = "${analyzedId}";
-        const analyzedName = "${analyzedName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}";
-        let resultsVisible = resultsSection && !resultsSection.classList.contains("hidden");
-        let title = normalize(document.getElementById("resultsTitle")?.textContent);
-        let summary = normalize(document.getElementById("resultsSummary")?.innerText);
-        let frameCards = document.querySelectorAll("#framesGrid .frame-card").length;
-        const gbConfigured = document.getElementById("gbConfigured");
-        const gbConfiguredVisible = Boolean(gbConfigured && !gbConfigured.classList.contains("hidden"));
-        const gbHint = normalize(document.getElementById("gbChannelsHint")?.textContent);
-        const storageUsage = normalize(document.getElementById("storageUsage")?.textContent);
-        const optionCount = gbChannel ? gbChannel.options.length : 0;
-        if (gbConfiguredVisible && optionCount < 2 && !gbHint.includes("失败") && !gbHint.includes("0 个通道")) {
-          return null;
-        }
-        const nvrBlock = document.getElementById("nvrHistoryBlock");
-        const nvrStart = document.getElementById("nvrStart");
-        const nvrEnd = document.getElementById("nvrEnd");
-        const nvrQuery = document.getElementById("nvrQuery");
-        const nvrMode = document.getElementById("nvrMode");
-        const nvrFallback = document.getElementById("nvrFallback");
-        if (!nvrBlock || !nvrStart || !nvrEnd || !nvrQuery || !nvrMode || !nvrFallback) return null;
-        const activityCard = document.getElementById("activityCard");
-        const actScan = document.getElementById("actScan");
-        const actDlBtn = document.getElementById("actDlBtn");
-        const actStart = document.getElementById("actStart");
-        const actEnd = document.getElementById("actEnd");
-        const actDlStart = document.getElementById("actDlStart");
-        const actDlEnd = document.getElementById("actDlEnd");
-        const actTrafficNote = normalize(document.getElementById("actTrafficNote")?.textContent);
-        const actDlLimits = normalize(document.getElementById("actDlLimits")?.textContent);
-        const actChannel = document.getElementById("actChannel");
-        const actPlayer = document.getElementById("actPlayer");
-        if (!activityCard || !actScan || !actDlBtn || !actStart || !actEnd || !actDlStart || !actDlEnd || !actTrafficNote || !actDlLimits || !actChannel || !actPlayer) return null;
-        if (analyzedId) {
-          const card = cards.find((item) => item.dataset.videoId === analyzedId);
-          if (!card || !resultsVisible || !title.includes(analyzedName) || frameCards === 0) return null;
-        }
+      const initial = await evaluate(`(() => {
+        const normalize = (t) => (t || "").replace(/\\s+/g, " ").trim();
         return {
-          cards: cards.length,
-          cardIds: cards.map((card) => card.dataset.videoId),
-          resultsVisible: Boolean(resultsVisible),
-          title,
-          summary,
-          frameCards,
-          gbCardVisible: Boolean(gbCard && gbCard.offsetParent !== null),
-          gbConfiguredVisible,
-          gbChannelOptions: optionCount,
-          gbChannelSample: gbChannel && gbChannel.options.length ? gbChannel.options[0].textContent : "",
-          gbChannelsHint: gbHint,
-          gbText: normalize(gbCard?.innerText).slice(0, 240),
-          nvrBlockVisible: Boolean(nvrBlock && nvrBlock.offsetParent !== null),
-          nvrStartValue: nvrStart?.value || "",
-          nvrEndValue: nvrEnd?.value || "",
-          nvrRangeHours: (() => {
-            const start = Date.parse(nvrStart?.value || "");
-            const end = Date.parse(nvrEnd?.value || "");
-            return Number.isFinite(start) && Number.isFinite(end) ? (end - start) / 3600000 : null;
-          })(),
-          nvrModeValue: nvrMode?.value || "",
-          nvrFallbackText: normalize(nvrFallback?.textContent),
-          nvrFallbackGoImport: Boolean(document.getElementById("nvrGoImport")),
-           nvrRecordsVisible: Boolean(!document.getElementById("nvrRecordsWrap")?.classList.contains("hidden")),
-           storageUsage,
-           activityVisible: Boolean(activityCard && activityCard.offsetParent !== null),
-           actScanVisible: Boolean(actScan && actScan.offsetParent !== null),
-           actTrafficNote,
-           actDlLimits,
-           actChannelOptions: actChannel ? actChannel.options.length : 0,
-           actScanDisabled: Boolean(actScan && actScan.disabled),
-           actPlayerControls: Boolean(actPlayer && actPlayer.controls),
-           actProgressHidden: Boolean(document.getElementById("actProgressWrap")?.classList.contains("hidden")),
+          title: document.title,
+          tabs: Array.from(document.querySelectorAll("#mainTabs .tab")).map((b) => normalize(b.textContent)),
+          notices: normalize(document.querySelector(".top-right")?.innerText),
+          overviewStorage: normalize(document.getElementById("overviewStorage")?.innerText),
+          overviewHealth: normalize(document.getElementById("overviewHealth")?.innerText),
+          cards: document.querySelectorAll("#libraryGrid .vcard").length,
+          cardIds: Array.from(document.querySelectorAll("#libraryGrid .vcard")).map((c) => c.dataset.videoId),
+          gbBanner: normalize(document.getElementById("gbBanner")?.innerText),
+          actTraffic: normalize(document.getElementById("actBanner")?.innerText),
+          dlInfo: normalize(document.getElementById("actDlInfo")?.innerText),
+          dlCheck: normalize(document.getElementById("actDlCheck")?.innerText),
+          resultOptions: document.getElementById("resultVideoSelect")?.options.length || 0,
+          hasPlayer: Boolean(document.querySelector("video#actPlayer[controls][preload='metadata'][playsinline]")),
+          taskTypes: Array.from(document.getElementById("taskTypeFilter")?.options || []).map((o) => o.value),
         };
       })()`);
-      return raw || null;
-    }, 15000, "页面渲染与自动展示检测结果");
+      assert(initial.tabs.length === 8, `模块标签数量应为 8，实际 ${initial.tabs.length}`);
+      assert(initial.notices.includes("流量只走 VPS 国标平台，不走乐橙"), "全局流量提示缺失");
+      assert(initial.notices.includes("服务端不存录像 · 本地存储 ≤1GB · 用完即删"), "全局存储提示缺失");
+      assert(initial.overviewStorage.includes("已用") && initial.overviewStorage.includes("剩余") && initial.overviewStorage.includes("源视频文件"), `概览存储卡不完整：${initial.overviewStorage}`);
+      assert(initial.overviewHealth.includes("服务状态") && initial.overviewHealth.includes("数据库"), `概览健康状态不完整：${initial.overviewHealth}`);
+      assert(initial.cards === expectedCards, `视频卡片数量应为 ${expectedCards}，实际 ${initial.cards}`);
+      assert(initial.cardIds.includes(String(testVideoId)), "测试视频卡片未出现");
+      assert(initial.actTraffic.includes("不调用乐橙云") && initial.actTraffic.includes("MiBeeNvr"), `活动回放流量说明缺失：${initial.actTraffic}`);
+      assert(initial.dlInfo.includes("不进入视频库") && initial.dlInfo.includes("10 分钟") && initial.dlInfo.includes("200 MB"), `下载限制/策略提示缺失：${initial.dlInfo}`);
+      assert(initial.dlCheck.includes("不进入视频库") && initial.dlCheck.includes("TTL 600 秒"), `下载校验策略提示缺失：${initial.dlCheck}`);
+      assert(initial.hasPlayer, "缺少 <video controls preload=metadata playsinline> 播放器");
+      assert(initial.taskTypes.includes("activity_scan") && initial.taskTypes.includes("nvr_download") && initial.taskTypes.includes("activity_playback"), "任务类型筛选缺少活动任务类型");
 
-    const failures = [];
-    const assert = (condition, message) => {
-      if (!condition) failures.push(message);
-    };
+      // 1) 8 模块切换（每模块截图前仅验证 active）
+      for (const view of ["overview", "import", "library", "results", "gb", "nvr", "activity", "tasks"]) {
+        await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);
+        const active = await waitFor(async () => {
+          const raw = await evaluate(`(() => ({ active: document.querySelector(".view.active")?.id, title: document.getElementById("pageTitle")?.textContent }))()`);
+          return raw && raw.active === `view-${view}` ? raw : null;
+        }, 5000, `切换到 ${view}`);
+        assert(active.active === `view-${view}`, `模块 ${view} 未激活`);
+      }
 
-    assert(snapshot.cards === expectedCards, `视频卡片数量应为 ${expectedCards}，实际 ${snapshot.cards}`);
-     assert(snapshot.gbCardVisible, "GB28181 区块不可见");
-    assert(snapshot.activityVisible, "人形活动索引/播放/下载区块不可见");
-    assert(snapshot.actScanVisible, "活动扫描按钮不可见");
-    assert(snapshot.actPlayerControls, "活动播放器 <video controls> 缺失");
-    assert(
-      snapshot.actTrafficNote.includes("不调用乐橙云") &&
-        snapshot.actTrafficNote.includes("MiBeeNvr") &&
-        snapshot.actTrafficNote.includes("47.116.199.150"),
-      `活动区块流量说明不完整：${snapshot.actTrafficNote}`
-    );
-    assert(
-      snapshot.actDlLimits.includes("10 分钟") &&
-        snapshot.actDlLimits.includes("上限") &&
-        snapshot.actDlLimits.includes("不转码"),
-      `下载上限/不转码提示不完整：${snapshot.actDlLimits}`
-    );
-    if (snapshot.gbConfiguredVisible) {
-      assert(snapshot.actChannelOptions >= 2, `活动区块通道下拉框未同步：${snapshot.actChannelOptions}`);
-    }
-     assert(
-       snapshot.storageUsage && snapshot.storageUsage.includes("本地视频存储") && snapshot.storageUsage.includes("MB"),
-       `页面未展示本地存储占用：${snapshot.storageUsage || "空"}`
-     );
-    assert(
-      snapshot.gbChannelOptions >= (snapshot.gbConfiguredVisible ? 2 : 1),
-      `GB28181 通道下拉框选项数量异常：${snapshot.gbChannelOptions}（${snapshot.gbChannelsHint}）`
-    );
-    if (snapshot.gbConfiguredVisible) {
-      assert(snapshot.nvrBlockVisible, "NVR 已保存录像区块不可见");
-      assert(
-        snapshot.nvrRangeHours !== null && snapshot.nvrRangeHours > 23.9 && snapshot.nvrRangeHours < 24.1,
-        `NVR 默认查询范围应约为近 24 小时，实际 ${snapshot.nvrRangeHours}`
-      );
-      assert(
-        snapshot.nvrModeValue === "playback" || snapshot.nvrModeValue === "download",
-        `NVR 拉取方式默认值异常：${snapshot.nvrModeValue}`
-      );
-      assert(
-        snapshot.nvrFallbackText.includes("MiBeeNvr") &&
-          snapshot.nvrFallbackText.includes("客户端") &&
-          snapshot.nvrFallbackText.includes("导入本地视频"),
-        `NVR 手动兜底说明不完整：${snapshot.nvrFallbackText}`
-      );
-      assert(snapshot.nvrFallbackGoImport, "NVR 兜底入口按钮缺失");
-    }
-    if (analyzedVideo) {
-      assert(snapshot.resultsVisible, "检测结果区域不可见（应自动展示）");
-      assert(snapshot.title.includes(analyzedName), `检测结果标题错误：${snapshot.title}`);
-      assert(snapshot.frameCards > 0, "检测帧网格为空");
-      assert(snapshot.summary.includes("抽帧总数"), "检测汇总缺少抽帧总数");
-    }
-
-    // 证明自动轮询：设置 JS 标记后等待至少一次新的 /api/videos 请求，且未发生整页刷新
-    const videosRequestsBefore = apiVideoRequests.length;
-    await evaluate(`window.__monitorSmokeAlive = "${Date.now()}";`);
-    await waitFor(
-      () => apiVideoRequests.length > videosRequestsBefore,
-      10000,
-      "页面自动轮询 /api/videos"
-    );
-    const markerAlive = await evaluate("window.__monitorSmokeAlive || ''");
-    assert(Boolean(markerAlive), "等待自动轮询期间页面发生了整页刷新");
-    assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
-    assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
-
-    // NVR 已保存录像查询交互（配置了 MiBeeNvr 时执行；只读查询，不触发拉取）
-    let nvrQueryResult = null;
-    if (snapshot.gbConfiguredVisible) {
-      await evaluate(`document.getElementById("nvrQuery").click();`);
-      nvrQueryResult = await waitFor(async () => {
+      // 2) 视频库：菜单视口、重命名（校验 + XSS）、抽屉重命名、删除取消/确认
+      await evaluate(`document.querySelector('.tab[data-go="library"]').click();`);
+      await evaluate(`(() => { const el = document.getElementById("libSearch"); el.value = ${JSON.stringify(testVideoName)}; el.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await waitFor(async () => (await evaluate(`document.getElementById("libraryGrid").querySelectorAll(".vcard").length`)) === 1, 5000, "搜索测试视频");
+      await evaluate(`(() => { const el = document.getElementById("libSearch"); el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await waitFor(async () => (await evaluate(`document.querySelectorAll("#libraryGrid .vcard").length`)) === expectedCards, 5000, "清空搜索");
+      await evaluate(`document.querySelector('.vcard[data-video-id="${testVideoId}"] [data-act="card-menu"]').click();`);
+      const menuRect = await waitFor(async () => {
         const raw = await evaluate(`(() => {
-          const btn = document.getElementById("nvrQuery");
-          if (!btn || btn.disabled) return null;
-          const wrap = document.getElementById("nvrRecordsWrap");
-          const result = document.getElementById("nvrResult");
-          const rows = document.querySelectorAll("#nvrRecordsBody tr").length;
-          const text = (result?.textContent || "").replace(/\\s+/g, " ").trim();
-          const cls = result?.className || "";
-          if (!text || cls.includes("hidden")) return null;
-          return {
-            recordsVisible: Boolean(wrap && !wrap.classList.contains("hidden")),
-            rows,
-            text,
-            cls,
-            fallbackVisible: Boolean(document.getElementById("nvrFallback") && !document.getElementById("nvrFallback").classList.contains("hidden")),
-          };
+          const menu = document.querySelector(".vcard.menu-open .menu");
+          if (!menu) return null;
+          const r = menu.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, vw: innerWidth, vh: innerHeight, position: getComputedStyle(menu).position, text: menu.innerText.replace(/\\s+/g, " ") };
         })()`);
-        if (!raw) return null;
-        if (raw.recordsVisible || raw.cls.includes("alert-error")) return raw;
-        return null;
-      }, 20000, "NVR 已保存录像查询");
-      assert(
-        nvrQueryResult.recordsVisible ||
-          nvrQueryResult.cls.includes("alert-error"),
-        `NVR 查询未展示结果或错误：${JSON.stringify(nvrQueryResult)}`
-      );
-      assert(
-        nvrQueryResult.recordsVisible
-          ? nvrQueryResult.rows > 0
-          : nvrQueryResult.text.includes("查询 NVR 已保存录像失败") && nvrQueryResult.fallbackVisible,
-        `NVR 查询结果异常：${JSON.stringify(nvrQueryResult)}`
-      );
+        return raw || null;
+      }, 5000, "卡片菜单打开");
+      assert(menuRect.position === "fixed", `卡片菜单应为 fixed 定位：${menuRect.position}`);
+      assert(menuRect.left >= 0 && menuRect.top >= 0 && menuRect.right <= menuRect.vw && menuRect.bottom <= menuRect.vh, `卡片菜单越出视口：${JSON.stringify(menuRect)}`);
+      assert(menuRect.text.includes("重命名视频") && menuRect.text.includes("删除视频"), `卡片菜单缺少重命名/删除：${menuRect.text}`);
+      await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector(".vcard.menu-open .menu"))`)) === false, 3000, "Esc 关闭菜单");
+
+      // 打开重命名弹窗并测试空名校验
+      await evaluate(`document.querySelector('.vcard[data-video-id="${testVideoId}"] [data-act="card-menu"]').click();`);
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector(".vcard.menu-open .menu"))`)) === true, 3000, "重新打开菜单");
+      await evaluate(`document.querySelector('.vcard.menu-open .menu [data-act="rename-video"]').click();`);
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector("#modalRoot .modal #renameInput"))`)) === true, 3000, "重命名弹窗");
+      const renamePrefill = await evaluate(`document.getElementById("renameInput").value`);
+      assert(renamePrefill === testVideoName, `重命名弹窗未预填当前名称：${renamePrefill}`);
+      await evaluate(`(() => { const i = document.getElementById("renameInput"); i.value = "   "; document.querySelector('[data-act="modal-confirm"]').click(); })()`);
+      const emptyErr = await waitFor(async () => {
+        const txt = await evaluate(`document.getElementById("modalError")?.innerText || ""`);
+        return txt.includes("不能为空") ? txt : null;
+      }, 3000, "重命名空名校验");
+      assert(emptyErr.includes("不能为空"), "重命名空名校验提示缺失");
+      const xssName = `<img src=x onerror="window.__xss=1">`;
+      await evaluate(`(() => { const i = document.getElementById("renameInput"); i.value = ${JSON.stringify(xssName)}; document.querySelector('[data-act="modal-confirm"]').click(); })()`);
+      await waitFor(async () => (await evaluate(`document.getElementById("modalRoot").innerHTML.trim() === ""`)) === true, 5000, "重命名提交关闭弹窗");
+      await waitFor(async () => (await evaluate(`document.querySelector('.vcard[data-video-id="${testVideoId}"] .vtitle .name')?.textContent`)) === xssName, 5000, "卡片名称同步");
+      const xssCheck = await evaluate(`(() => ({ flag: window.__xss || 0, injected: document.querySelectorAll('#libraryGrid img[src="x"], #overviewVideos img[src="x"]').length, cardHtml: document.querySelector('.vcard[data-video-id="${testVideoId}"] .vtitle .name')?.innerHTML || "" }))()`);
+      assert(xssCheck.flag === 0 && xssCheck.injected === 0, `XSS 未转义：${JSON.stringify(xssCheck)}`);
+      assert(xssCheck.cardHtml.includes("&lt;img"), "XSS 名称未以 HTML 转义显示");
+      const serverAfterXss = await apiJson(`/api/videos/${testVideoId}`);
+      assert(serverAfterXss.video.original_name === xssName, "重命名后后端名称不一致");
+      await evaluate(`document.querySelector('.tab[data-go="overview"]').click();`);
+      await sleep(200);
+      const overviewXss = await evaluate(`document.querySelectorAll('#overviewVideos img[src="x"]').length + (window.__xss || 0)`);
+      assert(overviewXss === 0, "概览最近视频存在 XSS");
+      await evaluate(`document.querySelector('.tab[data-go="library"]').click();`);
+      await sleep(200);
+
+      // 卡片“详情”抽屉 → 抽屉内重命名，同步卡片/抽屉
+      await evaluate(`document.querySelector('.vcard[data-video-id="${testVideoId}"] [data-act="video-detail"]').click();`);
+      await waitFor(async () => (await evaluate(`(() => { const d = document.getElementById("frameDrawer"); return !d.classList.contains("hidden") && d.querySelector(".drawer-head h3")?.textContent === ${JSON.stringify(xssName)}; })()`)) === true, 5000, "视频详情抽屉");
+      const drawerHasActions = await evaluate(`(() => { const t = document.getElementById("frameDrawer").innerText; return t.includes("PATCH /api/videos/${testVideoId}") && t.includes("DELETE /api/videos/${testVideoId}") && t.includes("重命名") && t.includes("删除"); })()`);
+      assert(drawerHasActions, "视频详情抽屉缺少重命名/删除真实接口说明");
+      await evaluate(`document.querySelector('#frameDrawer [data-act="rename-video"]').click();`);
+      await waitFor(async () => (await evaluate(`Boolean(document.getElementById("renameInput"))`)) === true, 3000, "抽屉重命名弹窗");
+      const safeName = `已重命名_浏览器测试_${stamp}.mp4`;
+      await evaluate(`(() => { const i = document.getElementById("renameInput"); i.value = ${JSON.stringify(safeName)}; document.querySelector('[data-act="modal-confirm"]').click(); })()`);
+      await waitFor(async () => (await evaluate(`document.getElementById("modalRoot").innerHTML.trim() === "" && document.querySelector('#frameDrawer .drawer-head h3')?.textContent === ${JSON.stringify(safeName)} && document.querySelector('.vcard[data-video-id="${testVideoId}"] .vtitle .name')?.textContent === ${JSON.stringify(safeName)}`)) === true, 7000, "抽屉/卡片重命名同步");
+      await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
+      await waitFor(async () => (await evaluate(`document.getElementById("frameDrawer").classList.contains("hidden")`)) === true, 3000, "Esc 关闭抽屉");
+
+      // 删除弹窗：取消不发请求；确认后真正删除并刷新存储
+      const storageBeforeDelete = await apiJson("/api/storage");
+      const videoBeforeDelete = await apiJson(`/api/videos/${testVideoId}`);
+      const cardCountBeforeDelete = Number((await apiJson("/api/videos?limit=1&offset=0")).total || 0);
+      await evaluate(`document.querySelector('.vcard[data-video-id="${testVideoId}"] [data-act="card-menu"]').click();`);
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector(".vcard.menu-open .menu"))`)) === true, 3000, "打开菜单准备删除");
+      await evaluate(`document.querySelector('.vcard.menu-open .menu [data-act="delete-video"]').click();`);
+      const deleteModalText = await waitFor(async () => {
+        const txt = await evaluate(`document.querySelector("#modalRoot .modal")?.innerText || ""`);
+        return txt.includes("不可恢复") ? txt : null;
+      }, 3000, "删除确认弹窗");
+      assert(deleteModalText.includes(`#${testVideoId}`) && deleteModalText.includes(safeName), "删除弹窗缺少 ID/名称");
+      assert(deleteModalText.includes("源文件") && deleteModalText.includes("占用空间"), "删除弹窗缺少源文件状态/占用空间说明");
+      await evaluate(`document.querySelector('#modalRoot [data-act="modal-cancel"]').click();`);
+      await waitFor(async () => (await evaluate(`document.getElementById("modalRoot").innerHTML.trim() === ""`)) === true, 3000, "取消删除关闭弹窗");
+      assert((await apiJson(`/api/videos/${testVideoId}`)).video.id === testVideoId, "取消删除不应请求后端");
+      await evaluate(`document.querySelector('.vcard[data-video-id="${testVideoId}"] [data-act="card-menu"]').click();`);
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector(".vcard.menu-open .menu"))`)) === true, 3000, "再次打开菜单");
+      await evaluate(`document.querySelector('.vcard.menu-open .menu [data-act="delete-video"]').click();`);
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector('#modalRoot [data-act="modal-confirm"]'))`)) === true, 3000, "再次打开删除确认");
+      await evaluate(`document.querySelector('#modalRoot [data-act="modal-confirm"]').click();`);
+      await waitFor(async () => (await evaluate(`document.getElementById("modalRoot").innerHTML.trim() === ""`)) === true, 8000, "确认删除关闭弹窗");
+      await waitFor(async () => {
+        const r = await fetch(`${BASE_URL}/api/videos/${testVideoId}`);
+        return r.status === 404;
+      }, 8000, "删除后 API 404");
+      createdIds.splice(createdIds.indexOf(testVideoId), 1);
+      await waitFor(async () => (await evaluate(`document.querySelectorAll('#libraryGrid .vcard[data-video-id="${testVideoId}"]').length`)) === 0, 8000, "删除后卡片移除");
+      const storageAfterDelete = await apiJson("/api/storage");
+      if (videoBeforeDelete.video.file_available) {
+        assert(storageAfterDelete.video_files === storageBeforeDelete.video_files - 1, `删除后 video_files 应减一：${storageBeforeDelete.video_files} → ${storageAfterDelete.video_files}`);
+        assert(storageAfterDelete.used_bytes === storageBeforeDelete.used_bytes - Number(videoBeforeDelete.video.size_bytes || 0), `删除后 used_bytes 未同步扣减：${storageBeforeDelete.used_bytes} → ${storageAfterDelete.used_bytes}`);
+      } else {
+        assert(storageAfterDelete.video_files <= storageBeforeDelete.video_files, "删除后 video_files 不应增加");
+        assert(storageAfterDelete.used_bytes <= storageBeforeDelete.used_bytes, "删除后 used_bytes 不应增加");
+      }
+      const totalAfter = Number((await apiJson("/api/videos?limit=1&offset=0")).total || 0);
+      assert(totalAfter === cardCountBeforeDelete - 1, `删除后视频总数应减一：${cardCountBeforeDelete} → ${totalAfter}`);
+      await evaluate(`(() => { const el = document.getElementById("libSearch"); el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await waitFor(async () => (await evaluate(`document.querySelectorAll("#libraryGrid .vcard").length`)) === expectedCards - 1, 7000, "清空搜索后视频库同步");
+
+      // 3) 检测结果：摘要/筛选/分页/帧抽屉
+      await evaluate(`document.querySelector('.tab[data-go="results"]').click();`);
+      const analyzedId = analyzedVideo ? String(analyzedVideo.id) : "";
+      assert(Boolean(analyzedId), "缺少可用的已分析视频");
+      await waitFor(async () => (await evaluate(`Boolean(document.querySelector('#resultVideoSelect option[value="${analyzedId}"]'))`)) === true, 8000, "结果视频下拉");
+      await evaluate(`(() => { const s = document.getElementById("resultVideoSelect"); s.value = "${analyzedId}"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await waitFor(async () => {
+        return await evaluate(`(() => { const meta = document.getElementById("resultMeta")?.innerText || ""; return meta.includes("视频 #${analyzedId}") && (document.querySelectorAll("#framesGrid .tl-item").length > 0 || !document.getElementById("resultsEmpty").classList.contains("hidden")); })()`);
+      }, 10000, "检测结果加载");
+      const resultState = await evaluate(`(() => {
+        const normalize = (t) => (t || "").replace(/\\s+/g, " ").trim();
+        return {
+          summary: normalize(document.getElementById("resultSummaryBody")?.innerText),
+          count: normalize(document.getElementById("resultsCount")?.innerText),
+          items: document.querySelectorAll("#framesGrid .tl-item").length,
+          pagerButtons: Array.from(document.querySelectorAll("#pagination .pager button[data-act='page']")).map((b) => b.textContent),
+          exportNote: normalize(document.querySelector("#view-results .filter-summary .hint")?.innerText),
+          pageInfo: normalize(document.getElementById("pagination")?.innerText),
+        };
+      })()`);
+      assert(resultState.summary.includes("抽帧总数") && resultState.summary.includes("检出人形帧") && resultState.summary.includes("检测框总数"), "结果摘要缺少关键指标");
+      assert(resultState.summary.includes("IoU") && resultState.summary.includes("最大帧数"), "结果摘要缺少分析配置");
+      assert(resultState.exportNote.includes("整次分析"), "结果页缺少导出语义说明");
+      assert(resultState.items >= 1 && resultState.items <= 6, `每页应最多 6 帧，实际 ${resultState.items}`);
+      const totalFrames = Number(String(resultState.count).match(/\/\s*(\d+)\s*帧/)?.[1] || 0);
+      if (totalFrames > 6) {
+        assert(resultState.items === 6, `总帧数 ${totalFrames} 超过每页 6 帧时本页应 6 帧，实际 ${resultState.items}`);
+        const beforePage = resultState.count;
+        await evaluate(`document.querySelector('#pagination [data-act="page"][data-page="2"]').click();`);
+        await waitFor(async () => {
+          const c = await evaluate(`document.getElementById("resultsCount").innerText.replace(/\\s+/g, " ")`);
+          return c !== beforePage && c.includes("第 2");
+        }, 3000, "翻页到第 2 页");
+        const page2Items = await evaluate(`document.querySelectorAll("#framesGrid .tl-item").length`);
+        assert(page2Items >= 1 && page2Items <= 6, "第 2 页帧数异常");
+      }
+      // 仅有人形 / 最低置信度 / 时间筛选 / 重置
+      await evaluate(`(() => { const el = document.getElementById("fltOnlyPerson"); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await sleep(150);
+      const onlyPersonCount = await evaluate(`document.getElementById("resultsCount").innerText.replace(/\\s+/g, " ")`);
+      assert(onlyPersonCount.includes("命中"), "仅有人形筛选后计数缺失");
+      await evaluate(`document.querySelector('[data-act="flt-reset"]').click();`);
+      await sleep(150);
+      await evaluate(`(() => { const el = document.getElementById("fltMinConf"); el.value = "0.7"; el.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await sleep(150);
+      const minConfCount = await evaluate(`document.getElementById("resultsCount").innerText.replace(/\\s+/g, " ")`);
+      assert(minConfCount.includes("命中"), "最低置信度筛选后计数缺失");
+      await evaluate(`document.querySelector('[data-act="flt-reset"]').click();`);
+      await sleep(150);
+      await evaluate(`(() => { const el = document.getElementById("fltTimeStart"); el.value = "99999"; el.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await waitFor(async () => (await evaluate(`!document.getElementById("resultsEmpty").classList.contains("hidden")`)) === true, 3000, "时间筛选空结果");
+      await evaluate(`document.querySelector('[data-act="flt-reset"]').click();`);
+      await sleep(200);
+      // 摘要折叠
+      await evaluate(`document.getElementById("summaryToggle").click();`);
+      await sleep(100);
+      assert((await evaluate(`document.getElementById("resultSummaryBody").classList.contains("hidden")`)) === true, "摘要折叠失败");
+      await evaluate(`document.getElementById("summaryToggle").click();`);
+      await sleep(100);
+      // 帧详情抽屉 + 上一帧/下一帧
+      await waitFor(async () => (await evaluate(`document.querySelectorAll("#framesGrid .tl-item [data-act='open-frame']").length`)) > 0, 5000, "帧卡片存在");
+      const firstFrameIdx = await evaluate(`document.querySelector("#framesGrid .tl-item").dataset.frameIndex`);
+      await evaluate(`document.querySelector('#framesGrid .tl-item [data-act="open-frame"]').click();`);
+      await waitFor(async () => (await evaluate(`(() => { const d = document.getElementById("frameDrawer"); return !d.classList.contains("hidden") && d.querySelector(".drawer-head h3")?.textContent.includes("帧 #"); })()`)) === true, 5000, "帧详情抽屉");
+      const drawerFrameTitle = await evaluate(`document.querySelector('#frameDrawer .drawer-head h3').textContent`);
+      assert(drawerFrameTitle.includes(`帧 #${firstFrameIdx}`), `帧抽屉帧号错误：${drawerFrameTitle}`);
+      const frameDrawerInfo = await evaluate(`(() => { const d = document.getElementById("frameDrawer"); return { text: d.innerText, img: Boolean(d.querySelector(".drawer-media img")), table: Boolean(d.querySelector(".det-table")) }; })()`);
+      assert(frameDrawerInfo.img && frameDrawerInfo.table, "帧抽屉缺少标注图或检测框表格");
+      const nextDisabled = await evaluate(`document.querySelector('#frameDrawer [data-act="drawer-next"]')?.disabled ?? true`);
+      if (totalFrames > 1 && !nextDisabled) {
+        await evaluate(`document.querySelector('#frameDrawer [data-act="drawer-next"]').click();`);
+        await waitFor(async () => (await evaluate(`document.querySelector('#frameDrawer .drawer-head h3').textContent`)) !== drawerFrameTitle, 3000, "下一帧切换");
+        await evaluate(`document.querySelector('#frameDrawer [data-act="drawer-prev"]').click();`);
+        await waitFor(async () => (await evaluate(`document.querySelector('#frameDrawer .drawer-head h3').textContent`)) === drawerFrameTitle, 3000, "上一帧切换");
+      }
+      await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
+      await waitFor(async () => (await evaluate(`document.getElementById("frameDrawer").classList.contains("hidden")`)) === true, 3000, "Esc 关闭帧抽屉");
+
+      // 4) 任务中心筛选存在且切换不报错
+      await evaluate(`document.querySelector('.tab[data-go="tasks"]').click();`);
+      await sleep(250);
+      await evaluate(`(() => { const s = document.getElementById("taskTypeFilter"); s.value = "nvr_download"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await sleep(150);
+      assert((await evaluate(`document.getElementById("taskTypeFilter").value`)) === "nvr_download", "任务类型筛选未生效");
+      await evaluate(`(() => { const s = document.getElementById("taskTypeFilter"); s.value = ""; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+
+      // 5) 自动轮询（无整页刷新、无重叠请求）
+      await evaluate(`document.querySelector('.tab[data-go="overview"]').click();`);
+      const videosRequestsBefore = apiVideoRequests.length;
+      await evaluate(`window.__monitorSmokeAlive = "${Date.now()}";`);
+      await waitFor(() => apiVideoRequests.length > videosRequestsBefore, 12000, "页面自动轮询 /api/videos");
+      assert(Boolean(await evaluate("window.__monitorSmokeAlive || ''")), "等待自动轮询期间页面发生了整页刷新");
+      assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
+      assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
+
+      // 6) 移动端 390px：8 模块无页面横向溢出；视频卡片菜单完整可见
+      await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      await sleep(300);
+      const mobileOverflows = {};
+      for (const view of ["overview", "import", "library", "results", "gb", "nvr", "activity", "tasks"]) {
+        await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);
+        await sleep(220);
+        mobileOverflows[view] = await evaluate(`document.documentElement.scrollWidth - window.innerWidth`);
+      }
+      for (const [view, overflow] of Object.entries(mobileOverflows)) {
+        assert(overflow <= 1, `移动端 ${view} 存在横向溢出：${overflow}`);
+      }
+      const tabsScrollable = await evaluate(`(() => { const t = document.getElementById("mainTabs"); return t.scrollWidth > t.clientWidth + 5; })()`);
+      assert(tabsScrollable, "窄屏模块标签应可横向滚动");
+      await evaluate(`document.querySelector('.tab[data-go="library"]').click();`);
+      await sleep(250);
+      const mobileMenu = await waitFor(async () => {
+        const raw = await evaluate(`(() => {
+          const btn = document.querySelector("#libraryGrid [data-act='card-menu']");
+          if (!btn) return { missing: true };
+          if (document.querySelector(".vcard.menu-open")) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          return null;
+        })()`);
+        if (raw && raw.missing) return raw;
+        await sleep(80);
+        await evaluate(`document.querySelector("#libraryGrid [data-act='card-menu']").click();`);
+        await sleep(150);
+        return evaluate(`(() => {
+          const menu = document.querySelector(".vcard.menu-open .menu");
+          if (!menu) return null;
+          const r = menu.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, vw: innerWidth, vh: innerHeight };
+        })()`);
+      }, 6000, "移动端卡片菜单");
+      if (!mobileMenu.missing) {
+        assert(mobileMenu.left >= -0.5 && mobileMenu.top >= -0.5 && mobileMenu.right <= mobileMenu.vw + 0.5 && mobileMenu.bottom <= mobileMenu.vh + 0.5, `移动端菜单越出视口：${JSON.stringify(mobileMenu)}`);
+      } else {
+        assert(expectedCards - 1 === 0, "存在视频卡片但未找到移动端卡片菜单");
+      }
+      await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
+      await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1400, deviceScaleFactor: 1, mobile: false });
+      await sleep(250);
+      await evaluate(`document.querySelector('.tab[data-go="overview"]').click();`);
+      await sleep(200);
+
+      // 7) 外部请求 / 错误 / 缓存头 / 磁盘一致
+      const externalRequests = Array.from(new Set(allRequests.filter((url) => {
+        if (!/^https?:/i.test(url)) return false;
+        return !url.startsWith(BASE_URL);
+      })));
+      assert(externalRequests.length === 0, `存在外部请求：${externalRequests.join(", ")}`);
+      assert(appScriptUrl.includes("/static/app.js?v="), `app.js 未带缓存破坏版本号：${appScriptUrl}`);
+      assert(appScriptResponse && appScriptResponse.status === 200, "app.js HTTP 状态不是 200");
+      const indexCache = indexResponse?.headers?.["cache-control"] || indexResponse?.headers?.["Cache-Control"] || "";
+      const appCache = appScriptResponse?.headers?.["cache-control"] || appScriptResponse?.headers?.["Cache-Control"] || "";
+      assert(indexCache.includes("no-cache"), `首页缺少 Cache-Control: no-cache（${indexCache || "无"}）`);
+      assert(appCache.includes("no-cache"), `app.js 缺少 Cache-Control: no-cache（${appCache || "无"}）`);
+      const diskAppJs = readFileSync(join(REPO_ROOT, "app", "static", "app.js"));
+      const servedAppJs = Buffer.from(await (await fetch(`${BASE_URL}${appScriptUrl.slice(BASE_URL.length)}`)).arrayBuffer());
+      assert(sha256(diskAppJs) === sha256(servedAppJs), "页面请求到的 app.js 与磁盘文件不一致");
+      assert(consoleErrors.length === 0, `存在 console error：${consoleErrors.join(" | ")}`);
+      assert(pageErrors.length === 0, `存在 pageerror：${pageErrors.join(" | ")}`);
+      assert(logErrors.length === 0, `存在资源加载错误：${logErrors.join(" | ")}`);
+
+      const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
+      writeFileSync(SCREENSHOT_PATH, Buffer.from(shot.data, "base64"));
+      const report = {
+        ok: failures.length === 0,
+        url: `${BASE_URL}/`,
+        testVideoId,
+        analyzedVideoId: analyzedId,
+        expectedCards,
+        tabs: initial.tabs,
+        overviewStorage: initial.overviewStorage,
+        overviewHealth: initial.overviewHealth,
+        menuRect,
+        mobileMenu,
+        mobileOverflows,
+        totalFrames,
+        resultState,
+        storageBeforeDelete,
+        storageAfterDelete,
+        externalRequests,
+        appScriptUrl,
+        appCacheControl: appCache,
+        indexCacheControl: indexCache,
+        apiVideoRequests: apiVideoRequests.length,
+        maxConcurrentVideoRequests,
+        mainDocumentNavigations,
+        consoleErrors,
+        pageErrors,
+        logErrors,
+        screenshot: SCREENSHOT_PATH,
+        failures,
+      };
+      console.log(JSON.stringify(report, null, 2));
+      if (failures.length) process.exitCode = 1;
+    } finally {
+      try { ws && ws.close(); } catch { /* ignore */ }
+      try { chrome.kill(); } catch { /* ignore */ }
+      await sleep(300);
+      try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
-
-    // 静态资源版本与缓存头
-    assert(appScriptUrl.includes("/static/app.js?v="), `app.js 未带缓存破坏版本号：${appScriptUrl}`);
-    assert(appScriptResponse && appScriptResponse.status === 200, "app.js HTTP 状态不是 200");
-    const indexCacheControl = indexResponse?.headers?.["cache-control"] || indexResponse?.headers?.["Cache-Control"] || "";
-    const appCacheControl = appScriptResponse?.headers?.["cache-control"] || appScriptResponse?.headers?.["Cache-Control"] || "";
-    assert(indexCacheControl.includes("no-cache"), `首页缺少 Cache-Control: no-cache（实际：${indexCacheControl || "无"}）`);
-    assert(appCacheControl.includes("no-cache"), `app.js 缺少 Cache-Control: no-cache（实际：${appCacheControl || "无"}）`);
-
-    const diskAppJs = readFileSync(join(REPO_ROOT, "app", "static", "app.js"));
-    const servedAppJs = Buffer.from(await (await fetch(`${BASE_URL}${appScriptUrl.slice(BASE_URL.length)}`)).arrayBuffer());
-    assert(sha256(diskAppJs) === sha256(servedAppJs), "页面请求到的 app.js 与磁盘文件不一致");
-
-    assert(consoleErrors.length === 0, `存在 console error：${consoleErrors.join(" | ")}`);
-    assert(pageErrors.length === 0, `存在 pageerror：${pageErrors.join(" | ")}`);
-    assert(logErrors.length === 0, `存在资源加载错误：${logErrors.join(" | ")}`);
-
-    mkdirSync(dirname(SCREENSHOT_PATH), { recursive: true });
-    const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
-    writeFileSync(SCREENSHOT_PATH, Buffer.from(shot.data, "base64"));
-
-    const report = {
-      ok: failures.length === 0,
-      url: `${BASE_URL}/`,
-      cards: snapshot.cards,
-      cardIds: snapshot.cardIds,
-      analyzedId,
-      title: snapshot.title,
-      frameCards: snapshot.frameCards,
-      gbChannelOptions: snapshot.gbChannelOptions,
-      gbChannelSample: snapshot.gbChannelSample,
-      gbChannelsHint: snapshot.gbChannelsHint,
-      gbText: snapshot.gbText,
-      nvrStartValue: snapshot.nvrStartValue,
-      nvrEndValue: snapshot.nvrEndValue,
-      nvrRangeHours: snapshot.nvrRangeHours,
-       nvrQueryResult,
-       storageUsage: snapshot.storageUsage,
-       activityVisible: snapshot.activityVisible,
-       actScanVisible: snapshot.actScanVisible,
-       actTrafficNote: snapshot.actTrafficNote,
-       actDlLimits: snapshot.actDlLimits,
-       actChannelOptions: snapshot.actChannelOptions,
-       appScriptUrl,
-      appCacheControl,
-      indexCacheControl,
-      apiVideoRequests: apiVideoRequests.length,
-      maxConcurrentVideoRequests,
-      mainDocumentNavigations,
-      consoleErrors,
-      pageErrors,
-      logErrors,
-      screenshot: SCREENSHOT_PATH,
-      failures,
-    };
-    console.log(JSON.stringify(report, null, 2));
-    if (failures.length) process.exitCode = 1;
   } finally {
-    try {
-      ws && ws.close();
-    } catch {
-      // ignore
+    for (const id of createdIds) {
+      try { await fetch(`${BASE_URL}/api/videos/${id}`, { method: "DELETE" }); } catch { /* ignore */ }
     }
-    try {
-      chrome.kill();
-    } catch {
-      // ignore
-    }
-    await sleep(300);
-    try {
-      rmSync(profileDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    try { rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 }
 

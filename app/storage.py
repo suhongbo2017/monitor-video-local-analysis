@@ -8,18 +8,24 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
 
 from .config import Settings
 from .db import Database
+from .security import UnsafePathError, is_within, resolve_media_path
 
 logger = logging.getLogger("monitor_video.storage")
 
 
 class StorageLimitError(ValueError):
     """本地视频存储达到硬上限且没有足够可清理的已完成分析视频。"""
+
+
+class VideoDeleteError(RuntimeError):
+    """删除视频归属媒体文件失败（数据库记录保持不变，可重试）。"""
 
 
 class VideoStorage:
@@ -129,6 +135,138 @@ class VideoStorage:
                 return False
             logger.info("已删除本地源视频 video=%s reason=%s", video_id, reason)
             return True
+
+    def _owned_media_file(
+        self, rel_path: str | None, allowed_prefixes: tuple[str, ...]
+    ) -> Path | None:
+        """解析该视频归属的媒体文件：必须位于 data 下指定目录且不允许越界。"""
+        rel = str(rel_path or "").strip().replace("\\", "/")
+        if not rel:
+            return None
+        try:
+            target = resolve_media_path(self.settings.data_dir, rel)
+        except (UnsafePathError, OSError, ValueError):
+            return None
+        try:
+            rel_parts = target.relative_to(self.settings.data_dir.resolve()).parts
+        except ValueError:
+            return None
+        if not rel_parts or rel_parts[0] not in allowed_prefixes:
+            return None
+        if not is_within(target, self.settings.data_dir):
+            return None
+        return target
+
+    def delete_video_completely(self, video_id: int) -> dict[str, Any]:
+        """删除视频记录、任务记录及全部归属媒体文件（源文件/缩略图/抽帧/标注图）。
+
+        仅删除 data/videos、data/thumbnails、data/frames/{video_id}、
+        data/annotated/{video_id} 内属于该视频的文件；越界或不属于该视频的路径直接跳过。
+        先完成文件删除再单事务删除数据库记录；文件删除失败则抛出 VideoDeleteError 保持 DB 不变。
+        """
+        with self._lock:
+            video = self.db.get_video(int(video_id))
+            if video is None:
+                return {"deleted": False}
+            data_root = self.settings.data_dir.resolve()
+            candidates: list[tuple[str, tuple[str, ...]]] = []
+            source_rel = str(video.get("stored_path") or "")
+            if source_rel:
+                candidates.append((source_rel, ("videos",)))
+            thumb_rel = str(video.get("thumbnail_path") or "")
+            if thumb_rel:
+                candidates.append((thumb_rel, ("thumbnails",)))
+            for frame in self.db.list_video_frame_media(int(video_id)):
+                if frame.get("image_path"):
+                    candidates.append((str(frame["image_path"]), ("frames",)))
+                if frame.get("annotated_path"):
+                    candidates.append((str(frame["annotated_path"]), ("annotated",)))
+
+            deleted_files: list[str] = []
+            skipped_paths: list[str] = []
+            seen: set[str] = set()
+            for rel, prefixes in candidates:
+                target = self._owned_media_file(rel, prefixes)
+                if target is None:
+                    skipped_paths.append(rel)
+                    continue
+                if self.db.is_media_path_referenced_by_other_video(video_id, rel):
+                    skipped_paths.append(rel)
+                    continue
+                key = str(target)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not target.exists():
+                    continue
+                if not target.is_file():
+                    skipped_paths.append(rel)
+                    continue
+                try:
+                    target.unlink()
+                except OSError as exc:
+                    logger.error(
+                        "删除视频归属文件失败 video=%s path=%s：%s",
+                        video_id,
+                        rel,
+                        type(exc).__name__,
+                    )
+                    raise VideoDeleteError(
+                        "删除视频媒体文件失败，请稍后重试"
+                    ) from exc
+                deleted_files.append(rel)
+
+            for root, label in (
+                (self.settings.frames_dir, "frames"),
+                (self.settings.annotated_dir, "annotated"),
+            ):
+                directory = root / str(video_id)
+                root_resolved = root.resolve(strict=False)
+                try:
+                    dir_resolved = directory.resolve(strict=False)
+                except (OSError, ValueError):
+                    skipped_paths.append(f"{label}/{video_id}")
+                    continue
+                if not is_within(dir_resolved, root_resolved):
+                    skipped_paths.append(f"{label}/{video_id}")
+                    continue
+                if not dir_resolved.is_dir():
+                    continue
+                for item in dir_resolved.rglob("*"):
+                    if item.is_file():
+                        try:
+                            deleted_files.append(
+                                item.relative_to(data_root).as_posix()
+                            )
+                        except ValueError:
+                            pass
+                try:
+                    shutil.rmtree(dir_resolved)
+                except OSError as exc:
+                    logger.error(
+                        "删除视频媒体目录失败 video=%s dir=%s：%s",
+                        video_id,
+                        label,
+                        type(exc).__name__,
+                    )
+                    raise VideoDeleteError(
+                        "删除视频媒体文件失败，请稍后重试"
+                    ) from exc
+
+            records = self.db.delete_video_records(int(video_id))
+            logger.info(
+                "已彻底删除视频 video=%s files=%s tasks=%s analyses=%s",
+                video_id,
+                len(deleted_files),
+                records.get("tasks"),
+                records.get("analyses"),
+            )
+            return {
+                "deleted": records.get("videos", 0) > 0,
+                "deleted_files": deleted_files,
+                "skipped_paths": skipped_paths,
+                "records": records,
+            }
 
     def _evict_until(self, target_bytes: int, exclude: set[int]) -> list[int]:
         deleted: list[int] = []
