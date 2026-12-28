@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from app.db import Database
 from app.main import create_app
 from app.mibeenvr import MiBeeNvrClient
-from conftest import build_settings
+from conftest import FakeRemoteFiles, build_settings
 
 DEVICE_ID = "34020000001180000001"
 CH1 = "34020000001310000001"
@@ -103,9 +103,21 @@ class FakeMiBeeBackend:
         self.invite_error: tuple[int, str] | None = None
         self.bye_error: tuple[int, str] | None = None
         self.download_error: tuple[int, str] | None = None
+        self.delete_error: tuple[int, str] | None = None
+        self.delete_keeps_file = False
+        self.enable_error_applied = False
+        self.delete_calls: list[str] = []
         self.calls: list[tuple[str, str]] = []
         self.gate_history: list[tuple[str, bool]] = []
         self._recording_seq = 0
+        self.remote_files = FakeRemoteFiles(
+            [
+                row.get("file_path")
+                for rows in self.recordings.values()
+                for row in rows
+                if row.get("file_path")
+            ]
+        )
 
     def _new_recording(self, channel_id: str) -> dict[str, Any]:
         self._recording_seq += 1
@@ -125,6 +137,8 @@ class FakeMiBeeBackend:
         if self.pending_recording_payload:
             rec.update(self.pending_recording_payload)
         self.recordings.setdefault(camera_id, []).insert(0, rec)
+        if rec.get("file_path"):
+            self.remote_files.paths.add(str(rec["file_path"]))
         return rec
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -196,6 +210,10 @@ class FakeMiBeeBackend:
                 value = bool(body["recording_enabled"])
                 self.recording_enabled[camera_id] = value
                 self.gate_history.append((camera_id, value))
+                if value and self.enable_error_applied:
+                    return httpx.Response(
+                        500, json={"error": f"enable timeout after apply {PASSWORD}"}
+                    )
                 return httpx.Response(
                     200, json={"id": camera_id, "recording_enabled": value}
                 )
@@ -207,6 +225,32 @@ class FakeMiBeeBackend:
                 200,
                 json={"recordings": rows, "total": len(self.recordings.get(camera_id, []))},
             )
+        if (
+            path.startswith("/api/recordings/")
+            and path.count("/") == 3
+        ):
+            recording_id = path.split("/")[3]
+            if method == "GET":
+                for rows in self.recordings.values():
+                    for row in rows:
+                        if row["id"] == recording_id:
+                            return httpx.Response(200, json=row)
+                return httpx.Response(404, json={"error": "recording not found"})
+            if method == "DELETE":
+                self.delete_calls.append(recording_id)
+                if self.delete_error is not None:
+                    code, message = self.delete_error
+                    return httpx.Response(code, json={"error": message})
+                for rows in self.recordings.values():
+                    for row in rows:
+                        if row["id"] == recording_id:
+                            rows.remove(row)
+                            if not self.delete_keeps_file:
+                                for key in ("file_path", "merge_path"):
+                                    if row.get(key):
+                                        self.remote_files.paths.discard(str(row[key]))
+                            return httpx.Response(200, json={"status": "deleted"})
+                return httpx.Response(404, json={"error": "recording not found"})
         if (
             method == "GET"
             and path.startswith("/api/recordings/")
@@ -239,7 +283,9 @@ def _make_app(tmp_path: Path, sample_video: Path, sample_bytes: bytes, **extra: 
     settings = build_settings(tmp_path, **defaults)
     backend = FakeMiBeeBackend(sample_bytes)
     http_client = httpx.Client(transport=httpx.MockTransport(backend.handler))
-    client = MiBeeNvrClient(settings, http_client=http_client)
+    client = MiBeeNvrClient(
+        settings, http_client=http_client, remote_files=backend.remote_files
+    )
     fake_detector = FakePersonDetector()
     app = create_app(settings, detector_factory=lambda opts: fake_detector, mibee_client=client)
     return app, settings, backend, fake_detector
@@ -389,6 +435,11 @@ def test_capture_download_import_analyze_and_cleanup(
         assert video_entry["summary"]["frames_total"] == 6
         assert video_entry["summary"]["frames_with_person"] == 6
         assert video_entry["summary"]["total_detections"] == 6
+        assert video_entry["vps_deleted"] is True
+        assert video_entry["vps_delete_error"] is None
+        assert backend.delete_calls == ["rec-new-1"]
+        assert "/var/lib/mibee-nvr/new-secret-path.mp4" not in backend.remote_files.paths
+        assert backend.remote_files.remove_calls == []
         assert PASSWORD not in json.dumps(task, ensure_ascii=False)
 
         # 单路取流与录制门清理顺序：开录制 -> INVITE -> BYE -> 关录制
@@ -409,13 +460,20 @@ def test_capture_download_import_analyze_and_cleanup(
         assert ref["channel_name"] == "成品仓2"
         assert ref["recording_id"] == "rec-new-1"
         assert PASSWORD not in json.dumps(video, ensure_ascii=False)
-        assert (settings.data_dir / video["video"]["stored_path"]).is_file()
+        # 分析完成后源视频被删除，但缩略图/检测结果仍保留可访问
+        assert not (settings.data_dir / video["video"]["stored_path"]).is_file()
+        assert video["video"]["file_available"] is False
+        assert video["video"]["file_url"] is None
+        assert video["video"]["file_deleted_at"]
         assert video["latest_analysis"]["status"] == "succeeded"
+        assert (settings.data_dir / video["video"]["thumbnail_path"]).is_file()
 
         results = client.get(f"/api/videos/{video_entry['video_id']}/results")
         assert results.status_code == 200
         assert len(results.json()["frames"]) == 6
         assert results.json()["counts"]["detections"] == 6
+        first_frame = results.json()["frames"][0]
+        assert client.get(first_frame["annotated_url"]).status_code == 200
 
         tasks = client.get("/api/tasks?type=gb28181_capture").json()["items"]
         assert tasks[0]["id"] == body["task_id"]
@@ -489,7 +547,7 @@ def test_import_existing_recording_and_failure_branches(
         tmp_path, sample_video, sample_video.read_bytes()
     )
     with TestClient(app) as client:
-        # 已有录制片段直接下载导入并自动分析
+        # 已有录制片段直接下载导入并自动分析；下载后立即删除 MiBeeNvr 上的录像
         submitted = client.post(
             f"/api/gb28181/channels/{CH1}/recordings/old-1/import",
             json={"auto_analyze": True, "frame_fps": 2, "max_frames": 20},
@@ -504,17 +562,49 @@ def test_import_existing_recording_and_failure_branches(
         video_entry = result["videos"][0]
         assert video_entry["analysis_id"]
         assert video_entry["summary"]["frames_total"] == 6
+        assert video_entry["vps_deleted"] is True
+        assert backend.delete_calls == ["old-1"]
+        assert "/var/lib/mibee-nvr/old.mp4" not in backend.remote_files.paths
 
-        # 不自动分析：视频已导入但无 analysis
-        submitted2 = client.post(
+        # 同一录像已从 MiBeeNvr 删除：再次导入应明确失败
+        repeated = client.post(
             f"/api/gb28181/channels/{CH1}/recordings/old-1/import",
+            json={"auto_analyze": False},
+        )
+        task_repeat = wait_task(client, repeated.json()["task_id"], timeout=15)
+        assert task_repeat["status"] == "failed"
+        assert "未找到录制片段 old-1" in task_repeat["error"]
+
+        # 不自动分析：视频已导入但无 analysis，源文件保留
+        backend.recordings[CAM1].insert(
+            0,
+            {
+                "id": "old-2",
+                "camera_id": CAM1,
+                "started_at": "2026-12-28T02:00:00Z",
+                "ended_at": "2026-12-28T02:00:05Z",
+                "duration": 5.0,
+                "file_size": len(backend.sample_bytes),
+                "format": "h265",
+                "merge_status": "merged",
+                "file_path": "/var/lib/mibee-nvr/old-2.mp4",
+            },
+        )
+        backend.remote_files.paths.add("/var/lib/mibee-nvr/old-2.mp4")
+        submitted2 = client.post(
+            f"/api/gb28181/channels/{CH1}/recordings/old-2/import",
             json={"auto_analyze": False},
         )
         task2 = wait_task(client, submitted2.json()["task_id"], timeout=15)
         assert task2["status"] == "succeeded", task2
         entry2 = task2["result"]["videos"][0]
         assert entry2["analysis_id"] is None
+        assert entry2["vps_deleted"] is True
         assert task2["result"]["errors"] == []
+        video2 = client.get(f"/api/videos/{entry2['video_id']}").json()["video"]
+        assert video2["file_available"] is True
+        assert (settings.data_dir / video2["stored_path"]).is_file()
+        assert "/var/lib/mibee-nvr/old-2.mp4" not in backend.remote_files.paths
 
         # 不存在的录制片段
         missing = client.post(
@@ -527,10 +617,25 @@ def test_import_existing_recording_and_failure_branches(
         assert "未找到录制片段 missing-1" in task3["error"]
 
         # 下载失败：消息脱敏且不登记视频
+        backend.recordings[CAM1].insert(
+            0,
+            {
+                "id": "old-3",
+                "camera_id": CAM1,
+                "started_at": "2026-12-28T02:10:00Z",
+                "ended_at": "2026-12-28T02:10:05Z",
+                "duration": 5.0,
+                "file_size": len(backend.sample_bytes),
+                "format": "h265",
+                "merge_status": "merged",
+                "file_path": "/var/lib/mibee-nvr/old-3.mp4",
+            },
+        )
+        backend.remote_files.paths.add("/var/lib/mibee-nvr/old-3.mp4")
         backend.download_error = (500, f"download boom {PASSWORD} http://leak.test/x")
         before_videos = client.get("/api/videos").json()["total"]
         failed = client.post(
-            f"/api/gb28181/channels/{CH1}/recordings/old-1/import",
+            f"/api/gb28181/channels/{CH1}/recordings/old-3/import",
             json={"auto_analyze": False},
         )
         task4 = wait_task(client, failed.json()["task_id"], timeout=15)
@@ -540,7 +645,98 @@ def test_import_existing_recording_and_failure_branches(
         assert "HTTP 500" in error and "download boom" in error
         assert PASSWORD not in error and "leak.test" not in error
         assert client.get("/api/videos").json()["total"] == before_videos
+        # 下载失败时不删除 VPS 上的录像
+        assert "old-3" in [row["id"] for row in backend.recordings[CAM1]]
+        assert "/var/lib/mibee-nvr/old-3.mp4" in backend.remote_files.paths
         assert client.post(
             f"/api/gb28181/channels/{CH1}/recordings/bad!id/import", json={}
         ).status_code == 400
         assert client.get("/api/tasks?type=gb28181_import").json()["items"]
+
+
+def test_capture_deletes_vps_recording_and_restores_gate_on_errors(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, settings, backend, _ = _make_app(
+        tmp_path, sample_video, sample_video.read_bytes()
+    )
+    backend.enable_error_applied = True
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/capture",
+            json={"duration_sec": 1, "auto_analyze": False},
+        )
+        assert submitted.status_code == 202
+        task = wait_task(client, submitted.json()["task_id"], timeout=10)
+        assert task["status"] == "failed"
+        assert "开启录制开关失败" in task["error"]
+        assert PASSWORD not in task["error"]
+        # PUT 报错但服务端已生效时，finally 仍恢复为原值 false 并校验
+        assert backend.recording_enabled[CAM1] is False
+        assert backend.gate_history == [(CAM1, True), (CAM1, False)]
+        assert client.get("/api/videos").json()["total"] == 0
+
+    app2, _, backend2, _ = _make_app(
+        tmp_path / "bye_case", sample_video, sample_video.read_bytes()
+    )
+    backend2.bye_error = (500, f"bye boom {PASSWORD}")
+    with TestClient(app2) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/capture",
+            json={"duration_sec": 1, "auto_analyze": False},
+        )
+        task = wait_task(client, submitted.json()["task_id"], timeout=10)
+        assert task["status"] == "failed"
+        assert "BYE 失败" in task["error"]
+        assert PASSWORD not in task["error"]
+        assert backend2.recording_enabled[CAM1] is False
+        assert backend2.gate_history[-1] == (CAM1, False)
+
+
+def test_capture_vps_delete_failure_is_recorded_and_ssh_fallback_verified(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, settings, backend, _ = _make_app(
+        tmp_path / "ssh_fallback", sample_video, sample_video.read_bytes()
+    )
+    # API 删除成功但磁盘文件残留：客户端应通过 SSH 兜底删除并复核
+    backend.delete_keeps_file = True
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/capture",
+            json={"duration_sec": 1, "auto_analyze": False},
+        )
+        task = wait_task(client, submitted.json()["task_id"], timeout=15)
+        assert task["status"] == "succeeded", task
+        entry = task["result"]["videos"][0]
+        assert entry["vps_deleted"] is True
+        assert entry["vps_delete_error"] is None
+        assert "/var/lib/mibee-nvr/new-secret-path.mp4" in backend.remote_files.remove_calls
+        assert "/var/lib/mibee-nvr/new-secret-path.mp4" not in backend.remote_files.paths
+        assert task["result"]["errors"] == []
+
+    app2, _, backend2, _ = _make_app(
+        tmp_path / "delete_fail", sample_video, sample_video.read_bytes()
+    )
+    backend2.delete_error = (500, f"delete boom {PASSWORD} http://leak.test/x")
+    with TestClient(app2) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/capture",
+            json={"duration_sec": 1, "auto_analyze": False},
+        )
+        task = wait_task(client, submitted.json()["task_id"], timeout=15)
+        # 本地已下载并在 VPS 删除失败时明确记录错误，不静默当作成功
+        assert task["status"] == "succeeded", task
+        assert "失败" in task["message"]
+        entry = task["result"]["videos"][0]
+        assert entry["vps_deleted"] is False
+        assert "删除" in entry["vps_delete_error"]
+        assert PASSWORD not in entry["vps_delete_error"]
+        errors = task["result"]["errors"]
+        assert any(item["stage"] == "vps_delete" for item in errors)
+        message = errors[0]["message"]
+        assert "删除并校验 MiBeeNvr 上的录像失败" in message
+        assert PASSWORD not in message and "leak.test" not in message
+        # 本地源视频仍保留（未自动分析），VPS 录像仍在
+        assert client.get("/api/videos").json()["total"] == 1
+        assert any(row["id"].startswith("rec-new-") for row in backend2.recordings[CAM1])

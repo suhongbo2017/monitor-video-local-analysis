@@ -25,6 +25,7 @@
     autoSelected: false,
     nvrRecords: [],
     nvrQuery: null,
+    storage: null,
   };
 
   const NVR_FALLBACK_TEXT =
@@ -256,14 +257,37 @@
         .join("");
       $("analysisHint").textContent =
         `默认按 ${d.frame_fps} fps 抽帧，最大 ${d.max_frames} 帧；本地 CPU 推理 YOLO11n ONNX，只保留 COCO person（人形）类别。` +
-        "官方模型的输入尺寸是动态的，可选 320 / 416 / 512 / 640（640 精度更高，320 更快）。";
+        "官方模型的输入尺寸是动态的，可选 320 / 416 / 512 / 640（640 精度更高，320 更快）。" +
+        `分析成功后自动删除源视频（本地 data/videos 总量上限 ${d.video_storage_max_mb ?? 1024} MB），检测结果/缩略图/抽帧/标注图保留。`;
       const gb = config.gb28181 || {};
       $("gbDuration").value = String(gb.default_record_seconds ?? 30);
       state.initialized = true;
     }
     const roots = (config.import_allowed_roots || []).join("、");
-    $("importHint").textContent = `允许的本地导入目录：${roots}。上传/导入会把文件复制到 data/videos；单文件上限 ${d.max_upload_mb} MB。`;
+    $("importHint").textContent =
+      `允许的本地导入目录：${roots}。上传/导入会把文件复制到 data/videos；单文件上限 ${d.max_upload_mb} MB；` +
+      `本地源视频总量上限 ${d.video_storage_max_mb ?? 1024} MB，超限时自动删除最旧的已完成分析视频源文件。`;
     renderGbStatus(config.gb28181 || {});
+  }
+
+  async function loadStorage() {
+    try {
+      const info = await api("/api/storage");
+      state.storage = info;
+      const el = $("storageUsage");
+      if (!el) return;
+      const used = fmtSize(info.used_bytes);
+      const limit = fmtSize(info.limit_bytes);
+      const percent = Number(info.usage_percent || 0).toFixed(1);
+      el.textContent =
+        `本地视频存储：${used} / ${limit}（上限 ${info.limit_mb ?? 1024} MB，${percent}%）` +
+        (info.over_limit ? " · 已超限" : "") +
+        "；分析完成后自动删除源视频";
+      el.style.color = info.over_limit ? "var(--err)" : "";
+    } catch (err) {
+      const el = $("storageUsage");
+      if (el) el.textContent = "本地视频存储：获取失败";
+    }
   }
 
   async function refreshGbStatus() {
@@ -907,6 +931,7 @@
         renderVideos();
       }
       syncResultsWithVideos();
+      loadStorage();
     } catch (err) {
       toast("加载视频列表失败：" + err.message, "error");
     } finally {
@@ -967,8 +992,12 @@
                 : "");
           }
         }
-        const analyzeDisabled = a && (a.status === "running" || a.status === "queued") ? " disabled" : "";
+        const fileMissing = video.file_available === false || !video.file_url;
+        const analyzeDisabled = fileMissing || (a && (a.status === "running" || a.status === "queued")) ? " disabled" : "";
         const resultsDisabled = !a ? " disabled" : "";
+        const fileAction = fileMissing
+          ? `<span class="pill pill-muted" title="分析完成后源视频已自动删除；检测结果、缩略图、抽帧与标注图仍保留">源视频已删除</span>`
+          : `<a class="btn btn-sm btn-ghost" href="${esc(video.file_url)}" target="_blank" rel="noopener">原文件</a>`;
         return `
           <article class="video-card" data-video-id="${esc(video.id)}">
             <div class="video-thumb">
@@ -990,7 +1019,7 @@
               <div class="video-actions">
                 <button class="btn btn-primary btn-sm" type="button" data-action="analyze"${analyzeDisabled}>分析</button>
                 <button class="btn btn-sm" type="button" data-action="results"${resultsDisabled}>查看结果</button>
-                <a class="btn btn-sm btn-ghost" href="${esc(video.file_url)}" target="_blank" rel="noopener">原文件</a>
+                ${fileAction}
               </div>
             </div>
           </article>`;
@@ -1485,7 +1514,7 @@
       showTopError("加载配置失败：" + err.message);
       toast("加载配置失败：" + err.message, "error");
     }
-    await Promise.all([loadHealth(), loadVideos(), loadTasks()]);
+    await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadStorage()]);
     if (state.config && state.config.gb28181 && state.config.gb28181.configured) {
       await loadGbChannels();
     }

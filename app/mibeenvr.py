@@ -17,6 +17,7 @@ import httpx
 
 from .config import Settings
 from .redact import redact_text
+from .remote_files import RemoteFiles, RemoteFilesError, SshRemoteFiles
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -137,6 +138,16 @@ def _normalize_recording(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _recording_file_paths(raw: dict[str, Any]) -> list[str]:
+    """提取 MiBeeNvr 录像的磁盘路径（仅在客户端内部用于删除校验，不对外返回）。"""
+    paths: list[str] = []
+    for key in ("file_path", "merge_path"):
+        value = str(raw.get(key) or "").strip()
+        if value and value not in paths:
+            paths.append(value)
+    return paths
+
+
 def _normalize_device_record(raw: dict[str, Any]) -> dict[str, Any]:
     name = str(raw.get("name") or raw.get("Name") or "").strip()
     start_raw = str(raw.get("start_time") or raw.get("StartTime") or "").strip()
@@ -183,9 +194,11 @@ class MiBeeNvrClient:
         settings: Settings,
         *,
         http_client: httpx.Client | None = None,
+        remote_files: RemoteFiles | None = None,
     ):
         self.settings = settings
         self._base_url = str(settings.mibeenvr_base_url).rstrip("/")
+        self._remote_files: RemoteFiles = remote_files or SshRemoteFiles(settings)
         self._username = settings.mibeenvr_username
         self._password = settings.mibeenvr_password
         self._timeout_sec = float(settings.mibeenvr_timeout_sec)
@@ -558,3 +571,104 @@ class MiBeeNvrClient:
             raise MiBeeNvrError(
                 f"保存录像文件失败：{type(exc).__name__}"
             ) from exc
+
+    def delete_recording(self, recording_id: str) -> dict[str, Any]:
+        """删除 MiBeeNvr 上的录像并确认 DB 记录与 VPS 磁盘文件均已消失。
+
+        优先使用 MiBeeNvr API `DELETE /api/recordings/{id}`；若 API 不可用（405/501）
+        或 API 删除后文件仍留在磁盘，则通过现有 SSH 配置兜底删除并再次校验。
+        任何一步失败都会抛出 MiBeeNvrError，不静默当作成功。
+        """
+        recording = validate_identifier(recording_id, "录像 ID")
+        path = f"/api/recordings/{quote(recording, safe='')}"
+        file_paths: list[str] = []
+        existed_before = True
+        try:
+            raw = self._get_json(path)
+        except MiBeeNvrApiError as exc:
+            if exc.status_code == 404:
+                existed_before = False
+            else:
+                raise MiBeeNvrError(
+                    f"查询待删除录像 {recording} 失败：{self._clean(exc)}"
+                ) from exc
+        except MiBeeNvrError as exc:
+            raise MiBeeNvrError(
+                f"查询待删除录像 {recording} 失败：{self._clean(exc)}"
+            ) from exc
+        else:
+            if not isinstance(raw, dict):
+                raise MiBeeNvrError(f"查询待删除录像 {recording} 响应格式异常")
+            file_paths = _recording_file_paths(raw)
+
+        api_deleted = False
+        api_unavailable = False
+        try:
+            self._request("DELETE", path)
+            api_deleted = True
+        except MiBeeNvrApiError as exc:
+            if exc.status_code == 404:
+                # 记录已不存在（幂等删除或删除前刚消失）；继续做接口/文件复核
+                api_deleted = True
+            elif exc.status_code in (405, 501):
+                api_unavailable = True
+            else:
+                raise MiBeeNvrError(
+                    f"删除 MiBeeNvr 录像 {recording} 失败：{self._clean(exc)}"
+                ) from exc
+        except MiBeeNvrError as exc:
+            raise MiBeeNvrError(
+                f"删除 MiBeeNvr 录像 {recording} 失败：{self._clean(exc)}"
+            ) from exc
+
+        if api_unavailable:
+            if not file_paths:
+                raise MiBeeNvrError(
+                    f"删除 MiBeeNvr 录像 {recording} 失败：删除接口不可用且无法获取 VPS 文件路径"
+                )
+        else:
+            try:
+                self._get_json(path)
+            except MiBeeNvrApiError as exc:
+                if exc.status_code != 404:
+                    raise MiBeeNvrError(
+                        f"校验 MiBeeNvr 录像 {recording} 删除结果失败：{self._clean(exc)}"
+                    ) from exc
+            except MiBeeNvrError as exc:
+                raise MiBeeNvrError(
+                    f"校验 MiBeeNvr 录像 {recording} 删除结果失败：{self._clean(exc)}"
+                ) from exc
+            else:
+                raise MiBeeNvrError(
+                    f"删除 MiBeeNvr 录像 {recording} 失败：删除接口返回成功但录像记录仍然存在"
+                )
+            if not existed_before and not file_paths:
+                return {
+                    "status": "already_deleted",
+                    "recording_id": recording,
+                    "verified": True,
+                    "remote_files_checked": 0,
+                    "remote_removed_via_ssh": 0,
+                }
+
+        remote_removed = 0
+        for remote_path in file_paths:
+            try:
+                if self._remote_files.exists(remote_path):
+                    # MiBeeNvr 删除接口的磁盘删除是非致命的；文件仍在时通过 SSH 兜底删除
+                    self._remote_files.remove(remote_path)
+                    remote_removed += 1
+                    if self._remote_files.exists(remote_path):
+                        raise RemoteFilesError("SSH 删除后 VPS 录像文件仍然存在")
+            except Exception as exc:
+                raise MiBeeNvrError(
+                    f"删除 MiBeeNvr 录像 {recording} 后确认 VPS 文件不存在失败：{self._clean(exc)}"
+                ) from exc
+
+        return {
+            "status": "deleted_via_ssh" if api_unavailable else "deleted",
+            "recording_id": recording,
+            "verified": True,
+            "remote_files_checked": len(file_paths),
+            "remote_removed_via_ssh": remote_removed,
+        }

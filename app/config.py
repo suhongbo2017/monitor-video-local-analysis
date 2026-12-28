@@ -82,6 +82,8 @@ class Settings:
     max_upload_bytes: int = 500 * 1024 * 1024
     ffmpeg_extract_timeout_sec: int = 300
     task_workers: int = 2
+    # 本地 data/videos/ 源视频总量硬上限（MB）；超过时淘汰最旧的已完成分析视频
+    video_storage_max_mb: int = 1024
 
     model_dir: Path = PROJECT_ROOT / ".cache" / "models"
     model_path: Path = PROJECT_ROOT / ".cache" / "models" / "yolo11n.onnx"
@@ -111,6 +113,8 @@ class Settings:
     mibeenvr_tunnel_local_port: int = 19090
     mibeenvr_tunnel_remote_port: int = 19090
     mibeenvr_tunnel_ssh_binary: str = "ssh"
+    # VPS 上 MiBeeNvr 录像存储根目录（仅允许校验/兜底删除该目录下的录像文件）
+    mibeenvr_remote_storage_dir: str = "/var/lib/mibee-nvr"
 
     def __post_init__(self) -> None:
         if not (0.05 <= self.frame_fps <= 10.0):
@@ -131,6 +135,8 @@ class Settings:
             raise ConfigError("MAX_UPLOAD_MB 必须大于 0")
         if self.task_workers < 1 or self.task_workers > 16:
             raise ConfigError("TASK_WORKERS 必须在 1 到 16 之间")
+        if not (1 <= self.video_storage_max_mb <= 102400):
+            raise ConfigError("VIDEO_STORAGE_MAX_MB 必须在 1 到 102400 之间")
         if self.ort_intra_op_threads < 0:
             raise ConfigError("ORT_INTRA_OP_THREADS 不能为负数")
         if self.mibeenvr_base_url and (
@@ -173,6 +179,16 @@ class Settings:
             raise ConfigError("MIBEENVR_TUNNEL_REMOTE_PORT 必须在 1 到 65535 之间")
         if not self.mibeenvr_tunnel_ssh_binary.strip():
             raise ConfigError("MIBEENVR_TUNNEL_SSH_BINARY 不能为空")
+        remote_dir = self.mibeenvr_remote_storage_dir.strip().rstrip("/") or "/"
+        if (
+            not remote_dir.startswith("/")
+            or any(ch.isspace() for ch in remote_dir)
+            or ".." in remote_dir.split("/")
+            or not re.fullmatch(r"/[A-Za-z0-9._/-]*", remote_dir)
+        ):
+            raise ConfigError(
+                "MIBEENVR_REMOTE_STORAGE_DIR 必须是 VPS 上的绝对 POSIX 路径（不含空白或 ..）"
+            )
         if not (1 <= self.port <= 65535):
             raise ConfigError("APP_PORT 必须在 1 到 65535 之间")
         if not self.import_allowed_roots:
@@ -205,6 +221,10 @@ class Settings:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "app.db"
+
+    @property
+    def video_storage_max_bytes(self) -> int:
+        return int(self.video_storage_max_mb) * 1024 * 1024
 
     @property
     def gb28181_configured(self) -> bool:
@@ -340,6 +360,7 @@ class Settings:
                 merged, "FFMPEG_EXTRACT_TIMEOUT_SEC", 300
             ),
             task_workers=_env_int(merged, "TASK_WORKERS", 2),
+            video_storage_max_mb=_env_int(merged, "VIDEO_STORAGE_MAX_MB", 1024),
             model_dir=model_dir,
             model_path=model_path,
             model_url=model_url,
@@ -386,4 +407,8 @@ class Settings:
                 merged, "MIBEENVR_TUNNEL_REMOTE_PORT", 19090
             ),
             mibeenvr_tunnel_ssh_binary=text("MIBEENVR_TUNNEL_SSH_BINARY", "ssh"),
+            mibeenvr_remote_storage_dir=text(
+                "MIBEENVR_REMOTE_STORAGE_DIR", "/var/lib/mibee-nvr"
+            ).rstrip("/")
+            or "/",
         )

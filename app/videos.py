@@ -17,12 +17,20 @@ from .security import (
     sanitize_original_name,
     validate_video_extension,
 )
+from .storage import StorageLimitError, VideoStorage
 
 
 class VideoImporter:
-    def __init__(self, settings: Settings, db: Database):
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        *,
+        storage: VideoStorage | None = None,
+    ):
         self.settings = settings
         self.db = db
+        self.storage = storage or VideoStorage(settings, db)
 
     def _check_size(self, size_bytes: int) -> None:
         if size_bytes > self.settings.max_upload_bytes:
@@ -44,52 +52,60 @@ class VideoImporter:
         clean_name = sanitize_original_name(original_name)
         validate_video_extension(clean_name)
         thumb_abs: Path | None = None
-        try:
-            if not stored.is_file():
-                raise MediaError("导入失败：待登记的视频文件不存在")
-            self._check_size(stored.stat().st_size)
-            stored_rel = relative_to_data(self.settings.data_dir, stored)
-            if not stored_rel.startswith("videos/"):
-                raise UnsafePathError("内部错误：托管视频必须位于 data/videos 目录")
-
-            exe = resolve_ffmpeg(self.settings)
-            info = probe_video(stored, exe)
-            thumb_rel = f"thumbnails/{stored.stem}.jpg"
-            thumb_abs = self.settings.data_dir / thumb_rel
-            generate_thumbnail(
-                stored,
-                thumb_abs,
-                exe,
-                source_width=info.width,
-                duration_sec=info.duration_sec,
-            )
-            video_id = self.db.create_video(
-                original_name=clean_name,
-                stored_path=stored_rel,
-                source=source,
-                source_ref=source_ref,
-                size_bytes=stored.stat().st_size,
-                duration_sec=info.duration_sec,
-                width=info.width,
-                height=info.height,
-                thumbnail_path=thumb_rel,
-            )
-            video = self.db.get_video(video_id)
-            if video is None:
-                raise RuntimeError("视频记录写入后无法读取")
-            return video
-        except Exception:
+        with self.storage.lock:
             try:
-                if stored.exists():
-                    stored.unlink()
-            except OSError:
-                pass
-            if thumb_abs is not None and thumb_abs.exists():
+                if not stored.is_file():
+                    raise MediaError("导入失败：待登记的视频文件不存在")
+                self._check_size(stored.stat().st_size)
+                stored_rel = relative_to_data(self.settings.data_dir, stored)
+                if not stored_rel.startswith("videos/"):
+                    raise UnsafePathError("内部错误：托管视频必须位于 data/videos 目录")
+
+                exe = resolve_ffmpeg(self.settings)
+                info = probe_video(stored, exe)
+                thumb_rel = f"thumbnails/{stored.stem}.jpg"
+                thumb_abs = self.settings.data_dir / thumb_rel
+                generate_thumbnail(
+                    stored,
+                    thumb_abs,
+                    exe,
+                    source_width=info.width,
+                    duration_sec=info.duration_sec,
+                )
+                video_id = self.db.create_video(
+                    original_name=clean_name,
+                    stored_path=stored_rel,
+                    source=source,
+                    source_ref=source_ref,
+                    size_bytes=stored.stat().st_size,
+                    duration_sec=info.duration_sec,
+                    width=info.width,
+                    height=info.height,
+                    thumbnail_path=thumb_rel,
+                )
+                video = self.db.get_video(video_id)
+                if video is None:
+                    raise RuntimeError("视频记录写入后无法读取")
+                enforced = self.storage.enforce_limit()
+                if enforced["over_limit"]:
+                    self.db.delete_video(video_id)
+                    raise StorageLimitError(
+                        f"本地视频存储已达上限（{self.settings.video_storage_max_mb} MB），"
+                        "且没有足够的已完成分析视频可清理，已拒绝本次导入"
+                    )
+                return video
+            except Exception:
                 try:
-                    thumb_abs.unlink()
+                    if stored.exists():
+                        stored.unlink()
                 except OSError:
                     pass
-            raise
+                if thumb_abs is not None and thumb_abs.exists():
+                    try:
+                        thumb_abs.unlink()
+                    except OSError:
+                        pass
+                raise
 
     def import_file(
         self,
@@ -113,16 +129,19 @@ class VideoImporter:
 
         self.settings.ensure_dirs()
         dest = self.settings.videos_dir / f"{uuid4().hex}{ext}"
-        try:
-            if move_source:
-                shutil.move(str(src), str(dest))
-            else:
-                shutil.copy2(str(src), str(dest))
-        except OSError as exc:
-            if dest.exists():
-                dest.unlink(missing_ok=True)
-            raise ValueError(f"保存视频文件失败：{type(exc).__name__}") from exc
-        return self.register_existing_in_place(dest, clean_name, source, source_ref)
+        with self.storage.lock:
+            # 先按硬上限淘汰最旧已完成分析视频并确认有足够空间，再写入新文件
+            self.storage.ensure_space_for(size)
+            try:
+                if move_source:
+                    shutil.move(str(src), str(dest))
+                else:
+                    shutil.copy2(str(src), str(dest))
+            except OSError as exc:
+                if dest.exists():
+                    dest.unlink(missing_ok=True)
+                raise ValueError(f"保存视频文件失败：{type(exc).__name__}") from exc
+            return self.register_existing_in_place(dest, clean_name, source, source_ref)
 
     def import_local_path(self, raw_path: str) -> dict[str, Any]:
         """从允许的根目录导入本地路径（只读复制，不移动用户原文件）。"""

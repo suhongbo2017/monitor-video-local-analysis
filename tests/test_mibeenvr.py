@@ -328,3 +328,101 @@ def test_error_mapping_redacts_credentials_and_never_logs_header(tmp_path: Path)
     assert exc_info.value.status_code == 404
     assert PASSWORD not in str(exc_info.value)
     assert not dest.exists()
+
+
+def test_delete_recording_api_verification_and_ssh_fallback(tmp_path: Path):
+    from conftest import FakeRemoteFiles
+
+    recording_id = "1798420113658897992"
+    remote_path = "/var/lib/mibee-nvr/gb-x/202612/28/09/clip.mp4"
+    state = {
+        "exists": True,
+        "file_exists": True,
+        "delete_error": None,
+        "api_unavailable": False,
+        "delete_keeps_file": False,
+        "calls": [],
+    }
+    remote_files = FakeRemoteFiles([remote_path])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"].append((request.method, request.url.path))
+        path = request.url.path
+        if request.method == "GET" and path == f"/api/recordings/{recording_id}":
+            if state["exists"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": recording_id,
+                        "file_path": remote_path,
+                        "merge_path": "",
+                    },
+                )
+            return httpx.Response(404, json={"error": "recording not found"})
+        if request.method == "DELETE" and path == f"/api/recordings/{recording_id}":
+            if state["api_unavailable"]:
+                return httpx.Response(405, json={"error": "method not allowed"})
+            if state["delete_error"] is not None:
+                code, message = state["delete_error"]
+                return httpx.Response(code, json={"error": message})
+            if not state["exists"]:
+                return httpx.Response(404, json={"error": "recording not found"})
+            state["exists"] = False
+            if not state["delete_keeps_file"]:
+                remote_files.paths.discard(remote_path)
+            return httpx.Response(200, json={"status": "deleted"})
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    client = _client(tmp_path, handler)
+    # 1) 正常删除：API 返回 deleted，复核记录 404，SSH 确认文件已消失
+    client._remote_files = remote_files
+    result = client.delete_recording(recording_id)
+    assert result["status"] == "deleted"
+    assert result["verified"] is True
+    assert result["remote_files_checked"] == 1
+    assert result["remote_removed_via_ssh"] == 0
+    assert state["exists"] is False
+    assert remote_path not in remote_files.paths
+    assert ("DELETE", f"/api/recordings/{recording_id}") in state["calls"]
+
+    # 2) API 删除留下磁盘文件：通过 SSH 兜底删除并复核
+    state.update({"exists": True, "delete_keeps_file": True})
+    state["calls"].clear()
+    remote_files.paths.add(remote_path)
+    result = client.delete_recording(recording_id)
+    assert result["remote_removed_via_ssh"] == 1
+    assert remote_files.remove_calls == [remote_path]
+    assert remote_path not in remote_files.paths
+
+    # 3) API 删除失败：明确抛错且不静默成功
+    state.update({"exists": True, "delete_error": (500, f"boom {PASSWORD} http://leak.test/x")})
+    with pytest.raises(MiBeeNvrError) as exc_info:
+        client.delete_recording(recording_id)
+    message = str(exc_info.value)
+    assert "删除 MiBeeNvr 录像" in message and "HTTP 500" in message
+    assert PASSWORD not in message and "leak.test" not in message
+
+    # 4) SSH 校验/兜底删除失败也要明确报错
+    state.update({"exists": True, "delete_error": None, "delete_keeps_file": False})
+    remote_files.paths.add(remote_path)
+    remote_files.remove_errors.append("ssh failed")
+    # API 返回成功但文件仍在 -> 尝试 SSH remove 失败
+    state["delete_keeps_file"] = True
+    with pytest.raises(MiBeeNvrError) as exc_info:
+        client.delete_recording(recording_id)
+    assert "确认 VPS 文件不存在失败" in str(exc_info.value)
+
+    # 5) API 不可用（405）时使用 SSH 删除并复核
+    remote_files.remove_errors.clear()
+    state.update(
+        {
+            "exists": True,
+            "api_unavailable": True,
+            "delete_keeps_file": False,
+        }
+    )
+    remote_files.paths.add(remote_path)
+    result = client.delete_recording(recording_id)
+    assert result["status"] == "deleted_via_ssh"
+    assert result["remote_removed_via_ssh"] == 1
+    assert remote_path not in remote_files.paths

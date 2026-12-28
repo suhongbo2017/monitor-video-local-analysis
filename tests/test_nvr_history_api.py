@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.mibeenvr import MiBeeNvrClient
-from conftest import build_settings
+from conftest import FakeRemoteFiles, build_settings
 
 DEVICE_ID = "34020000001180000001"
 CH1 = "34020000001310000001"
@@ -127,6 +127,8 @@ class FakeHistoryBackend:
         self.fetch_posts: list[tuple[str, str, dict[str, Any]]] = []
         self.stop_calls: list[tuple[str, str]] = []
         self.downloads: list[str] = []
+        self.delete_calls: list[str] = []
+        self.delete_error: tuple[int, str] | None = None
         self.fetch_state: dict[str, Any] = {
             "active": False,
             "mode": "",
@@ -135,6 +137,14 @@ class FakeHistoryBackend:
             "polls": 0,
         }
         self._new_seq = 0
+        self.remote_files = FakeRemoteFiles(
+            [
+                row.get("file_path")
+                for rows in self.recordings.values()
+                for row in rows
+                if row.get("file_path")
+            ]
+        )
 
     def _add_history_recording(self, channel: str, start: str, end: str) -> None:
         camera_id = f"gb-{channel}"
@@ -154,6 +164,7 @@ class FakeHistoryBackend:
                 "file_path": "/var/lib/mibee-nvr/hidden-history.mp4",
             },
         )
+        self.remote_files.paths.add("/var/lib/mibee-nvr/hidden-history.mp4")
 
     def _finish_fetch(self, *, add_recording: bool) -> None:
         self.fetch_state["active"] = False
@@ -343,6 +354,28 @@ class FakeHistoryBackend:
                     "total": len(self.recordings.get(camera_id, [])),
                 },
             )
+        if path.startswith("/api/recordings/") and path.count("/") == 3:
+            recording_id = path.split("/")[3]
+            if method == "GET":
+                for rows in self.recordings.values():
+                    for row in rows:
+                        if row["id"] == recording_id:
+                            return httpx.Response(200, json=row)
+                return httpx.Response(404, json={"error": "recording not found"})
+            if method == "DELETE":
+                self.delete_calls.append(recording_id)
+                if self.delete_error is not None:
+                    code, message = self.delete_error
+                    return httpx.Response(code, json={"error": message})
+                for rows in self.recordings.values():
+                    for row in rows:
+                        if row["id"] == recording_id:
+                            rows.remove(row)
+                            for key in ("file_path", "merge_path"):
+                                if row.get(key):
+                                    self.remote_files.paths.discard(str(row[key]))
+                            return httpx.Response(200, json={"status": "deleted"})
+                return httpx.Response(404, json={"error": "recording not found"})
         if (
             method == "GET"
             and path.startswith("/api/recordings/")
@@ -402,7 +435,9 @@ def _make_app(
     settings = build_settings(tmp_path, **defaults)
     backend = FakeHistoryBackend(sample_video.read_bytes())
     http_client = httpx.Client(transport=httpx.MockTransport(backend.handler))
-    client = MiBeeNvrClient(settings, http_client=http_client)
+    client = MiBeeNvrClient(
+        settings, http_client=http_client, remote_files=backend.remote_files
+    )
     detector = FakePersonDetector()
     app = create_app(
         settings,
@@ -495,7 +530,7 @@ def test_records_query_normalization_validation_and_errors(tmp_path: Path, sampl
 def test_history_fetch_success_clamps_range_imports_and_analyzes(
     tmp_path: Path, sample_video: Path, wait_task
 ):
-    app, _, backend, detector = _make_app(tmp_path, sample_video)
+    app, settings, backend, detector = _make_app(tmp_path, sample_video)
     with TestClient(app) as client:
         submitted = client.post(
             f"/api/gb28181/channels/{CH1}/records/fetch",
@@ -545,10 +580,15 @@ def test_history_fetch_success_clamps_range_imports_and_analyzes(
         assert backend.fetch_state["active"] is False
         assert backend.stop_calls == []
         assert backend.downloads == ["hist-new-1"]
+        assert backend.delete_calls == ["hist-new-1"]
+        assert "/var/lib/mibee-nvr/hidden-history.mp4" not in backend.remote_files.paths
+        assert [row["id"] for row in backend.recordings[CAM1]] == ["old-1"]
 
         entry = result["videos"][0]
         assert entry["recording_id"] == "hist-new-1"
         assert entry["analysis_id"]
+        assert entry["vps_deleted"] is True
+        assert entry["vps_delete_error"] is None
         assert entry["summary"]["frames_total"] == 6
         assert entry["summary"]["frames_with_person"] == 6
         assert detector.calls == 6
@@ -564,6 +604,10 @@ def test_history_fetch_success_clamps_range_imports_and_analyzes(
         assert ref["fetch_end"] == "2026-12-28T03:02:00Z"
         assert ref["fetch_clamped"] is True
         assert ref["frames_seen"] == 4
+        assert video["video"]["file_available"] is False
+        assert video["video"]["file_url"] is None
+        assert not (Path(settings.data_dir) / video["video"]["stored_path"]).is_file()
+        assert (Path(settings.data_dir) / video["video"]["thumbnail_path"]).is_file()
         assert PASSWORD not in json.dumps(task, ensure_ascii=False)
         assert PASSWORD not in json.dumps(video, ensure_ascii=False)
 
@@ -576,7 +620,7 @@ def test_history_fetch_success_clamps_range_imports_and_analyzes(
 def test_history_fetch_download_mode_without_auto_analyze(
     tmp_path: Path, sample_video: Path, wait_task
 ):
-    app, _, backend, detector = _make_app(tmp_path, sample_video)
+    app, settings, backend, detector = _make_app(tmp_path, sample_video)
     with TestClient(app) as client:
         submitted = client.post(
             f"/api/gb28181/channels/{CH1}/records/fetch",
@@ -600,6 +644,8 @@ def test_history_fetch_download_mode_without_auto_analyze(
         }
         entry = result["videos"][0]
         assert entry["analysis_id"] is None
+        assert entry["vps_deleted"] is True
+        assert backend.delete_calls == ["hist-new-1"]
         assert detector.calls == 0
 
         video = client.get(f"/api/videos/{entry['video_id']}").json()
@@ -607,6 +653,8 @@ def test_history_fetch_download_mode_without_auto_analyze(
         assert ref["origin"] == "nvr_history"
         assert ref["fetch_mode"] == "download"
         assert video["video"]["status"] == "imported"
+        assert video["video"]["file_available"] is True
+        assert (Path(settings.data_dir) / video["video"]["stored_path"]).is_file()
         assert video["latest_analysis"] is None
 
 

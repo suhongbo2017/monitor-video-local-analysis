@@ -128,6 +128,8 @@ def _analysis_public(analysis: dict[str, Any] | None) -> dict[str, Any] | None:
 def _video_public(
     video: dict[str, Any],
     latest_analysis: dict[str, Any] | None = None,
+    *,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
     item = dict(video)
     list_analysis: dict[str, Any] | None = None
@@ -142,7 +144,13 @@ def _video_public(
         for key in _LIST_ANALYSIS_MAP:
             item.pop(key, None)
     item["thumbnail_url"] = _media_url(item.get("thumbnail_path"))
-    item["file_url"] = _media_url(item.get("stored_path"))
+    stored_rel = str(item.get("stored_path") or "")
+    deleted_at = item.get("file_deleted_at")
+    file_available = bool(stored_rel and not deleted_at)
+    if file_available and data_dir is not None:
+        file_available = (data_dir / stored_rel).is_file()
+    item["file_available"] = file_available
+    item["file_url"] = _media_url(stored_rel) if file_available else None
     if latest_analysis is not None:
         item["latest_analysis"] = _analysis_public(latest_analysis)
     elif list_analysis is not None:
@@ -218,6 +226,13 @@ def create_app(
             logger.info(
                 "服务启动：已将 %s 个中断任务标记为失败", recovered["tasks"]
             )
+        storage_cleanup = pipeline.storage.enforce_limit()
+        if storage_cleanup["deleted_video_ids"]:
+            logger.info(
+                "服务启动：本地视频存储超限，已删除 %s 个最旧已完成分析视频的源文件：%s",
+                len(storage_cleanup["deleted_video_ids"]),
+                storage_cleanup["deleted_video_ids"],
+            )
         if tunnel is not None:
             tunnel.start()
         try:
@@ -240,6 +255,7 @@ def create_app(
     app.state.mibee_client = mibee_client
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
+    app.state.storage = pipeline.storage
     app.state.tunnel = tunnel
 
     @app.middleware("http")
@@ -367,7 +383,7 @@ def create_app(
                 }
             )
         return {
-            "video": _video_public(video, analysis),
+            "video": _video_public(video, analysis, data_dir=settings.data_dir),
             "analysis": _analysis_public(analysis),
             "frames": public_frames,
             "counts": {
@@ -389,6 +405,10 @@ def create_app(
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:
         return Response(status_code=204)
+
+    @app.get("/api/storage")
+    def storage_status() -> dict[str, Any]:
+        return pipeline.storage.summary()
 
     @app.get("/media/{rel_path:path}", include_in_schema=False)
     def media_file(rel_path: str) -> FileResponse:
@@ -425,6 +445,7 @@ def create_app(
             "database": {"ok": database_ok},
             "ffmpeg": ffmpeg_info,
             "model": model_status(settings, verify=False),
+            "storage": pipeline.storage.summary(),
             "gb28181": gb28181_status(),
         }
 
@@ -441,6 +462,8 @@ def create_app(
                 "iou_threshold": settings.iou_threshold,
                 "model_input_size": settings.model_input_size,
                 "max_upload_mb": settings.max_upload_bytes // (1024 * 1024),
+                "video_storage_max_mb": settings.video_storage_max_mb,
+                "video_storage_max_bytes": settings.video_storage_max_bytes,
                 "task_workers": settings.task_workers,
             },
             "allowed_model_input_sizes": sorted(ALLOWED_MODEL_INPUT_SIZES),
@@ -532,7 +555,11 @@ def create_app(
         return JSONResponse(
             status_code=201,
             content={
-                "video": _video_public(video, db.get_latest_analysis(int(video["id"]))),
+                "video": _video_public(
+                    video,
+                    db.get_latest_analysis(int(video["id"])),
+                    data_dir=settings.data_dir,
+                ),
                 "task": task,
             },
         )
@@ -562,7 +589,11 @@ def create_app(
         return JSONResponse(
             status_code=201,
             content={
-                "video": _video_public(video, db.get_latest_analysis(int(video["id"]))),
+                "video": _video_public(
+                    video,
+                    db.get_latest_analysis(int(video["id"])),
+                    data_dir=settings.data_dir,
+                ),
                 "task": task,
             },
         )
@@ -576,7 +607,9 @@ def create_app(
     ) -> dict[str, Any]:
         items = db.list_videos(limit=limit, offset=offset)
         return {
-            "items": [_video_public(item) for item in items],
+            "items": [
+                _video_public(item, data_dir=settings.data_dir) for item in items
+            ],
             "total": db.count_videos(),
             "limit": limit,
             "offset": offset,
@@ -588,7 +621,7 @@ def create_app(
         analysis = db.get_latest_analysis(video_id)
         task = db.get_task(analysis["task_id"]) if analysis and analysis.get("task_id") else None
         return {
-            "video": _video_public(video, analysis),
+            "video": _video_public(video, analysis, data_dir=settings.data_dir),
             "latest_analysis": _analysis_public(analysis),
             "latest_task": _task_public(task),
         }

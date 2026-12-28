@@ -214,6 +214,7 @@ async function main() {
         const gbConfigured = document.getElementById("gbConfigured");
         const gbConfiguredVisible = Boolean(gbConfigured && !gbConfigured.classList.contains("hidden"));
         const gbHint = normalize(document.getElementById("gbChannelsHint")?.textContent);
+        const storageUsage = normalize(document.getElementById("storageUsage")?.textContent);
         const optionCount = gbChannel ? gbChannel.options.length : 0;
         if (gbConfiguredVisible && optionCount < 2 && !gbHint.includes("失败") && !gbHint.includes("0 个通道")) {
           return null;
@@ -253,7 +254,8 @@ async function main() {
           nvrModeValue: nvrMode?.value || "",
           nvrFallbackText: normalize(nvrFallback?.textContent),
           nvrFallbackGoImport: Boolean(document.getElementById("nvrGoImport")),
-          nvrRecordsVisible: Boolean(!document.getElementById("nvrRecordsWrap")?.classList.contains("hidden")),
+           nvrRecordsVisible: Boolean(!document.getElementById("nvrRecordsWrap")?.classList.contains("hidden")),
+           storageUsage,
         };
       })()`);
       return raw || null;
@@ -265,7 +267,11 @@ async function main() {
     };
 
     assert(snapshot.cards === expectedCards, `视频卡片数量应为 ${expectedCards}，实际 ${snapshot.cards}`);
-    assert(snapshot.gbCardVisible, "GB28181 区块不可见");
+     assert(snapshot.gbCardVisible, "GB28181 区块不可见");
+     assert(
+       snapshot.storageUsage && snapshot.storageUsage.includes("本地视频存储") && snapshot.storageUsage.includes("MB"),
+       `页面未展示本地存储占用：${snapshot.storageUsage || "空"}`
+     );
     assert(
       snapshot.gbChannelOptions >= (snapshot.gbConfiguredVisible ? 2 : 1),
       `GB28181 通道下拉框选项数量异常：${snapshot.gbChannelOptions}（${snapshot.gbChannelsHint}）`
@@ -382,8 +388,9 @@ async function main() {
       nvrStartValue: snapshot.nvrStartValue,
       nvrEndValue: snapshot.nvrEndValue,
       nvrRangeHours: snapshot.nvrRangeHours,
-      nvrQueryResult,
-      appScriptUrl,
+       nvrQueryResult,
+       storageUsage: snapshot.storageUsage,
+       appScriptUrl,
       appCacheControl,
       indexCacheControl,
       apiVideoRequests: apiVideoRequests.length,

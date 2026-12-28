@@ -28,6 +28,7 @@ from .mibeenvr import (
 )
 from .redact import redact_text
 from .security import relative_to_data
+from .storage import StorageLimitError, VideoStorage
 from .tasks import TaskManager
 from .timeutil import utc_now
 from .videos import VideoImporter
@@ -267,6 +268,7 @@ class VideoPipeline:
         detector_manager: DetectorManager | None = None,
         detector_factory: Callable[[dict[str, Any]], Any] | None = None,
         importer: VideoImporter | None = None,
+        storage: VideoStorage | None = None,
     ):
         self.settings = settings
         self.db = db
@@ -274,7 +276,8 @@ class VideoPipeline:
         self.mibee = mibee_client
         self.detector_manager = detector_manager or DetectorManager(settings)
         self.detector_factory = detector_factory
-        self.importer = importer or VideoImporter(settings, db)
+        self.storage = storage or VideoStorage(settings, db)
+        self.importer = importer or VideoImporter(settings, db, storage=self.storage)
         self._secrets = tuple(
             secret
             for secret in (settings.mibeenvr_password,)
@@ -340,6 +343,10 @@ class VideoPipeline:
         video = self.db.get_video(int(video_id))
         if video is None:
             raise LookupError("视频不存在")
+        if not self.storage.video_file_available(video):
+            raise ValueError(
+                "源视频已删除（分析完成后自动清理或超过存储上限已淘汰），无法重新分析；请重新导入视频"
+            )
         normalized = normalize_analysis_options(self.settings, options or {})
         task_id = uuid4().hex
         self.db.create_task(
@@ -564,15 +571,26 @@ class VideoPipeline:
             report(96, "正在保存检测结果...")
             self.db.save_analysis_result(analysis_id, frames_payload, summary)
             self.db.update_video_status(int(video_id), "analyzed")
+            source_deleted = self.storage.delete_source_video(
+                int(video_id), reason="analysis_completed"
+            )
+            if not source_deleted:
+                logger.error(
+                    "分析完成但删除源视频失败 video=%s analysis=%s",
+                    video_id,
+                    analysis_id,
+                )
             report(
                 99,
                 f"分析完成：{frames_with_person}/{frames_total} 帧检测到人形，"
-                f"单帧最多 {max_persons} 人",
+                f"单帧最多 {max_persons} 人"
+                + ("，源视频已删除" if source_deleted else "，源视频清理失败"),
             )
             return {
                 "analysis_id": analysis_id,
                 "video_id": int(video_id),
                 "summary": summary,
+                "source_video_deleted": source_deleted,
             }
         except Exception as exc:
             shutil.rmtree(frames_dir, ignore_errors=True)
@@ -1040,8 +1058,11 @@ class VideoPipeline:
 
         camera = client.get_camera(camera_id)
         original_recording = camera.get("recording_enabled")
-        already_enabled = isinstance(original_recording, bool) and original_recording
-        enabled_by_us = False
+        original_enabled = (
+            original_recording if isinstance(original_recording, bool) else False
+        )
+        already_enabled = original_enabled
+        enable_attempted = False
         invite_attempted = False
         cleanup_errors: list[str] = []
         primary_error: Exception | None = None
@@ -1049,9 +1070,10 @@ class VideoPipeline:
         try:
             if not already_enabled:
                 report(8, f"临时开启录制开关（仅 {display}）...")
+                # 即使 PUT 报错/超时也可能已在服务端生效，标记后由 finally 恢复原值并校验
+                enable_attempted = True
                 try:
                     client.set_recording_enabled(camera_id, True)
-                    enabled_by_us = True
                 except Exception as exc:
                     raise Gb28181Error(
                         f"开启录制开关失败：{self.error_text(exc)}"
@@ -1091,9 +1113,14 @@ class VideoPipeline:
                     client.bye_channel(channel_id)
                 except Exception as exc:
                     cleanup_errors.append(f"BYE 失败：{self.error_text(exc)}")
-            if enabled_by_us:
+            if enable_attempted:
                 try:
-                    client.set_recording_enabled(camera_id, False)
+                    client.set_recording_enabled(camera_id, original_enabled)
+                    restored = client.get_camera(camera_id).get("recording_enabled")
+                    if isinstance(restored, bool) and restored != original_enabled:
+                        cleanup_errors.append(
+                            f"录制开关恢复校验失败：期望 {original_enabled}，当前 {restored}"
+                        )
                 except Exception as exc:
                     cleanup_errors.append(
                         f"恢复录制开关失败：{self.error_text(exc)}"
@@ -1327,6 +1354,17 @@ class VideoPipeline:
             )
             stored_abs = self.settings.videos_dir / f"gb_{uuid4().hex}.mp4"
             try:
+                self.storage.ensure_space_for(int(record.get("file_size") or 0))
+            except StorageLimitError as exc:
+                errors.append(
+                    {
+                        "stage": "storage_limit",
+                        "recording_id": rec_id,
+                        "message": self.error_text(exc),
+                    }
+                )
+                continue
+            try:
                 self.mibee.download_recording(rec_id, stored_abs)
                 report(
                     int(rec_base + span * 0.22),
@@ -1368,6 +1406,42 @@ class VideoPipeline:
             video_id = int(video["id"])
             if not videos:
                 self.db.update_task(task_id, video_id=video_id)
+
+            # VPS 不保存录像：本地下载并登记成功后立即删除 MiBeeNvr 上该录像并复核文件消失
+            vps_deleted = False
+            vps_delete_error: str | None = None
+            report(
+                int(rec_base + span * 0.24),
+                f"删除 VPS 上录制{label}并确认文件已移除...",
+            )
+            try:
+                self.mibee.delete_recording(rec_id)
+                vps_deleted = True
+                logger.info(
+                    "录像已下载到本地 video=%s，已删除 MiBeeNvr 录像 %s 并复核 VPS 文件不存在",
+                    video_id,
+                    rec_id,
+                )
+            except Exception as exc:
+                vps_delete_error = self.error_text(exc)
+                logger.error(
+                    "删除 MiBeeNvr 录像 %s 失败（本地已下载视频 #%s）：%s",
+                    rec_id,
+                    video_id,
+                    vps_delete_error,
+                )
+                errors.append(
+                    {
+                        "stage": "vps_delete",
+                        "recording_id": rec_id,
+                        "video_id": video_id,
+                        "message": (
+                            "录像已下载到本地，但删除并校验 MiBeeNvr 上的录像失败："
+                            + vps_delete_error
+                        ),
+                    }
+                )
+
             entry: dict[str, Any] = {
                 "video_id": video_id,
                 "analysis_id": None,
@@ -1377,6 +1451,8 @@ class VideoPipeline:
                 "recording_ended_at": record.get("ended_at"),
                 "duration_sec": record.get("duration"),
                 "file_size": record.get("file_size"),
+                "vps_deleted": vps_deleted,
+                "vps_delete_error": vps_delete_error,
             }
             if not auto_analyze:
                 videos.append(entry)

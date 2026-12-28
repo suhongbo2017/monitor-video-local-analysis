@@ -30,6 +30,7 @@ _ENV_KEYS = (
     "MAX_UPLOAD_MB",
     "FFMPEG_EXTRACT_TIMEOUT_SEC",
     "TASK_WORKERS",
+    "VIDEO_STORAGE_MAX_MB",
     "MODEL_DIR",
     "MODEL_PATH",
     "MODEL_URL",
@@ -54,6 +55,7 @@ _ENV_KEYS = (
     "MIBEENVR_TUNNEL_LOCAL_PORT",
     "MIBEENVR_TUNNEL_REMOTE_PORT",
     "MIBEENVR_TUNNEL_SSH_BINARY",
+    "MIBEENVR_REMOTE_STORAGE_DIR",
 )
 
 
@@ -84,7 +86,9 @@ def build_settings(tmp_path: Path, **extra: Any) -> Settings:
         "MIBEENVR_HISTORY_TIMEOUT_SEC": 45,
         "MIBEENVR_HISTORY_MAX_FETCH_SEC": 120,
         "MIBEENVR_TUNNEL_ENABLED": False,
+        "MIBEENVR_REMOTE_STORAGE_DIR": "/var/lib/mibee-nvr",
         "TASK_WORKERS": 1,
+        "VIDEO_STORAGE_MAX_MB": 1024,
         "MAX_UPLOAD_MB": 20,
         "FRAME_FPS": 1.0,
         "MAX_FRAMES": 100,
@@ -158,6 +162,26 @@ def copy_sample(sample_video: Path, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(sample_video, dest)
     return dest
+
+
+class FakeRemoteFiles:
+    """测试用 VPS 远端文件表：模拟 SSH 文件存在性校验与兜底删除。"""
+
+    def __init__(self, paths: list[str] | None = None):
+        self.paths = set(paths or [])
+        self.remove_calls: list[str] = []
+        self.exists_calls: list[str] = []
+        self.remove_errors: list[str] = []
+
+    def exists(self, path: str) -> bool:
+        self.exists_calls.append(path)
+        return path in self.paths
+
+    def remove(self, path: str) -> None:
+        self.remove_calls.append(path)
+        if self.remove_errors:
+            raise RuntimeError(self.remove_errors.pop(0))
+        self.paths.discard(path)
 
 
 @pytest.fixture

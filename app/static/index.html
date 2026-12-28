@@ -197,7 +197,7 @@
           <p class="hint">查询调用 MiBeeNvr <code>/api/gb28181/channels/{channel}/records</code>（只读 RecordInfo）；拉取为单路回放/下载 INVITE，任务结束或超时后自动停止，不修改 VPS 配置、不开启连续录像。若设备侧回放/下载无媒体（0 帧 / BYE），请按上方提示从 MiBeeNvr 或客户端导出文件后使用“导入本地视频”分析。</p>
         </div>
 
-        <p class="hint">默认只单路 INVITE，用完立即 BYE，不自动拉流、不自动 INVITE。凭证只从本机 <code>.env</code> 读取，页面只展示配置状态与地址，不展示用户名/密码。兜底：若 VPS 接口不可用，可手动从 MiBeeNvr 下载录像文件，再在上方“导入本地视频”上传分析。</p>
+        <p class="hint">默认只单路 INVITE，用完立即 BYE，不自动拉流、不自动 INVITE；录像下载到本地后立即删除 MiBeeNvr 上对应录像并复核 VPS 文件已移除。分析完成后自动删除本地源视频（保留检测结果、缩略图、抽帧与标注图），本地源视频总量上限 1GB，超限自动清理最旧已完成分析视频。凭证只从本机 <code>.env</code> 读取，页面只展示配置状态与地址，不展示用户名/密码。兜底：若 VPS 接口不可用，可手动从 MiBeeNvr 下载录像文件，再在上方“导入本地视频”上传分析。</p>
       </div>
     </section>
 
@@ -206,6 +206,7 @@
         <div>
           <h2>视频列表</h2>
           <span class="hint" id="videosCount"></span>
+          <span class="hint" id="storageUsage">本地视频存储：加载中…</span>
         </div>
         <button id="refreshVideos" class="btn btn-ghost" type="button">刷新列表</button>
       </div>

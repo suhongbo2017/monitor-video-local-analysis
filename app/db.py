@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS videos (
     height INTEGER NOT NULL,
     thumbnail_path TEXT,
     status TEXT NOT NULL DEFAULT 'imported',
-    imported_at TEXT NOT NULL
+    imported_at TEXT NOT NULL,
+    file_deleted_at TEXT,
+    file_deleted_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -154,6 +156,14 @@ class Database:
         with self.connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            columns = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(videos)").fetchall()
+            }
+            if "file_deleted_at" not in columns:
+                conn.execute("ALTER TABLE videos ADD COLUMN file_deleted_at TEXT")
+            if "file_deleted_reason" not in columns:
+                conn.execute("ALTER TABLE videos ADD COLUMN file_deleted_reason TEXT")
 
     # ---------------- videos ----------------
 
@@ -255,6 +265,45 @@ class Database:
             conn.execute(
                 "UPDATE videos SET status = ? WHERE id = ?", (status, int(video_id))
             )
+
+    def mark_video_file_deleted(self, video_id: int, reason: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE videos
+                SET file_deleted_at = ?, file_deleted_reason = ?
+                WHERE id = ? AND file_deleted_at IS NULL
+                """,
+                (utc_now(), str(reason or ""), int(video_id)),
+            )
+
+    def delete_video(self, video_id: int) -> None:
+        """删除视频记录及其分析/帧/检测（CASCADE），任务引用置空。"""
+        with self.connection() as conn:
+            conn.execute("DELETE FROM videos WHERE id = ?", (int(video_id),))
+
+    def list_storage_eviction_candidates(self) -> list[dict[str, Any]]:
+        """可被存储上限淘汰的视频：已完成分析、源文件未删、无排队/运行中任务（最旧优先）。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT v.*
+                FROM videos v
+                WHERE v.status = 'analyzed'
+                  AND v.file_deleted_at IS NULL
+                  AND TRIM(COALESCE(v.stored_path, '')) != ''
+                  AND EXISTS (
+                      SELECT 1 FROM analyses a
+                      WHERE a.video_id = v.id AND a.status = 'succeeded'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM tasks t
+                      WHERE t.video_id = v.id AND t.status IN ('queued', 'running')
+                  )
+                ORDER BY v.imported_at ASC, v.id ASC
+                """
+            ).fetchall()
+        return [self._video_row(row) for row in rows if row is not None]  # type: ignore[misc]
 
     # ---------------- tasks ----------------
 
