@@ -46,6 +46,7 @@ from .security import (
 )
 from .tasks import TaskManager
 from .timeutil import utc_now
+from .tunnel import MiBeeNvrTunnel, TunnelConfig
 from .videos import VideoImporter
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -195,6 +196,17 @@ def create_app(
         detector_factory=detector_factory,
     )
     importer: VideoImporter = pipeline.importer
+    tunnel: MiBeeNvrTunnel | None = None
+    if settings.mibeenvr_tunnel_enabled:
+        tunnel = MiBeeNvrTunnel(
+            TunnelConfig(
+                host=settings.mibeenvr_tunnel_host,
+                user=settings.mibeenvr_tunnel_user,
+                port=settings.mibeenvr_tunnel_local_port,
+                remote_port=settings.mibeenvr_tunnel_remote_port,
+                ssh_binary=settings.mibeenvr_tunnel_ssh_binary,
+            )
+        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -203,10 +215,14 @@ def create_app(
             logger.info(
                 "服务启动：已将 %s 个中断任务标记为失败", recovered["tasks"]
             )
+        if tunnel is not None:
+            tunnel.start()
         try:
             yield
         finally:
             task_manager.shutdown(wait=False)
+            if tunnel is not None:
+                tunnel.stop()
             mibee_client.close()
 
     app = FastAPI(
@@ -221,6 +237,7 @@ def create_app(
     app.state.mibee_client = mibee_client
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
+    app.state.tunnel = tunnel
 
     @app.middleware("http")
     async def cache_headers(request, call_next):

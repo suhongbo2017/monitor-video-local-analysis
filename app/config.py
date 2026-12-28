@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -17,6 +18,7 @@ DEFAULT_MODEL_SHA256 = (
     "634279b40c07c6391472c51ad45b81ebc48706a9a1fe72dd3396322acd0c053b"
 )
 ALLOWED_MODEL_INPUT_SIZES = frozenset({320, 416, 512, 640})
+_SAFE_SSH_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class ConfigError(ValueError):
@@ -99,6 +101,14 @@ class Settings:
     mibeenvr_recording_wait_sec: int = 30
     mibeenvr_poll_interval_sec: float = 1.0
 
+    # MiBeeNvr SSH 隧道：默认自动建立/复用 127.0.0.1:<port> -> VPS 127.0.0.1:<port>
+    mibeenvr_tunnel_enabled: bool = True
+    mibeenvr_tunnel_host: str = "47.116.199.150"
+    mibeenvr_tunnel_user: str = "root"
+    mibeenvr_tunnel_local_port: int = 19090
+    mibeenvr_tunnel_remote_port: int = 19090
+    mibeenvr_tunnel_ssh_binary: str = "ssh"
+
     def __post_init__(self) -> None:
         if not (0.05 <= self.frame_fps <= 10.0):
             raise ConfigError("FRAME_FPS 必须在 0.05 到 10 之间")
@@ -142,6 +152,20 @@ class Settings:
             raise ConfigError("MIBEENVR_RECORDING_WAIT_SEC 必须在 1 到 600 之间")
         if not (0.05 <= self.mibeenvr_poll_interval_sec <= 10.0):
             raise ConfigError("MIBEENVR_POLL_INTERVAL_SEC 必须在 0.05 到 10 之间")
+        if not _SAFE_SSH_TOKEN_RE.fullmatch(self.mibeenvr_tunnel_host):
+            raise ConfigError(
+                "MIBEENVR_TUNNEL_HOST 只能包含字母、数字、点、下划线和连字符"
+            )
+        if not _SAFE_SSH_TOKEN_RE.fullmatch(self.mibeenvr_tunnel_user):
+            raise ConfigError(
+                "MIBEENVR_TUNNEL_USER 只能包含字母、数字、点、下划线和连字符"
+            )
+        if not (1 <= self.mibeenvr_tunnel_local_port <= 65535):
+            raise ConfigError("MIBEENVR_TUNNEL_LOCAL_PORT 必须在 1 到 65535 之间")
+        if not (1 <= self.mibeenvr_tunnel_remote_port <= 65535):
+            raise ConfigError("MIBEENVR_TUNNEL_REMOTE_PORT 必须在 1 到 65535 之间")
+        if not self.mibeenvr_tunnel_ssh_binary.strip():
+            raise ConfigError("MIBEENVR_TUNNEL_SSH_BINARY 不能为空")
         if not (1 <= self.port <= 65535):
             raise ConfigError("APP_PORT 必须在 1 到 65535 之间")
         if not self.import_allowed_roots:
@@ -335,4 +359,18 @@ class Settings:
             mibeenvr_poll_interval_sec=_env_float(
                 merged, "MIBEENVR_POLL_INTERVAL_SEC", 1.0
             ),
+            mibeenvr_tunnel_enabled=_env_bool(
+                merged, "MIBEENVR_TUNNEL_ENABLED", True
+            ),
+            mibeenvr_tunnel_host=text(
+                "MIBEENVR_TUNNEL_HOST", "47.116.199.150"
+            ),
+            mibeenvr_tunnel_user=text("MIBEENVR_TUNNEL_USER", "root"),
+            mibeenvr_tunnel_local_port=_env_int(
+                merged, "MIBEENVR_TUNNEL_LOCAL_PORT", 19090
+            ),
+            mibeenvr_tunnel_remote_port=_env_int(
+                merged, "MIBEENVR_TUNNEL_REMOTE_PORT", 19090
+            ),
+            mibeenvr_tunnel_ssh_binary=text("MIBEENVR_TUNNEL_SSH_BINARY", "ssh"),
         )

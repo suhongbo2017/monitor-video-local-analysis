@@ -44,8 +44,9 @@ Copy-Item .env.example .env
 # 4) 预先下载并校验人形检测模型（可选：首次分析时也会自动下载）
 .\.venv\Scripts\python.exe scripts\download_model.py
 
-# 5) 另开一个 PowerShell 窗口启动 SSH 隧道（VPS 上 MiBeeNvr API 只监听回环 19090）
-ssh -N -L 127.0.0.1:19090:127.0.0.1:19090 root@47.116.199.150
+# 5) SSH 隧道：应用启动时会自动建立/复用 127.0.0.1:19090 隧道（端口已监听则直接复用）
+#    如需手工兜底，可另开 PowerShell 窗口执行：
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes -L 127.0.0.1:19090:127.0.0.1:19090 root@47.116.199.150
 
 # 6) 启动应用（默认 http://127.0.0.1:8000）
 .\.venv\Scripts\python.exe -m app
@@ -65,7 +66,8 @@ ssh -N -L 127.0.0.1:19090:127.0.0.1:19090 root@47.116.199.150
 
 - 当前 VPS 约定：MiBeeNvr 监听 `127.0.0.1:19090`、SIP 单路、媒体端口仅开放 TCP 30000、auto-INVITE 关闭。**不要修改 VPS 上的 MiBeeNvr 配置、端口、安全组或 auto-INVITE 设置**；本机只用 SSH 隧道访问 API。
 - 如果后续 API 通过其他可达地址/端口暴露，可把 `.env` 的 `MIBEENVR_BASE_URL` 改为对应地址；该地址不能内嵌用户名/密码。
-- 隧道断开时，页面国标区块会显示上游连接失败错误，本地视频功能仍可用；此时按第 5.6 节手动兜底。
+- 应用启动时会自动确保 SSH 隧道：探测 `127.0.0.1:19090`，已监听则复用（不启动第二个 ssh、不终止已有进程）；未监听则后台启动 ssh 转发，断线/ssh 退出后自动重连；应用退出只清理自己启动的 ssh。详见第 8.1 节。
+- 隧道不可用时，页面国标区块会显示上游连接失败错误，本地视频功能仍可用；此时按第 5.5 节手动兜底。
 - 首次 `pip install` 需要下载 `imageio-ffmpeg` 与 `onnxruntime` 等 wheel，网络较慢时请耐心等待或配置 pip 镜像。
 - 如果 PowerShell 执行策略阻止激活脚本，不必激活，直接使用 `.\.venv\Scripts\python.exe` 即可。
 
@@ -155,6 +157,12 @@ project-root/
 | `MIBEENVR_MAX_RECORD_SECONDS` | `300` | 单次录制允许的最大时长（秒，1–600） |
 | `MIBEENVR_RECORDING_WAIT_SEC` | `30` | BYE 后等待录制文件在 MiBeeNvr 落盘并可下载的最长秒数 |
 | `MIBEENVR_POLL_INTERVAL_SEC` | `1.0` | 录制进度与录制列表轮询间隔（秒） |
+| `MIBEENVR_TUNNEL_ENABLED` | `true` | 应用启动时自动确保 SSH 隧道；设为 `false` 关闭自动隧道，改用手工 ssh |
+| `MIBEENVR_TUNNEL_HOST` | `47.116.199.150` | 隧道目标 VPS 主机（只接受主机名/IP） |
+| `MIBEENVR_TUNNEL_USER` | `root` | SSH 用户名；沿用本机现有 SSH 密钥/配置，不保存密码 |
+| `MIBEENVR_TUNNEL_LOCAL_PORT` | `19090` | 本机监听端口（固定绑定 `127.0.0.1`，不暴露非回环地址） |
+| `MIBEENVR_TUNNEL_REMOTE_PORT` | `19090` | VPS 回环目标端口（固定 `127.0.0.1`） |
+| `MIBEENVR_TUNNEL_SSH_BINARY` | `ssh` | 可选：自定义 ssh 可执行文件路径 |
 
 `.env` 已被 `.gitignore` 排除；服务不会把凭据写入日志、API 响应、数据库或任务结果。`GET /api/gb28181/status`、`/api/health`、`/api/config` 和页面只显示配置状态、基础地址与时长限制，不返回用户名/密码。
 
@@ -374,7 +382,7 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 
 ## 7. 已知限制与风险
 
-1. **SSH 隧道依赖**：VPS 上 MiBeeNvr API 只监听回环 `127.0.0.1:19090`，应用运行前需先建立本地 SSH 隧道；隧道断开时上游请求失败（502），请按 5.5 手动兜底。不要为图省事把 VPS API 暴露到公网或修改监听/端口配置。
+1. **SSH 隧道依赖**：VPS 上 MiBeeNvr API 只监听回环 `127.0.0.1:19090`。应用启动时默认自动建立/复用本机 SSH 隧道并在断线后重连（见 8.1）；若禁用自动隧道或本机 SSH 不可用，上游请求会失败（502/WinError 10061），请按 8.1 自检或手工兜底。不要为图省事把 VPS API 暴露到公网或修改监听/端口配置。
 2. **单路与单端口限制**：VPS 仅开放 TCP 30000、auto-INVITE 关闭；同一时间只能拉一路。请勿并发提交多个录制任务或同时手动 INVITE；应用内单任务按顺序执行，但跨任务未做互斥，操作前确认前一路已 BYE。
 3. **录制开关临时变更**：录制期间会把该摄像头 `recording_enabled` 临时设为 `true`，BYE 后在 `finally` 中恢复为 `false`（或原已开启状态）。若应用进程在录制中被强杀/断电，开关可能停留在 `true`；请手动在 MiBeeNvr 界面/API 关闭该摄像头录制并 BYE。
 4. **设备侧回放/下载限制**：现场录像主机对设备侧 Playback/Download INVITE 存在立即 BYE 的兼容性问题，因此本应用使用“单路实时 INVITE + 临时录制门 + BYE 后下载 MiBeeNvr 录制文件”的方式；不直接调用设备侧回放/下载。
@@ -390,7 +398,7 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 | 现象 | 排查方向 |
 | --- | --- |
 | 页面徽标显示“国标接口未配置” | 检查本机 `.env` 是否填写 `MIBEENVR_BASE_URL` / `MIBEENVR_USERNAME` / `MIBEENVR_PASSWORD` 并重启服务；`.env.example` 只含占位符 |
-| 国标区块提示连接失败/超时（502） | 检查 SSH 隧道窗口是否仍在运行；VPS 上 MiBeeNvr 服务是否 active；端口是否仍为 `127.0.0.1:19090` |
+| 国标区块提示连接失败/超时（502）或 `WinError 10061` | 本机 `127.0.0.1:19090` 未监听（MiBeeNvr 只监听 VPS 回环）；按 8.1 自检隧道，确认 VPS 上 MiBeeNvr 服务 active、端口仍为 `127.0.0.1:19090` |
 | 提示鉴权失败 | 检查本机 `.env` 的 `MIBEENVR_USERNAME` / `MIBEENVR_PASSWORD` 是否为 VPS 当前管理员凭据（不在日志/页面输出明文） |
 | 通道列表为空/设备离线 | 确认设备已注册在线（MiBeeNvr 设备状态 online）；应用会过滤设备自身伪通道 |
 | 录制任务失败在 INVITE | 设备可能离线或前一路流未释放；先手动 BYE，刷新通道后重试 |
@@ -398,3 +406,41 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 | 上传/导入报不支持格式或越界 | 支持 mp4/mov/avi/mkv/webm/flv/ts/m4v/wmv/mpeg/mpg；本地路径必须在 `IMPORT_ALLOWED_ROOTS` 内 |
 | 模型缺失/下载失败 | 运行 `.\.venv\Scripts\python.exe scripts\download_model.py`，检查网络与 `MODEL_SHA256` |
 | 页面看起来还是旧样式 | 浏览器强制刷新；静态资源已带 mtime 版本号并返回 `Cache-Control: no-cache` |
+
+### 8.1 SSH 隧道（WinError 10061）排查
+
+**原因**：MiBeeNvr API 只监听 VPS 回环 `127.0.0.1:19090`。本机没有 SSH 隧道时，请求 `http://127.0.0.1:19090` 会直接收到 `WinError 10061`（目标计算机积极拒绝连接）；本地视频导入/分析不受影响。
+
+**自动隧道行为**（`python -m app` 启动应用时生效）：
+
+- 探测 `127.0.0.1:19090`：已监听则复用现有隧道（不启动第二个 ssh、不终止已有进程，包括手工启动的隧道）。
+- 未监听则后台启动：
+  `ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -L 127.0.0.1:19090:127.0.0.1:19090 root@47.116.199.150`
+- ssh 退出或转发端口不可达时自动重连，退避 1 秒起、最长 30 秒；同一时刻只有一个守护线程，不会并发启动多个 ssh。
+- 应用退出时只结束自己启动的 ssh 子进程，不动外部已有隧道；只转发回环 `127.0.0.1`，不修改 VPS 配置/端口/安全组，不产生乐橙云费用。
+- 密钥与主机配置沿用本机现有 SSH（`~/.ssh/config`、`ssh-agent` 或默认密钥）；`BatchMode=yes` 表示不交互输入密码，缺少可用密钥时会快速失败并重试，日志会给出失败原因。
+
+**自检**：
+
+```powershell
+.\.venv\Scripts\python.exe -m app.tunnel   # 输出 127.0.0.1:19090 是否已监听
+Test-NetConnection 127.0.0.1 -Port 19090
+curl.exe -s -o NUL -w "%{http_code}\n" http://127.0.0.1:19090/   # 有 HTTP 响应（如 401/404）即隧道连通
+```
+
+**手工兜底**（自动隧道关闭或临时排查）：
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes -L 127.0.0.1:19090:127.0.0.1:19090 root@47.116.199.150
+```
+
+**关闭自动隧道**：在 `.env` 中设置 `MIBEENVR_TUNNEL_ENABLED=false` 后重启应用（例如改用其他 SSH 客户端/跳板机）；端口已监听时应用本来就会复用，无需额外配置。
+
+**故障排查**：
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 启动日志反复出现 `MiBeeNvr SSH 隧道启动失败` | 检查 `MIBEENVR_TUNNEL_HOST` / `MIBEENVR_TUNNEL_USER` 是否可达；本机 `ssh -v` 手工命令测试密钥、`~/.ssh/known_hosts`；`BatchMode=yes` 不会弹出密码输入 |
+| 自动隧道未生效且 19090 未监听 | 确认 `.env` 未设置 `MIBEENVR_TUNNEL_ENABLED=false`；确认服务是通过 `python -m app` 或 uvicorn 启动且已加载新代码 |
+| 19090 已监听但国标仍报错 | 可能是其他程序占用 19090：`netstat -ano | findstr 19090` 查看 PID；确认 VPS 上 MiBeeNvr 服务 active 且仍监听 `127.0.0.1:19090` |
+| 希望手动控制隧道 | 设 `MIBEENVR_TUNNEL_ENABLED=false` 并重启，使用上面的手工 ssh 命令；此时应用不会启动或清理 ssh 进程 |
