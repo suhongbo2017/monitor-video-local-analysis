@@ -353,6 +353,20 @@ async function main() {
       assert(initial.hasPlayer, "缺少 <video controls preload=metadata playsinline> 播放器");
       assert(initial.taskTypes.includes("activity_scan") && initial.taskTypes.includes("nvr_download") && initial.taskTypes.includes("activity_playback") && initial.taskTypes.includes("dahua_download"), "任务类型筛选缺少活动/大华任务类型");
 
+      // 宽屏（1920）所有模块标签必须完整可见（含“配置”），不能被顶部导航裁切
+      await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+      const wideTabs = await evaluate(`(() => {
+        const nav = document.getElementById("mainTabs");
+        const nr = nav.getBoundingClientRect();
+        return Array.from(nav.querySelectorAll(".tab")).map((el) => {
+          const r = el.getBoundingClientRect();
+          return { text: el.textContent.replace(/\\s+/g, " ").trim(), visible: r.left >= nr.left - 1 && r.right <= nr.right + 1 && r.width > 0 };
+        });
+      })()`);
+      assert(wideTabs.some((t) => t.text.includes("配置") && t.visible), "1920 宽屏顶部未完整显示「配置」标签");
+      assert(wideTabs.every((t) => t.visible), `宽屏模块标签被裁切：${JSON.stringify(wideTabs)}`);
+      await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1400, deviceScaleFactor: 1, mobile: false });
+
       // 1) 10 模块切换（每模块截图前仅验证 active）
       for (const view of ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "config", "tasks"]) {
         await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);

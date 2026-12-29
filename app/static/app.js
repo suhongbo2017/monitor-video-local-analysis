@@ -2483,7 +2483,7 @@
           <label class="field"><span class="lbl">端口</span><input data-cfg-field="port" type="number" min="1" max="65535" value="${esc(row.port)}"></label>
           <label class="field"><span class="lbl">用户名</span><input data-cfg-field="username" value="${esc(row.username)}" placeholder="admin" autocomplete="off"></label>
           <label class="field"><span class="lbl">密码（不回显）</span><input data-cfg-field="password" type="password" value="${esc(row.password || "")}" placeholder="${esc(pwPlaceholder)}" autocomplete="new-password"></label>
-          <label class="field"><span class="lbl">通道映射（可选）</span><input data-cfg-field="channel_map" value="${esc(row.channel_map)}" placeholder="GB通道ID=0,GB通道ID2=1" autocomplete="off"></label>
+          <label class="field field-wide"><span class="lbl">通道映射（可选）</span><input data-cfg-field="channel_map" value="${esc(row.channel_map)}" placeholder="GB通道ID=0,GB通道ID2=1" autocomplete="off"></label>
           <label class="field"><span class="lbl">时区</span><input data-cfg-field="tz_offset" value="${esc(row.tz_offset)}" placeholder="+08:00" autocomplete="off"></label>
           <label class="field"><span class="lbl">码流</span><select data-cfg-field="stream_type"><option value="main"${row.stream_type === "sub" ? "" : " selected"}>主码流（main）</option><option value="sub"${row.stream_type === "sub" ? " selected" : ""}>辅码流（sub）</option></select></label>
         </div>${note}
