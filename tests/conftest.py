@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -59,6 +61,18 @@ _ENV_KEYS = (
     "MIBEENVR_TUNNEL_REMOTE_PORT",
     "MIBEENVR_TUNNEL_SSH_BINARY",
     "MIBEENVR_REMOTE_STORAGE_DIR",
+    "DAHUA_NVR_HOST",
+    "DAHUA_NVR_PORT",
+    "DAHUA_NVR_USERNAME",
+    "DAHUA_NVR_PASSWORD",
+    "DAHUA_NETSDK_DIR",
+    "DAHUA_NVR_TIMEOUT_SEC",
+    "DAHUA_DOWNLOAD_TIMEOUT_SEC",
+    "DAHUA_DOWNLOAD_MAX_SEC",
+    "DAHUA_DOWNLOAD_MAX_MB",
+    "DAHUA_NVR_TZ_OFFSET",
+    "DAHUA_NVR_STREAM_TYPE",
+    "DAHUA_NVR_CHANNEL_MAP",
 )
 
 
@@ -93,6 +107,18 @@ def build_settings(tmp_path: Path, **extra: Any) -> Settings:
         "ACTIVITY_CHUNK_SEC": 300,
         "MIBEENVR_TUNNEL_ENABLED": False,
         "MIBEENVR_REMOTE_STORAGE_DIR": "/var/lib/mibee-nvr",
+        "DAHUA_NVR_HOST": "",
+        "DAHUA_NVR_PORT": 37777,
+        "DAHUA_NVR_USERNAME": "",
+        "DAHUA_NVR_PASSWORD": "",
+        "DAHUA_NETSDK_DIR": str(tmp_path / "dahua_sdk"),
+        "DAHUA_NVR_TIMEOUT_SEC": 2,
+        "DAHUA_DOWNLOAD_TIMEOUT_SEC": 10,
+        "DAHUA_DOWNLOAD_MAX_SEC": 1800,
+        "DAHUA_DOWNLOAD_MAX_MB": 50,
+        "DAHUA_NVR_TZ_OFFSET": "+08:00",
+        "DAHUA_NVR_STREAM_TYPE": "main",
+        "DAHUA_NVR_CHANNEL_MAP": "",
         "TASK_WORKERS": 1,
         "VIDEO_STORAGE_MAX_MB": 1024,
         "MAX_UPLOAD_MB": 20,
@@ -212,3 +238,184 @@ def wait_task() -> Callable[..., dict[str, Any]]:
         raise AssertionError(f"任务超时未结束：{task_id}，最后状态：{last}")
 
     return _wait
+
+
+class FakeDahuaDll:
+    """模拟 dhnetsdk.dll 的 C 接口，供单元/接口测试验证 ctypes 封装逻辑。"""
+
+    def __init__(self, sdk: "FakeDahuaSdk") -> None:
+        self.sdk = sdk
+
+    def CLIENT_LoginEx2(self, ip, port, username, password, spec_cap, cap_param, device_ptr, error_ptr):
+        self.sdk.login_calls.append((ip, port, username, password))
+        if self.sdk.fail_login_code:
+            self.sdk._last_error = self.sdk.fail_login_code
+            if error_ptr is not None:
+                error_ptr.contents.value = self.sdk.fail_login_code
+            return 0
+        try:
+            info = device_ptr.contents
+            info.nChanNum = self.sdk.channel_count
+            info.nDVRType = 1
+            info.nDiskNum = 4
+            info.nAlarmInPortNum = 2
+            info.nAlarmOutPortNum = 2
+            info.sSerialNumber = b"FAKE-SERIAL-001"
+        except Exception:
+            pass
+        return 1001
+
+    def CLIENT_Logout(self, login_id):
+        self.sdk.logout_calls.append(int(login_id))
+        return 1
+
+    def CLIENT_SetDeviceMode(self, login_id, mode, value):
+        try:
+            stream_value = ctypes.cast(value, ctypes.POINTER(ctypes.c_int)).contents.value
+        except Exception:
+            stream_value = -1
+        self.sdk.stream_mode_calls.append((int(login_id), int(mode), int(stream_value)))
+        return 1
+
+    def CLIENT_QueryRecordFile(
+        self,
+        login_id,
+        channel,
+        record_type,
+        start_ptr,
+        end_ptr,
+        cardid,
+        buffer_ptr,
+        max_len,
+        count_ptr,
+        wait_time,
+        by_time,
+    ):
+        self.sdk.query_calls.append((int(login_id), int(channel), int(record_type), int(by_time)))
+        if self.sdk.fail_query_code:
+            self.sdk._last_error = self.sdk.fail_query_code
+            return 0
+        from app.dahua_netsdk import NET_RECORDFILE_INFO, NET_TIME
+
+        array = ctypes.cast(buffer_ptr, ctypes.POINTER(NET_RECORDFILE_INFO))
+        records = self.sdk.query_result
+        for index, record in enumerate(records):
+            item = NET_RECORDFILE_INFO()
+            item.ch = index + 0
+            item.filename = record["filename"].encode("gbk")
+            item.framenum = record.get("framenum", 100)
+            item.size = record.get("size_kb", 1234)
+            st = record["start_local"]
+            et = record["end_local"]
+            item.starttime = NET_TIME(
+                dwYear=st[0], dwMonth=st[1], dwDay=st[2],
+                dwHour=st[3], dwMinute=st[4], dwSecond=st[5],
+            )
+            item.endtime = NET_TIME(
+                dwYear=et[0], dwMonth=et[1], dwDay=et[2],
+                dwHour=et[3], dwMinute=et[4], dwSecond=et[5],
+            )
+            item.nRecordFileType = 0
+            array[index] = item
+        if count_ptr is not None:
+            count_ptr.contents.value = len(records)
+        return 1
+
+    def CLIENT_DownloadByTimeEx(
+        self,
+        login_id,
+        channel,
+        record_type,
+        start_ptr,
+        end_ptr,
+        saved_file,
+        callback,
+        user,
+        data_callback,
+        data_user,
+        reserved,
+    ):
+        self.sdk.download_calls.append((int(login_id), int(channel), saved_file))
+        if self.sdk.fail_download_start:
+            self.sdk._last_error = self.sdk.fail_download_start
+            return 0
+        path = Path(saved_file.decode("mbcs") if isinstance(saved_file, bytes) else str(saved_file))
+        handle = 2002
+        self.sdk.download_handles.append(handle)
+        from app.dahua_netsdk import DOWNLOAD_END, NET_RECORDFILE_INFO
+
+        def emit() -> None:
+            try:
+                time.sleep(0.02)
+                path.write_bytes(b"DHAV" + b"\x00" * max(16, self.sdk.download_bytes))
+                if callback is not None:
+                    callback(handle, 100, 50, 0, NET_RECORDFILE_INFO(), user)
+                    time.sleep(0.02)
+                    callback(handle, 100, 100, 0, NET_RECORDFILE_INFO(), user)
+                    callback(handle, 100, DOWNLOAD_END, 0, NET_RECORDFILE_INFO(), user)
+            except Exception:
+                self.sdk.download_thread_errors.append("emit failed")
+
+        thread = threading.Thread(target=emit, daemon=True)
+        self.sdk.download_threads.append(thread)
+        thread.start()
+        return handle
+
+    def CLIENT_GetDownloadPos(self, handle, total_ptr, down_ptr):
+        if total_ptr is not None:
+            total_ptr.contents.value = 100
+        if down_ptr is not None:
+            down_ptr.contents.value = 100
+        return 1
+
+    def CLIENT_StopDownload(self, handle):
+        value = handle.value if hasattr(handle, "value") else handle
+        self.sdk.stop_download_calls.append(int(value))
+        return 1
+
+
+class FakeDahuaSdk:
+    """DahuaSdkLibrary 的测试替身。"""
+
+    def __init__(self, *, channel_count: int = 8) -> None:
+        self.channel_count = channel_count
+        self._last_error = 0
+        self.fail_login_code = 0
+        self.fail_query_code = 0
+        self.fail_download_start = 0
+        self.download_bytes = 2048
+        self.login_calls: list[tuple[Any, ...]] = []
+        self.logout_calls: list[int] = []
+        self.stream_mode_calls: list[tuple[int, int, int]] = []
+        self.query_calls: list[tuple[int, int, int, int]] = []
+        self.download_calls: list[tuple[int, int, bytes]] = []
+        self.download_handles: list[int] = []
+        self.stop_download_calls: list[int] = []
+        self.download_threads: list[threading.Thread] = []
+        self.download_thread_errors: list[str] = []
+        self.query_result: list[dict[str, Any]] = [
+            {
+                "filename": "rec-0001",
+                "start_local": (2026, 12, 29, 12, 0, 0),
+                "end_local": (2026, 12, 29, 12, 5, 0),
+                "size_kb": 4096,
+                "framenum": 300,
+            },
+            {
+                "filename": "rec-0002",
+                "start_local": (2026, 12, 29, 12, 5, 0),
+                "end_local": (2026, 12, 29, 12, 10, 0),
+                "size_kb": 2048,
+                "framenum": 150,
+            },
+        ]
+        self.dll = FakeDahuaDll(self)
+
+    def init(self, connect_timeout_sec: int = 15) -> None:
+        self.init_calls = getattr(self, "init_calls", 0) + 1
+
+    def last_error(self) -> int:
+        return self._last_error
+
+    def cleanup(self) -> None:
+        pass

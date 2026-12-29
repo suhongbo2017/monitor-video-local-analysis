@@ -27,9 +27,21 @@ from uuid import uuid4
 from PIL import Image
 
 from .config import Settings
+from .dahua_netsdk import (
+    DahuaDownloadCancelled,
+    DahuaNotConfiguredError,
+    DahuaSdkUnavailableError,
+)
 from .db import Database
 from .detector import MODEL_DISPLAY_NAME
-from .media import MediaError, extract_frames, probe_video, probe_video_codec, resolve_ffmpeg
+from .media import (
+    MediaError,
+    extract_frames,
+    probe_video,
+    probe_video_codec,
+    remux_dav_to_mp4,
+    resolve_ffmpeg,
+)
 from .mibeenvr import (
     MiBeeNvrNotConfiguredError,
     format_rfc3339,
@@ -222,6 +234,18 @@ def normalize_activity_scan(
             f"单次扫描时间范围不能超过 {max_hours} 小时（当前 {span_hours:.1f} 小时），"
             "请缩小时间范围后分多次扫描"
         )
+    source = str(data.get("source") or "auto").strip().lower()
+    if source not in {"auto", "mibeenvr", "dahua"}:
+        raise ValueError("source 仅支持 auto / mibeenvr / dahua")
+    raw_dahua_channel = data.get("dahua_channel")
+    dahua_channel: int | None = None
+    if raw_dahua_channel is not None and str(raw_dahua_channel).strip() != "":
+        try:
+            dahua_channel = int(raw_dahua_channel)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("dahua_channel 必须是 0 起始的整数通道号") from exc
+        if dahua_channel < 0 or dahua_channel > 1023:
+            raise ValueError("dahua_channel 必须在 0 到 1023 之间")
     return {
         "channel_id": channel_id,
         "start": format_rfc3339(start_dt),
@@ -231,6 +255,8 @@ def normalize_activity_scan(
         "confidence_threshold": settings.confidence_threshold,
         "iou_threshold": settings.iou_threshold,
         "input_size": settings.model_input_size,
+        "source": source,
+        "dahua_channel": dahua_channel,
     }
 
 
@@ -462,7 +488,8 @@ class ActivityService:
                 "download_max_bytes": int(self.settings.download_max_bytes),
                 "download_ttl_sec": int(self.settings.download_ttl_sec),
                 "transcode": False,
-                "traffic": "MiBeeNvr GB28181 (VPS 47.116.199.150, 本机隧道 127.0.0.1:19090)；不调用乐橙云",
+                "scan_sources": ["auto", "mibeenvr", "dahua"],
+                "traffic": "局域网 NVR 优先大华 NetSDK 直连；其余经 MiBeeNvr GB28181 (VPS 47.116.199.150, 本机隧道 127.0.0.1:19090)；不调用乐橙云",
             }
         }
 
@@ -484,6 +511,40 @@ class ActivityService:
     def _require_configured(self) -> None:
         if not self.mibee.configured:
             raise MiBeeNvrNotConfiguredError(self.mibee.missing_environment())
+
+    def _resolve_scan_source(self, opts: dict[str, Any]) -> tuple[str, int | None]:
+        """解析活动扫描数据源：auto 在配置了大华直连且通道可映射时优先直连，否则回退国标。"""
+        requested = str(opts.get("source") or "auto").lower()
+        channel_id = str(opts.get("channel_id") or "")
+        dahua = self.pipeline.dahua
+        if requested in {"auto", "dahua"} and dahua.configured and dahua.sdk_available:
+            try:
+                channel, _ = dahua.resolve_channel(
+                    {
+                        "channel": opts.get("dahua_channel"),
+                        "channel_id": channel_id,
+                    }
+                )
+            except ValueError:
+                if requested == "dahua":
+                    raise
+            else:
+                return "dahua", channel
+        if requested == "dahua":
+            if not dahua.configured:
+                raise DahuaNotConfiguredError(dahua.missing_environment)
+            if not dahua.sdk_available:
+                status = dahua.status()
+                raise DahuaSdkUnavailableError(
+                    status.get("message")
+                    or "未找到大华 NetSDK（dhnetsdk.dll），请按 README 安装官方 SDK"
+                )
+            raise ValueError(
+                "无法映射到大华 NVR 通道：请配置 DAHUA_NVR_CHANNEL_MAP（通道 ID=NVR 通道号）"
+                "或显式传 dahua_channel（0 起始）"
+            )
+        self._require_configured()
+        return "mibeenvr", None
 
     def _safe_data_path(self, rel_path: str) -> Path | None:
         try:
@@ -583,8 +644,11 @@ class ActivityService:
         return None
 
     def submit_scan(self, payload: dict[str, Any] | None) -> dict[str, Any]:
-        self._require_configured()
         opts = normalize_activity_scan(self.settings, payload)
+        source, dahua_channel = self._resolve_scan_source(opts)
+        opts["source"] = source
+        if dahua_channel is not None:
+            opts["dahua_channel"] = dahua_channel
         with self._submit_lock:
             active = self._active_scan_task()
             if active is not None:
@@ -826,8 +890,10 @@ class ActivityService:
                 f"扫描完成：新扫描 {scanned_chunks} 块、复用 {reused_chunks} 块，"
                 f"发现 {len(segments)} 个活动片段"
             )
+        source = str(params.get("source") or "mibeenvr")
         return {
             "channel_id": channel_id,
+            "source": "dahua_netsdk" if source == "dahua" else source,
             "channel_name": str((channel or {}).get("name") or ""),
             "camera_id": str(
                 (channel or {}).get("camera_id") or f"gb-{channel_id}"
@@ -859,6 +925,256 @@ class ActivityService:
             "wall_sec": wall_sec,
             "chunk_timings": list(chunk_timings or []),
         }
+
+    def _execute_scan_dahua(
+        self,
+        task_id: str,
+        params: dict[str, Any],
+        chunks: list[dict[str, Any]],
+        pending: list[dict[str, Any]],
+        reused_chunks: int,
+        cancel_event: threading.Event,
+        *,
+        progress_cb: Any = None,
+    ) -> dict[str, Any]:
+        """活动扫描的大华 NetSDK 局域网直连分支：每块直连查询 + 快速下载 + DAV 转 MP4 + 1fps 检测。"""
+
+        def report(percent: int, message: str) -> None:
+            if progress_cb is not None:
+                progress_cb(max(1, min(99, int(percent))), message)
+
+        channel_id = validate_identifier(params.get("channel_id"), "通道 ID")
+        channel_num = int(params.get("dahua_channel"))
+        total_chunks = len(chunks)
+        channel = {
+            "id": channel_id,
+            "name": f"大华 NVR 通道 {channel_num}",
+            "camera_id": f"dahua-{channel_num}",
+        }
+        detector = None
+        model_name = MODEL_DISPLAY_NAME
+        try:
+            options = {
+                "input_size": self.settings.model_input_size,
+                "confidence_threshold": self.settings.confidence_threshold,
+                "iou_threshold": self.settings.iou_threshold,
+                "frame_fps": ACTIVITY_SAMPLE_FPS,
+            }
+            detector = self.pipeline._get_detector(options)
+            model_name = str(getattr(detector, "model_name", MODEL_DISPLAY_NAME))
+        except Exception as exc:
+            message = self.pipeline.error_text(exc)
+            for chunk in pending:
+                self.db.update_activity_scan_chunk(
+                    chunk["id"],
+                    status="failed",
+                    error=f"加载人形检测模型失败：{message}",
+                )
+            raise Gb28181Error(f"加载人形检测模型失败：{message}") from exc
+
+        scanned_chunks = 0
+        recordings_total = 0
+        frames_total = 0
+        frames_with_person = 0
+        cancelled = False
+        scan_started = time.monotonic()
+        timings: list[dict[str, Any]] = []
+
+        def progress_for(done: int, fraction: float = 0.0) -> int:
+            if total_chunks <= 0:
+                return 50
+            return max(2, min(98, 2 + int(96 * (reused_chunks + done + fraction) / total_chunks)))
+
+        report(
+            progress_for(0),
+            f"大华直连扫描计划：共 {total_chunks} 块（复用 {reused_chunks} 块，"
+            f"待扫描 {len(pending)} 块，每块≤{params.get('chunk_sec')} 秒，绕过 VPS/SSH）",
+        )
+        for index, chunk in enumerate(pending):
+            if cancel_event.is_set():
+                for rest in pending[index:]:
+                    self.db.update_activity_scan_chunk(rest["id"], status="cancelled", error="用户取消")
+                cancelled = True
+                break
+            chunk_id = int(chunk["id"])
+            window_start = str(chunk["window_start"])
+            window_end = str(chunk["window_end"])
+            label = f"分块 {index + 1}/{len(pending)}（{window_start} ~ {window_end}）"
+            chunk_start_dt = parse_rfc3339(window_start, "分块开始时间")
+            chunk_end_dt = parse_rfc3339(window_end, "分块结束时间")
+            temp_dir = self.settings.tmp_dir / f"dahua_activity_{task_id[:8]}_{chunk_id}"
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            timing: dict[str, Any] = {
+                "chunk_id": chunk_id,
+                "window_start": window_start,
+                "window_end": window_end,
+                "status": "running",
+                "source": "dahua_netsdk",
+                "recordings": 0,
+                "recordings_found": 0,
+                "fetch_sec": 0.0,
+                "download_sec": 0.0,
+                "delete_sec": 0.0,
+                "ssh_verify_sec": 0.0,
+                "post_sec": 0.0,
+                "download_start": round(time.monotonic() - scan_started, 3),
+            }
+            try:
+                self.db.update_activity_scan_chunk(chunk_id, status="running", error=None)
+                report(progress_for(index), f"扫描{label}：大华 NetSDK 直连查询/下载...")
+                query_started = time.monotonic()
+                with self.pipeline.dahua_lock:
+                    query = self.pipeline.dahua.query_records(
+                        channel_num,
+                        chunk_start_dt,
+                        chunk_end_dt,
+                        stream_type="main",
+                    )
+                    records = list(query.get("records") or [])
+                    recordings_found = len(records)
+                    timing["fetch_sec"] = round(time.monotonic() - query_started, 3)
+                    timing["recordings_found"] = recordings_found
+                    timing["recordings"] = recordings_found
+                    if recordings_found == 0:
+                        self.db.update_activity_scan_chunk(
+                            chunk_id,
+                            status="succeeded",
+                            recordings_total=0,
+                            frames_total=0,
+                            frames_with_person=0,
+                            segments_count=0,
+                            error=None,
+                        )
+                        scanned_chunks += 1
+                        timing.update(
+                            status="succeeded",
+                            download_end=round(time.monotonic() - scan_started, 3),
+                        )
+                        timings.append(timing)
+                        report(progress_for(scanned_chunks), f"扫描{label}：该时间段无 NVR 录像（已记覆盖）")
+                        continue
+
+                    download_started = time.monotonic()
+
+                    def download_progress(percent: int, message: str) -> None:
+                        report(
+                            progress_for(index, 0.3 * max(0, min(100, int(percent))) / 100.0),
+                            f"扫描{label}：{message}",
+                        )
+
+                    download = self.pipeline.dahua.download_by_time(
+                        channel_num,
+                        chunk_start_dt,
+                        chunk_end_dt,
+                        temp_dir / "chunk.dav",
+                        stream_type="main",
+                        progress_cb=download_progress,
+                        cancel_event=cancel_event,
+                        timeout_sec=self.settings.dahua_download_timeout_sec,
+                        max_bytes=self.settings.dahua_download_max_bytes,
+                    )
+                timing["download_sec"] = round(time.monotonic() - download_started, 3)
+                timing["download_end"] = round(time.monotonic() - scan_started, 3)
+                timing["download"] = {
+                    "size_bytes": download.get("size_bytes"),
+                    "elapsed_sec": download.get("elapsed_sec"),
+                    "speed_ratio": download.get("download_speed_ratio"),
+                }
+                report(
+                    progress_for(index, 0.5),
+                    f"扫描{label}：直连下载完成（{download.get('size_bytes') or 0} 字节），"
+                    "ffmpeg 无损转封装 MP4...",
+                )
+                exe = resolve_ffmpeg(self.settings)
+                remux_dav_to_mp4(
+                    temp_dir / "chunk.dav",
+                    temp_dir / "combined.mp4",
+                    exe,
+                    timeout_sec=self.settings.ffmpeg_extract_timeout_sec,
+                )
+                post_started = time.monotonic()
+                report(progress_for(index, 0.7), f"扫描{label}：1 fps 抽帧并人形检测...")
+                new_segments, chunk_frames, chunk_with_person = self._segment_from_detections(
+                    task_id=task_id,
+                    channel_id=channel_id,
+                    chunk_start=chunk_start_dt,
+                    chunk_end=chunk_end_dt,
+                    combined_video=temp_dir / "combined.mp4",
+                    model_name=model_name,
+                    detector=detector,
+                    cancel_event=cancel_event,
+                )
+                timing["post_sec"] = round(time.monotonic() - post_started, 3)
+                timing["post_end"] = round(time.monotonic() - scan_started, 3)
+                self.db.update_activity_scan_chunk(
+                    chunk_id,
+                    status="succeeded",
+                    recordings_total=recordings_found,
+                    frames_total=chunk_frames,
+                    frames_with_person=chunk_with_person,
+                    segments_count=len(new_segments),
+                    error=None,
+                )
+                scanned_chunks += 1
+                recordings_total += recordings_found
+                frames_total += chunk_frames
+                frames_with_person += chunk_with_person
+                timing.update(
+                    status="succeeded",
+                    frames=chunk_frames,
+                    frames_with_person=chunk_with_person,
+                    segments=len(new_segments),
+                )
+                timings.append(timing)
+                report(
+                    progress_for(scanned_chunks),
+                    f"扫描{label}：完成，{len(new_segments)} 个活动片段",
+                )
+            except (OperationCancelled, DahuaDownloadCancelled) as exc:
+                reason = "用户取消" if cancel_event.is_set() else str(exc)
+                self.db.update_activity_scan_chunk(chunk_id, status="cancelled", error=reason)
+                for rest in pending[index + 1:]:
+                    self.db.update_activity_scan_chunk(rest["id"], status="cancelled", error=reason)
+                timing.update(status="cancelled", error=reason)
+                timings.append(timing)
+                cancelled = True
+                break
+            except Exception as exc:
+                message = self.pipeline.error_text(exc)
+                logger.error(
+                    "dahua activity scan chunk failed task=%s chunk=%s: %s",
+                    task_id,
+                    chunk_id,
+                    message,
+                )
+                self.db.update_activity_scan_chunk(chunk_id, status="failed", error=message)
+                for rest in pending[index + 1:]:
+                    self.db.update_activity_scan_chunk(
+                        rest["id"], status="cancelled", error="前序分块失败，扫描中止"
+                    )
+                timing.update(status="failed", error=message)
+                timings.append(timing)
+                raise Gb28181Error(f"扫描{label}大华直连失败：{message}") from exc
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+        result = self._build_scan_result(
+            params=params,
+            channel=channel,
+            chunks=self.db.list_activity_scan_chunks(task_id=task_id),
+            reused_chunks=reused_chunks,
+            scanned_chunks=scanned_chunks,
+            recordings_total=recordings_total,
+            frames_total=frames_total,
+            frames_with_person=frames_with_person,
+            cancelled=cancelled,
+            progress=progress_for(scanned_chunks),
+            chunk_timings=timings,
+            wall_sec=round(time.monotonic() - scan_started, 3),
+        )
+        report(progress_for(scanned_chunks), result["message"])
+        return result
 
     def _execute_scan(
         self,
@@ -958,6 +1274,17 @@ class ActivityService:
             )
             report(99, result["message"])
             return result
+
+        if params.get("source") == "dahua":
+            return self._execute_scan_dahua(
+                task_id,
+                params,
+                chunks,
+                pending,
+                reused_chunks,
+                cancel_event,
+                progress_cb=progress_cb,
+            )
 
         def compute_progress(fraction: float = 0.0) -> int:
             if total_chunks <= 0:

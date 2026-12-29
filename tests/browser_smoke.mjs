@@ -6,7 +6,7 @@
  *   node tests/browser_smoke.mjs http://127.0.0.1:8000 <截图输出路径.png>
  *
  * 覆盖：
- *   1. 8 模块标签切换、概览 KPI/健康/存储真实数据、全局提示、缓存破坏版本与 Cache-Control；
+ *   1. 9 模块标签切换、概览 KPI/健康/存储真实数据、全局提示、缓存破坏版本与 Cache-Control；
  *   2. 视频库卡片“⋯”菜单视口钳制、重命名弹窗校验与真实 PATCH、XSS 转义、删除取消/确认与真实 DELETE + 存储刷新；
  *   3. 检测结果摘要/筛选/分页/帧详情抽屉/上一帧下一帧（前端筛选分页）；
  *   4. 活动回放文案与上限校验（不自动扫描）；任务中心类型选项；
@@ -339,8 +339,8 @@ async function main() {
           taskTypes: Array.from(document.getElementById("taskTypeFilter")?.options || []).map((o) => o.value),
         };
       })()`);
-      assert(initial.tabs.length === 8, `模块标签数量应为 8，实际 ${initial.tabs.length}`);
-      assert(initial.notices.includes("流量只走 VPS 国标平台，不走乐橙"), "全局流量提示缺失");
+      assert(initial.tabs.length === 9, `模块标签数量应为 9，实际 ${initial.tabs.length}`);
+      assert(initial.notices.includes("流量走大华局域网 SDK / VPS 国标平台，不走乐橙"), "全局流量提示缺失");
       assert(initial.notices.includes("服务端不存录像 · 本地存储 ≤1GB · 用完即删"), "全局存储提示缺失");
       assert(initial.overviewStorage.includes("已用") && initial.overviewStorage.includes("剩余") && initial.overviewStorage.includes("源视频文件"), `概览存储卡不完整：${initial.overviewStorage}`);
       assert(initial.overviewHealth.includes("服务状态") && initial.overviewHealth.includes("数据库"), `概览健康状态不完整：${initial.overviewHealth}`);
@@ -351,10 +351,10 @@ async function main() {
       assert(initial.dlInfo.includes("不进入视频库") && initial.dlInfo.includes("10 分钟") && initial.dlInfo.includes("200 MB"), `下载限制/策略提示缺失：${initial.dlInfo}`);
       assert(initial.dlCheck.includes("不进入视频库") && initial.dlCheck.includes("TTL 600 秒"), `下载校验策略提示缺失：${initial.dlCheck}`);
       assert(initial.hasPlayer, "缺少 <video controls preload=metadata playsinline> 播放器");
-      assert(initial.taskTypes.includes("activity_scan") && initial.taskTypes.includes("nvr_download") && initial.taskTypes.includes("activity_playback"), "任务类型筛选缺少活动任务类型");
+      assert(initial.taskTypes.includes("activity_scan") && initial.taskTypes.includes("nvr_download") && initial.taskTypes.includes("activity_playback") && initial.taskTypes.includes("dahua_download"), "任务类型筛选缺少活动/大华任务类型");
 
-      // 1) 8 模块切换（每模块截图前仅验证 active）
-      for (const view of ["overview", "import", "library", "results", "gb", "nvr", "activity", "tasks"]) {
+      // 1) 9 模块切换（每模块截图前仅验证 active）
+      for (const view of ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "tasks"]) {
         await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);
         const active = await waitFor(async () => {
           const raw = await evaluate(`(() => ({ active: document.querySelector(".view.active")?.id, title: document.getElementById("pageTitle")?.textContent }))()`);
@@ -796,11 +796,11 @@ async function main() {
       assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
       assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
 
-      // 6) 移动端 390px：8 模块无页面横向溢出；视频卡片菜单完整可见
+      // 6) 移动端 390px：9 模块无页面横向溢出；视频卡片菜单完整可见
       await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
       await sleep(300);
       const mobileOverflows = {};
-      for (const view of ["overview", "import", "library", "results", "gb", "nvr", "activity", "tasks"]) {
+      for (const view of ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "tasks"]) {
         await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);
         await sleep(220);
         mobileOverflows[view] = await evaluate(`document.documentElement.scrollWidth - window.innerWidth`);

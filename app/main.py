@@ -22,6 +22,12 @@ from starlette.concurrency import run_in_threadpool
 from . import __version__
 from .activity import ActivityConflictError, ActivityService, ResourceNotFoundError
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
+from .dahua_netsdk import (
+    DahuaNetSdkClient,
+    DahuaNetSdkError,
+    DahuaNotConfiguredError,
+    DahuaSdkUnavailableError,
+)
 from .db import Database
 from .detector import DetectorManager, model_status
 from .media import MediaError, ffmpeg_version, resolve_ffmpeg
@@ -34,12 +40,13 @@ from .mibeenvr import (
     parse_rfc3339,
     validate_identifier,
 )
-from .pipeline import VideoPipeline
+from .pipeline import VideoPipeline, normalize_dahua_query_options
 from .redact import redact_text
 from .schemas import (
     ActivityPlayRequest,
     ActivityScanRequest,
     AnalyzeRequest,
+    DahuaDownloadRequest,
     GbCaptureRequest,
     GbHistoryFetchRequest,
     GbImportRequest,
@@ -195,15 +202,19 @@ def create_app(
     detector_manager: DetectorManager | None = None,
     detector_factory: Any = None,
     mibee_client: MiBeeNvrClient | None = None,
+    dahua_client: DahuaNetSdkClient | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.ensure_dirs()
     db = Database(settings.db_path)
     db.initialize()
     mibee_client = mibee_client or MiBeeNvrClient(settings)
+    dahua_client = dahua_client or DahuaNetSdkClient(settings)
     detector_manager = detector_manager or DetectorManager(settings)
     stats_secrets = [
-        secret for secret in (settings.mibeenvr_password,) if secret
+        secret
+        for secret in (settings.mibeenvr_password, settings.dahua_nvr_password)
+        if secret
     ]
     task_manager = TaskManager(
         db, max_workers=settings.task_workers, secrets=stats_secrets
@@ -215,6 +226,7 @@ def create_app(
         mibee_client,
         detector_manager=detector_manager,
         detector_factory=detector_factory,
+        dahua_client=dahua_client,
     )
     importer: VideoImporter = pipeline.importer
     activity = ActivityService(pipeline)
@@ -285,6 +297,7 @@ def create_app(
     app.state.pipeline = pipeline
     app.state.activity = activity
     app.state.mibee_client = mibee_client
+    app.state.dahua_client = dahua_client
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
     app.state.storage = pipeline.storage
@@ -302,6 +315,25 @@ def create_app(
         return response
 
     # ---------------- 通用工具 ----------------
+
+    def dahua_status() -> dict[str, Any]:
+        return dahua_client.status()
+
+    def dahua_http_error(exc: BaseException) -> HTTPException | None:
+        message = redact_text(str(exc), secrets=stats_secrets, limit=500)
+        if isinstance(exc, (DahuaNotConfiguredError, DahuaSdkUnavailableError)):
+            return HTTPException(status_code=503, detail=message)
+        if isinstance(exc, DahuaNetSdkError):
+            return HTTPException(status_code=502, detail=message)
+        if isinstance(exc, ValueError):
+            return HTTPException(status_code=400, detail=message)
+        return None
+
+    def raise_dahua_error(exc: BaseException) -> NoReturn:
+        http_exc = dahua_http_error(exc)
+        if http_exc is not None:
+            raise http_exc from exc
+        raise HTTPException(status_code=500, detail="大华 NetSDK 直连处理失败") from exc
 
     def gb28181_status() -> dict[str, Any]:
         configured = mibee_client.configured
@@ -481,6 +513,7 @@ def create_app(
             "model": model_status(settings, verify=False),
             "storage": pipeline.storage.summary(),
             "gb28181": gb28181_status(),
+            "dahua": dahua_status(),
         }
 
     @app.get("/api/config")
@@ -506,6 +539,7 @@ def create_app(
             ],
             "model": model_status(settings, verify=False),
             "gb28181": gb28181_status(),
+            "dahua": dahua_status(),
             **activity.limits(),
         }
 
@@ -1065,6 +1099,87 @@ def create_app(
             },
         )
 
+    # ---------------- 大华 NetSDK 局域网直连（快速回放/下载） ----------------
+
+    @app.get("/api/dahua/status")
+    def dahua_status_route() -> dict[str, Any]:
+        return dahua_status()
+
+    @app.get("/api/dahua/channels")
+    def dahua_channels() -> dict[str, Any]:
+        try:
+            data = dahua_client.list_channels()
+        except (DahuaNotConfiguredError, DahuaSdkUnavailableError, DahuaNetSdkError, ValueError) as exc:
+            raise_dahua_error(exc)
+        return {"configured": True, **data}
+
+    @app.get("/api/dahua/records")
+    def dahua_records(
+        channel: int | None = Query(None, ge=0, le=1023),
+        channel_id: str = Query(""),
+        start: str = Query(""),
+        end: str = Query(""),
+        stream_type: str = Query(""),
+    ) -> dict[str, Any]:
+        payload = {
+            "channel": channel,
+            "channel_id": channel_id,
+            "start": start,
+            "end": end,
+            "stream_type": stream_type,
+        }
+        try:
+            channel_num, mapped_id = dahua_client.resolve_channel(payload)
+            opts = normalize_dahua_query_options(
+                settings,
+                payload,
+                channel=channel_num,
+                channel_id=mapped_id,
+            )
+            data = dahua_client.query_records(
+                opts["channel"],
+                opts["start_dt"],
+                opts["end_dt"],
+                stream_type=opts["stream_type"],
+            )
+            data = {
+                **data,
+                "channel_id": opts["channel_id"],
+                "start": opts["start"],
+                "end": opts["end"],
+            }
+        except (
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_dahua_error(exc)
+        return data
+
+    @app.post("/api/dahua/download", status_code=202)
+    def dahua_download(
+        req: DahuaDownloadRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        payload = dump_model(req) if req is not None else {}
+        try:
+            task = pipeline.submit_dahua_download(payload)
+        except (
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_dahua_error(exc)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task": _task_public(task),
+                "task_id": task["id"],
+                "status": task["status"],
+            },
+        )
+
     # ---------------- 人形活动索引 / 片段播放 / 任意时间段下载 ----------------
 
     def _media_filename(row: dict[str, Any], fallback: str) -> str:
@@ -1085,6 +1200,8 @@ def create_app(
             task = activity.submit_scan(payload)
         except ActivityConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (DahuaNotConfiguredError, DahuaSdkUnavailableError, DahuaNetSdkError) as exc:
+            raise_dahua_error(exc)
         except (MiBeeNvrNotConfiguredError, MiBeeNvrError, ValueError) as exc:
             raise_gb_error(exc)
         return JSONResponse(

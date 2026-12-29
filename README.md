@@ -1,17 +1,18 @@
-# 监控视频分析（本地视频 + GB28181 国标）v2
+# 监控视频分析（本地视频 + GB28181 国标 + 大华 NetSDK 局域网直连）v2.1
 
-本地化的视频人形检测应用：支持**本地视频上传/导入**、**GB28181 国标取流/录制**与**NVR 已保存录像查询/拉取**（均对接 VPS 上的 MiBeeNvr API），使用 `ffmpeg + 本地 YOLO11n ONNX 模型（CPU）` 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
+本地化的视频人形检测应用：支持**本地视频上传/导入**、**GB28181 国标取流/录制**、**NVR 已保存录像查询/拉取**（对接 VPS 上的 MiBeeNvr API），以及**局域网大华 NetSDK 直连快速读取回放/下载**（`dhnetsdk.dll`，绕过 VPS/SSH 与 GB28181 实时回放）；使用 `ffmpeg + 本地 YOLO11n ONNX 模型（CPU）` 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
 
-- 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：顶部 8 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / NVR 录像 / 活动回放 / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义。
+- 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：顶部 9 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / **大华直连** / NVR 录像 / 活动回放 / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义。
+- **大华 NetSDK 局域网直连（v2.1，快速回放/下载）**：录像机在局域网且提供大华 NetSDK（默认 37777）时，配置 `DAHUA_NVR_HOST/PORT/USERNAME/PASSWORD` 与官方 `dhnetsdk.dll` 后，经 **`CLIENT_QueryRecordFile`** 查询录像文件、**`CLIENT_DownloadByTimeEx`** 按时间直连下载 `.dav`（不经过 VPS/SSH、不触发设备实时 GB28181 回放），再由 ffmpeg `dhav` 解复用器**无损转封装 MP4**（`-c:v copy`，不转码）进入既有 YOLO 人形检测流水线；活动扫描在配置了通道映射时也优先走该直连通道（可显式 `source=mibeenvr` 回退）。官方示例见安装包 `Demos/PlayBackAndDownloadDemo`，本机安装脚本 `scripts/install_dahua_sdk.py`。
 - **视频重命名 / 删除**（item 59）：`PATCH /api/videos/{id}` 仅修改展示名称 `original_name`；`DELETE /api/videos/{id}` 删除视频归属源文件（若仍在）、缩略图、抽帧/标注图、检测结果与任务记录并同步存储统计；分析中/进行中任务或 Windows 文件被占用返回 409（占用时整体回滚、不产生半删除状态；短暂占用自动退避重试）；前端对 200/204/400/404/409/500 与网络不可达均给出中文可读提示，并在删除/重命名后刷新列表与 `/api/storage` 统计。
 - GB28181 默认**只单路 INVITE**，录完立即 **BYE**，不自动 INVITE、不自动拉流；录制开关只在本次录制期间临时开启，结束后（含异常路径）恢复原值并校验。
 - **VPS 不保存录像**：每次从 MiBeeNvr 下载并登记录像到本地后，立即调用 MiBeeNvr 删除录像 API（`DELETE /api/recordings/{id}`）并复核录像记录 404；再通过 SSH 复核 VPS 上录像文件确实不存在（必要/API 不可用时用 SSH `rm -f` 兜底删除并再次复核）。删除失败明确写入任务 `errors` 与日志，不静默成功。
 - **本地存储策略**：`data/videos/` 源视频总量硬上限 1GB（`VIDEO_STORAGE_MAX_MB=1024`）；超限时从最旧的「已完成分析」视频开始删除源视频并重新核算直到不超限（正在分析/录制/下载、未分析视频不删；空间不足时拒绝新导入）。**分析成功后立即删除对应源视频文件**，保留 DB 记录、缩略图、抽帧原图与标注图；页面提供当前存储占用小字展示（`GET /api/storage`）。
 - NVR 已保存录像：按通道 + 起止时间调用设备侧 `RecordInfo` 查询历史录像，再通过单路回放/下载拉取导入并自动做人形检测（单次拉取时长有上限，超时自动停止；设备无媒体/0 帧/BYE 时返回明确错误并给出手动兜底）。
-- **人形活动索引**（item 61）：按通道 + 起止时间按需扫描 NVR 已保存录像（固定 1 fps 采样，相邻检出间隔 ≤30 秒合并为活动时间段；结果写入 SQLite 并记录分块覆盖/进度/错误，已完成分块复用缓存、支持增量扫描与断点续扫/取消；单次扫描范围最长 24 小时，单通道串行）。
+- **人形活动索引**（item 61）：按通道 + 起止时间按需扫描 NVR 已保存录像（固定 1 fps 采样，相邻检出间隔 ≤30 秒合并为活动时间段；结果写入 SQLite 并记录分块覆盖/进度/错误，已完成分块复用缓存、支持增量扫描与断点续扫/取消；单次扫描范围最长 24 小时，单通道串行）。扫描数据源 `source` 支持 `auto`（默认：大华直连已就绪且通道有映射时优先，否则 MiBeeNvr 国标）/ `mibeenvr` / `dahua`；直连模式下每块直接 SDK 查询/下载 DAV → MP4 → 检测，不占用 VPS 单路端口。
 - **活动片段播放**：点击活动段经 MiBeeNvr 单路回放原样拉取原始 MP4（H.265 不转码）供浏览器播放；浏览器无法解码 H.265 时页面给出中文提示并提供“下载该文件（原始 MP4，不转码）”；临时播放文件播完/关闭或 TTL 过期自动删除。
 - **任意时间段下载**：选择通道 + 任意起止时间（单次最长 10 分钟、默认大小上限 200 MB）原样拉取原始 MP4 下载到用户电脑；下载完成后自动清理本地临时文件，失败/取消/闲置由 TTL 清理；VPS 本次拉取产生的录像下载后立即删除并复核。
-- **所有视频流量只走 VPS `47.116.199.150` 的 MiBeeNvr 国标平台**（SSH 隧道 `127.0.0.1:19090`），**不调用乐橙云**；新功能与当前运行路径不含任何乐橙云接口/入口。
+- **流量边界**：局域网 NVR 优先走大华 NetSDK 直连；其余 GB28181 取流/录制/回放仍只走自建 VPS `47.116.199.150` 的 MiBeeNvr 国标平台（SSH 隧道 `127.0.0.1:19090`）；**不调用乐橙云**，源码无任何乐橙云接口/入口。
 - 凭证只从本机 `.env` 读取，不出现在日志、异常信息、前端响应、README、测试或 Git 提交中。
 - 运行方式：Python 3.11 + FastAPI + SQLite + `imageio-ffmpeg`（自带 ffmpeg）+ `onnxruntime` CPU 推理；页面无外部 CDN。
 
@@ -25,7 +26,7 @@
 | Python | **3.11 x64**（推荐；3.15 可能缺少 onnxruntime 等二进制 wheel） |
 | GPU | 不需要，按 CPU 推理设计 |
 | 磁盘 | 约 1 GB 用于虚拟环境、依赖与模型；视频/帧文件另计 |
-| 网络 | 首次安装依赖与下载模型需要网络；访问 MiBeeNvr API 需要本机到 VPS 的 SSH 隧道（见第 2 节） |
+| 网络 | 首次安装依赖、下载模型与（可选）官方大华 SDK 需要网络；局域网直连需本机能访问 NVR 的 SDK 端口（默认 37777）；访问 MiBeeNvr API 需要本机到 VPS 的 SSH 隧道（见第 2 节） |
 | 系统 ffmpeg | 非必需，默认使用 `imageio-ffmpeg` 自带的 ffmpeg；也可用 `FFMPEG_BINARY` 指定 |
 
 ---
@@ -51,6 +52,15 @@ Copy-Item .env.example .env
 
 # 4) 预先下载并校验人形检测模型（可选：首次分析时也会自动下载）
 .\.venv\Scripts\python.exe scripts\download_model.py
+
+# 4.1) 可选：安装官方大华 NetSDK（录像机在局域网时使用；二进制不提交 Git）
+#      官方获取入口（需大华账号登录/扫码）：https://support.dahuatech.com/sdkindex/sdkExploit
+#      设备网络SDK -> 设备网络SDK_C_Win64_* / CSharp_Win64_* -> 下载 zip/7z
+#      拿到官方 zip 后执行（也可设置 DAHUA_SDK_ZIP/DAHUA_SDK_URL 后不带 --zip）：
+.\.venv\Scripts\python.exe scripts\install_dahua_sdk.py --zip D:\downloads\General_NetSDK_*_Win64_*.zip
+#      在 .env 设置 DAHUA_NVR_HOST / DAHUA_NVR_PORT=37777 / DAHUA_NVR_USERNAME / DAHUA_NVR_PASSWORD
+#      以及可选 DAHUA_NVR_CHANNEL_MAP（GB28181 通道ID=NVR 0起始通道号，逗号分隔）
+#      未配置时“大华直连”标签会显示未配置提示，不影响本地视频与 VPS 国标功能。
 
 # 5) SSH 隧道：应用启动时会自动建立/复用 127.0.0.1:19090 隧道（端口已监听则直接复用）
 #    如需手工兜底，可另开 PowerShell 窗口执行：
@@ -127,6 +137,7 @@ project-root/
 │   ├── main.py          # FastAPI 应用与全部 API
 │   ├── config.py        # 环境变量 / .env 配置
 │   ├── mibeenvr.py      # MiBeeNvr HTTP 客户端（设备/通道、INVITE/BYE、录制列表/下载/删除校验、NVR 历史录像 records/回放/下载）
+│   ├── dahua_netsdk.py  # 大华 NetSDK ctypes 封装（dhnetsdk.dll：登录、CLIENT_QueryRecordFile、CLIENT_DownloadByTimeEx）
 │   ├── remote_files.py  # 通过 SSH 复核/兜底删除 VPS 上的录像文件（仅允许录像存储目录内视频文件）
 │   ├── storage.py       # 本地 data/videos 总量上限、超限淘汰与源视频删除（保留检测结果）
 │   ├── db.py            # SQLite 数据层
@@ -145,6 +156,7 @@ project-root/
 ├── scripts/start.ps1    # 端口/健康检查 + WMI 脱离会话启动守护 + 状态/停止/自启动
 ├── scripts/server_daemon.py # 常驻守护进程（单实例、日志、异常重启、停止标记）
 ├── scripts/download_model.py
+├── scripts/install_dahua_sdk.py
 ├── tests/               # pytest 测试（含真实 headless Chrome 前端 smoke）
 ├── docs/ARCHITECTURE.md # 架构、数据表、接口与 GB28181 流程
 ├── docs/API_NVR_ACTIVITY_PLAYBACK.md # 人形活动索引/播放/下载接口契约（定稿，供 UI 接入）
@@ -190,6 +202,17 @@ project-root/
 | `AUTO_DOWNLOAD_MODEL` | `true` | 首次分析发现模型缺失时自动下载 |
 | `ORT_INTRA_OP_THREADS` | `4` | ONNX Runtime CPU 线程数（0 表示自动） |
 | `FFMPEG_BINARY` | 空 | 留空使用 `imageio-ffmpeg` 自带二进制；可指定系统 ffmpeg |
+| `DAHUA_NVR_HOST` | 空 | 局域网大华 NVR 的 IP/主机名；未配置时大华直连提示“未配置大华 NVR 直连”，不影响其他功能 |
+| `DAHUA_NVR_PORT` | `37777` | 大华 NetSDK 设备端口（TCP，默认 37777） |
+| `DAHUA_NVR_USERNAME` / `DAHUA_NVR_PASSWORD` | 空 | 大华 NVR 管理员凭据；**只填本机 `.env`，禁止提交、写入文档/日志/接口响应/测试** |
+| `DAHUA_NETSDK_DIR` | `.cache/dahua_sdk/sdk/libs` | 官方 NetSDK `dhnetsdk.dll` 所在 libs 目录（由 `scripts/install_dahua_sdk.py` 安装或手动放置） |
+| `DAHUA_NVR_TIMEOUT_SEC` | `15` | 登录/查询超时（1–300 秒）；同时设置 SDK `SetConnectTime` 只尝试 1 次 |
+| `DAHUA_DOWNLOAD_TIMEOUT_SEC` | `600` | 单次 `CLIENT_DownloadByTimeEx` 下载等待超时（1–3600 秒） |
+| `DAHUA_DOWNLOAD_MAX_SEC` | `1800` | 直连单次下载/活动分块时长上限（1–86400 秒）；超出 400 拒绝或前端截取 |
+| `DAHUA_DOWNLOAD_MAX_MB` | `1024` | 直连下载 DAV/视频大小上限（1–10240 MB）；超限中止并清理 |
+| `DAHUA_NVR_TZ_OFFSET` | `+08:00` | NVR 本地时区（NetSDK `NET_TIME` 使用设备本地时间；API UTC/RFC3339 按此偏移转换） |
+| `DAHUA_NVR_STREAM_TYPE` | `main` | 默认录像码流：`main` 主码流 / `sub` 辅码流（`CLIENT_SetDeviceMode(RECORD_STREAM_TYPE)`） |
+| `DAHUA_NVR_CHANNEL_MAP` | 空 | 可选映射 `GB28181通道ID=通道号`（逗号/空白分隔，通道号 0 起始），用于既有 NVR/活动扫描/大华直连互认 |
 | `MIBEENVR_BASE_URL` | `http://127.0.0.1:19090` | MiBeeNvr API 基础地址；本地经 SSH 隧道映射到同端口。不能内嵌账号密码 |
 | `MIBEENVR_USERNAME` / `MIBEENVR_PASSWORD` | 空 | MiBeeNvr 管理员账号/密码；**只填本机 `.env`，禁止提交、写入文档/日志/接口响应/测试** |
 | `MIBEENVR_TIMEOUT_SEC` | `30` | MiBeeNvr 普通 API 连接/读写超时（秒） |
@@ -211,7 +234,7 @@ project-root/
 | `MIBEENVR_TUNNEL_SSH_BINARY` | `ssh` | 可选：自定义 ssh 可执行文件路径 |
 | `MIBEENVR_REMOTE_STORAGE_DIR` | `/var/lib/mibee-nvr` | VPS 上 MiBeeNvr 录像存储根目录；SSH 复核/兜底删除仅允许该目录下的录像文件，禁止碰 YAML/DB/目录 |
 
-`.env` 已被 `.gitignore` 排除；服务不会把凭据写入日志、API 响应、数据库或任务结果。`GET /api/gb28181/status`、`/api/health`、`/api/config` 和页面只显示配置状态、基础地址与时长限制，不返回用户名/密码。
+`.env` 已被 `.gitignore` 排除；服务不会把凭据写入日志、API 响应、数据库或任务结果。`GET /api/gb28181/status`、`/api/dahua/status`、`/api/health`、`/api/config` 和页面只显示配置状态、主机/端口、SDK 路径与时长限制，不返回用户名/密码。
 
 ---
 
@@ -418,6 +441,57 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
 }
 ```
 
+### 5.4.1 大华 NetSDK 局域网直连（快速回放/下载，v2.1）
+
+当录像机位于本机可访问的局域网时，优先使用大华设备网络 SDK（NetSDK）直连，绕过 `设备 GB28181 实时推送 → VPS → SSH 隧道` 的 1× 回放链路：
+
+1. 从官方获取 Win64 SDK 包：`https://support.dahuatech.com/sdkindex/sdkExploit` → 设备网络SDK → `设备网络SDK_C_Win64_*` / `CSharp_Win64_*`（官网下载需登录/扫码；官方示例位于包的 `Demos/PlayBackAndDownloadDemo`，含 `CLIENT_QueryRecordFile` / `CLIENT_DownloadByTimeEx` 用法）。本仓库通过 `scripts/install_dahua_sdk.py` 解压官方包（SDK 二进制不提交 Git）。
+2. 安装到默认目录 `.cache/dahua_sdk/sdk/libs`：
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\install_dahua_sdk.py --zip D:\downloads\General_NetSDK_*_Win64_*.zip
+   ```
+3. 在 `.env` 配置（凭据只放本机 `.env`）：
+   ```dotenv
+   DAHUA_NVR_HOST=192.168.1.50
+   DAHUA_NVR_PORT=37777
+   DAHUA_NVR_USERNAME=admin
+   DAHUA_NVR_PASSWORD=你的密码
+   # 可选：把现有 GB28181 通道 ID 映射到 NVR 通道号（0 起始）
+   DAHUA_NVR_CHANNEL_MAP=34020000001310000001=0,34020000001310000002=1
+   ```
+4. 重启后打开页面「大华直连」标签：`连接 NVR / 刷新通道` → 选择通道与时间 → `查询直连录像`（`CLIENT_QueryRecordFile`）→ `快速拉取并分析`（后台任务 `dahua_download`）。`GET /api/dahua/status` 显示 `configured/ready/sdk_available`，未配置时给出中文提示，不影响其他功能。
+
+接口示例：
+
+```powershell
+curl.exe http://127.0.0.1:8000/api/dahua/status
+curl.exe http://127.0.0.1:8000/api/dahua/channels
+
+# 按通道号（0 起始）查询录像文件（时间为 RFC3339；无时区按 DAHUA_NVR_TZ_OFFSET）
+curl.exe "http://127.0.0.1:8000/api/dahua/records?channel=0&start=2026-12-29T04:00:00Z&end=2026-12-29T04:30:00Z&stream_type=main"
+
+# 直连下载 + 可选自动分析（202 task；实际返回结果含下载耗时/速度比与转封装耗时）
+curl.exe -X POST http://127.0.0.1:8000/api/dahua/download ^
+  -H "Content-Type: application/json" ^
+  -d "{\"channel\":0,\"start\":\"2026-12-29T04:00:00Z\",\"end\":\"2026-12-29T04:05:00Z\",\"stream_type\":\"main\",\"auto_analyze\":true,\"frame_fps\":1,\"input_size\":640}"
+
+# 活动扫描可选 source=auto（默认，大华直连就绪且通道有映射时优先）/mibeenvr/dahua
+curl.exe -X POST http://127.0.0.1:8000/api/activity/scans ^
+  -H "Content-Type: application/json" ^
+  -d "{\"channel_id\":\"34020000001310000001\",\"start\":\"2026-12-29T04:00:00Z\",\"end\":\"2026-12-29T04:30:00Z\",\"source\":\"auto\"}"
+```
+
+直连流程与实现（`app/dahua_netsdk.py` 按官方 C# Demo 的接口/结构体用 ctypes 调用 `dhnetsdk.dll`）：
+
+- **登录**：`CLIENT_InitEx` → `CLIENT_LoginEx2`（TCP，连接超时由 `DAHUA_NVR_TIMEOUT_SEC` 设置）→ `CLIENT_Logout`；错误码通过 `CLIENT_GetLastError` 映射中文（如 `0x8000006B` 连接超时、`0x80000018` 未找到录像、`0x80000075` 用户名或密码错误），不输出凭据。
+- **录像查询**：`CLIENT_SetDeviceMode(RECORD_STREAM_TYPE)` 选择主/辅码流 → `CLIENT_QueryRecordFile`（返回文件名/通道/起止时间/大小/帧数等）。
+- **快速下载**：`CLIENT_DownloadByTimeEx` 按时间直接读取 NVR 储存的录像，写出 `.dav`；回调 `fTimeDownLoadPosCallBack`（结束 `0xFFFFFFFF`/失败 `0xFFFFFFFE`）与 `CLIENT_GetDownloadPos` 更新进度/超时/大小上限；结束时 `CLIENT_StopDownload`。下载统计写入任务结果：`download.elapsed_sec`、`download.size_bytes`、`download.speed_bps`、`download.speed_ratio = 录像时长 / 墙钟耗时`。
+- **无损转封装**：ffmpeg 9.x 的 `dhav` 解复用器读取 `.dav`（若实际是裸 H.264/H.265 流自动回退 `-f h264`/`-f hevc`），执行 `-map 0:v:0 -c:v copy -an -movflags +faststart` 生成 MP4（不重编码、不转码；`remux_dav_to_mp4`），再经既有 `VideoImporter` 登记为 `source=dahua_netsdk` 并进入同一 YOLO 人形检测流水线；分析成功后源视频按既有策略清理。
+- **活动扫描直连**：`ActivityService._execute_scan_dahua` 每块直接 `query_records → download_by_time → remux → 1 fps 抽帧/检测/合并`，不占 VPS 单路端口。默认 `source=auto` 仅在**大华直连已就绪且通道可映射**时启用，否则回退原有 MiBeeNvr 流程；可通过 `DAHUA_NVR_CHANNEL_MAP` 或显式 `source=dahua` / `mibeenvr` 控制。直连扫描成功分块同样计入覆盖缓存，再次扫描同范围复用不重复下载。
+- **为什么不依赖乐橙云**：全部调用本机/局域网内 `dhnetsdk.dll` 与本地 ffmpeg，不访问公网云平台；凭据只从 `.env` 读取，响应/日志/任务结果不包含密码。
+
+> 大华 NVR 的 `CLIENT_DownloadByTimeEx` 是否达到超实时速度取决于录像机型号/固件/硬盘与网络；代码按 LAN 直连设计并记录实际 `speed_ratio`。当前环境未在局域网发现可达的大华 NVR，且没有真实 NVR 凭据，因此**真实 LAN NVR 直连尚未实机联调**；已验证真实官方 DLL 加载/登录失败路径、真实官方示例 DAV 样本 `dav → mp4` 转封装与真实 YOLO 分析，以及完整 mock/接口/活动扫描/浏览器回归。不要把本机的模拟速度当作实机速度。
+
 ### 5.5 手动兜底（API 不可用/隧道断开/录制或 NVR 回放失败时）
 
 1. 先停止可能仍在进行的取流：在 MiBeeNvr 管理界面或 API 中发送该通道 BYE，并确认该摄像头 `recording_enabled` 为 `false`（避免残留拉流/VPS 开销）；NVR 历史录像任务超时/失败时后端会自动调用 `DELETE /api/gb28181/channels/{id}/playback|download` 停止拉取。
@@ -446,13 +520,17 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
 | GET | `/api/gb28181/channels` | 设备/通道列表（过滤设备伪通道） |
 | POST | `/api/gb28181/channels/{id}/invite` | 手动单路 INVITE |
 | POST | `/api/gb28181/channels/{id}/bye` | 手动 BYE |
+| GET | `/api/dahua/status` | 大华局域网直连状态（`configured/ready/sdk_available/missing/host/port/sdk_dir/timeout/limits/channel_map`；不含密码） |
+| GET | `/api/dahua/channels` | 经 `dhnetsdk.dll` 登录 NVR 读取通道数/通道列表（503 未配置/缺 SDK，502 上游错误） |
+| GET | `/api/dahua/records` | `channel`（0 起始）或 `channel_id`（映射）+ `start`/`end`/`stream_type`，`CLIENT_QueryRecordFile` 查询录像文件 |
+| POST | `/api/dahua/download` | 直连下载 `.dav` → 无损转封装 MP4 → 登记 `source=dahua_netsdk` → 可选人形分析（202 后台任务 `dahua_download`） |
 | GET | `/api/gb28181/channels/{id}/recordings` | 该通道录制列表 |
 | GET | `/api/gb28181/channels/{id}/records?start=&end=` | 查询 NVR 设备侧已保存录像索引（`start/end` 为带时区 RFC3339，最多 7 天） |
 | POST | `/api/gb28181/channels/{id}/records/fetch` | 拉取 NVR 历史录像→导入→可选分析（202 后台任务 `gb28181_history`；`mode=playback\|download`，单次拉取时长自动截断） |
 | POST | `/api/gb28181/channels/{id}/capture` | 单路录制→BYE→下载→导入→分析（202 后台任务） |
 | POST | `/api/gb28181/channels/{id}/recordings/{recording_id}/import` | 下载已有录制片段→导入→可选分析（202 后台任务） |
 | GET | `/api/activity/config` | 活动索引/播放/下载限制（1fps、30s 合并、24h 扫描、10min 播放/下载、大小/TTL、`transcode:false`、流量说明） |
-| POST | `/api/activity/scans` | 创建人形活动扫描任务（202 `activity_scan`；`{channel_id,start,end}`；单次 ≤24h；已有扫描任务 409） |
+| POST | `/api/activity/scans` | 创建人形活动扫描任务（202 `activity_scan`；`{channel_id,start,end,source?,dahua_channel?}`；`source=auto|mibeenvr|dahua`；单次 ≤24h；已有扫描任务 409） |
 | GET | `/api/activity/scans`、`/api/activity/scans/{task_id}` | 扫描任务列表 / 状态、进度、分块状态与覆盖范围 |
 | POST | `/api/activity/scans/{task_id}/cancel` | 取消扫描任务（当前分块拉取停止/清理，已完成分块保留） |
 | GET | `/api/activity/segments` | 查询活动时间段（`channel_id` + `start/end` 或 `date` 或 `start_date/end_date` + `tz_offset`；返回 segments + coverage） |
@@ -461,7 +539,7 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
 | POST | `/api/gb28181/channels/{id}/download` | 任意时间段下载任务（202 `nvr_download`；≤10 分钟、大小上限；超时长 400；原样 MP4 不转码） |
 | GET | `/api/gb28181/downloads/{id}/file`；DELETE `/api/gb28181/downloads/{id}` | 下载原始文件（attachment、支持 Range；完整下载完成后自动清理临时文件）/ 主动清理 |
 
-错误约定：参数/路径/导入问题 400；未配置 MiBeeNvr 503；MiBeeNvr 上游/网络/鉴权错误 502；资源不存在 404；已有扫描任务 409；上传超限 413；后台任务失败写入任务 `status=failed` 与 `error`，不阻塞 HTTP 请求。NVR 历史录像查询无结果返回 200 + `count=0`；拉取失败（0 帧/BYE/超时/未落盘/下载失败）写入任务 `error`（中文可读，含手动兜底提示，凭据已脱敏）。活动索引/播放/下载的完整请求/响应字段见 `docs/API_NVR_ACTIVITY_PLAYBACK.md`。
+错误约定：参数/路径/导入问题 400；未配置 MiBeeNvr / 大华 NVR 凭据或缺少 NetSDK 503；MiBeeNvr / 大华 NetSDK 上游/网络/鉴权错误 502；资源不存在 404；已有扫描任务 409；上传超限 413；后台任务失败写入任务 `status=failed` 与 `error`，不阻塞 HTTP 请求。NVR 历史录像查询无结果返回 200 + `count=0`；拉取失败（0 帧/BYE/超时/未落盘/下载失败）写入任务 `error`（中文可读，含手动兜底提示，凭据已脱敏）。活动索引/播放/下载的完整请求/响应字段见 `docs/API_NVR_ACTIVITY_PLAYBACK.md`。大华直连详情见 5.4.1 与 `docs/ARCHITECTURE.md`。
 
 ### 5.7 存储策略与保留/删除边界
 
@@ -722,6 +800,18 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 
 ---
 
+### 6.10 大华 NetSDK 局域网直连（v2.1，2026-12-29）
+
+- **官方 SDK 获取与安装**：大华官网 `https://support.dahuatech.com/sdkindex/sdkExploit` 的设备网络SDK列表显示最新 `设备网络SDK_C_Win64_IS_V3.061.0000002.0.R.261113`（2026-11-27）；官网下载需大华账号登录/扫码。本次使用官方发布包 `General_NetSDK_Eng_CSharp_Win64_IS_V3.058.0000004.0.R.2410211.zip`（64,961,553 字节，SHA-256 `4337b7b30db865afe33684464f65ce91271a3b2e6b699cb2fe5afdcd388279e3`），官方示例 `Demos/PlayBackAndDownloadDemo/NetSDKCS/NetSDK.cs`、`PlayBackAndDownloadDemo.cs`、`NetSDKStruct.cs` 即本次实现依据；SDK 二进制仅安装到 `.cache/dahua_sdk/sdk/libs`，不提交 Git。
+- **代码实现**：`app/dahua_netsdk.py`（ctypes 调用 `dhnetsdk.dll`：`CLIENT_InitEx` / `CLIENT_LoginEx2` / `CLIENT_SetDeviceMode` / `CLIENT_QueryRecordFile` / `CLIENT_DownloadByTimeEx` / `CLIENT_GetDownloadPos` / `CLIENT_StopDownload` / `CLIENT_Logout`，结构体大小实测 24 / 196 / 100 字节与官方 C# 一致）；`app/media.py` 新增 `remux_dav_to_mp4`；`app/pipeline.py` 新增 `dahua_download` 后台任务；`app/activity.py` 新增直连扫描分支；`app/main.py` 新增 `/api/dahua/*`；页面新增「大华直连」标签和活动扫描数据源选择。
+- **本机真实验证**：
+  - 真实官方 `dhnetsdk.dll` 可正常加载（`DahuaSdkLibrary` 初始化成功）；对 `127.0.0.1:1` 登录快速失败并返回可读中文错误码（无崩溃、无密码泄露）。
+  - 官方示例包附带的真实 DAV 样本 `sample.dav`（69,079 字节，4 秒 640×480 H.264/A-law）：`ffmpeg -i` 识别为 `dhav` 解复用；`remux_dav_to_mp4` 无损转封装 MP4 耗时 **0.091 秒**（输出 31,224 字节、4.0 秒、640×480、无音频）；再经真实 YOLO11n 模型（CPU）分析：**4 帧、4 帧全部处理成功、平均推理 39.54 ms/帧、总耗时 344.1 ms、检出 0 人形**（该样本画面无人物，非检测失败）。用同一 DAV 样本模拟直连任务可走通 `dahua_download → remux → 登记 source=dahua_netsdk → 结果查询`。
+  - 官方 SDK 局域网设备广播搜索在本机 LAN 未发现大华 NVR（`CLIENT_StartSearchDevices` 0 设备）；本机无真实大华 NVR 的 IP/账号/密码，**真实 NVR 的 `CLIENT_QueryRecordFile` / `CLIENT_DownloadByTimeEx` 与真实下载速度尚未实机联调**（见第 7 节）；不要把测试替身或本地复制样本的耗时当作真实 LAN 速度。
+- **自动化测试**：`pytest -q` → **114 passed, 3 skipped**（约 70 秒；2 个 skipped 为 Windows 当前权限无法创建符号链接，1 个为需设置环境变量的真实浏览器活动回归包装；`tests/test_frontend_browser.py` 的 headless Chrome smoke 在重启后的 8000 新代码上通过，9 模块、0 console/page/资源错误）。新增 `tests/test_dahua_netsdk.py`（6 项）、`tests/test_dahua_api.py`（5 项）、`tests/test_dahua_activity.py`（2 项），覆盖官方结构体/时间换算/通道映射/错误码/真实 DLL 加载/fake SDK 查询与下载回调/停止清理/大小上限/接口 503-502-400/直连下载与分析/活动扫描 auto 直连与缓存复用/未配置与无映射。
+- **Web/API**：`/api/health`、`/api/config`、`/api/dahua/status` 均返回大华直连状态且不含凭据；未配置时「大华直连」页面显示红色“未配置大华 NVR 直连：DAHUA_NVR_HOST / DAHUA_NVR_USERNAME / DAHUA_NVR_PASSWORD…”；已实测在 8010 隔离服务打开该标签无 console/page 错误；重启 8000 常驻服务后 `/api/health` 为 `2.1.0 / ok`、`dahua.configured=false`、`sdk_available=true`，浏览器 smoke 通过。
+- **活动扫描流程改动**：`POST /api/activity/scans` 支持 `source=auto|mibeenvr|dahua` 与 `dahua_channel`；`auto` 在提供大华凭据、SDK 就绪且 `DAHUA_NVR_CHANNEL_MAP` 可解析通道时优先直连；否则保持原 MiBeeNvr 流程。直连模式按块 `query → download → remux → 1fps 检测`，不经过 VPS 生成/删除录像与 SSH 复核。
+
 ## 7. 已知限制与风险
 
 1. **SSH 隧道依赖**：VPS 上 MiBeeNvr API 只监听回环 `127.0.0.1:19090`。应用启动时默认自动建立/复用本机 SSH 隧道并在断线后重连（见 8.1）；若禁用自动隧道或本机 SSH 不可用，上游请求会失败（502/WinError 10061），请按 8.1 自检或手工兜底。不要为图省事把 VPS API 暴露到公网或修改监听/端口配置。
@@ -738,7 +828,10 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 12. **VPS 文件复核依赖 SSH**：删除录像后需通过本机现有 SSH 访问（与隧道相同 host/user/ssh）复核/兜底删除 VPS 录像文件；SSH 不可用时删除校验会失败并记录在任务 `errors`（`stage=vps_delete`），不会静默成功。仅允许操作 `MIBEENVR_REMOTE_STORAGE_DIR` 下的录像扩展名文件。活动扫描单块多片段已合并为一次批量 SSH 复核（残留时批量兜底删除并复核），仍逐片段立即调用 MiBeeNvr API 删除并复核 404。
 13. **多片段拼接采样损耗**：300s 单块 10 个约 30s 片段 `ffmpeg -c copy` 拼接后 1fps 抽帧实测 296/300（约 1.3%，60s 2 片段为 60/60），解码总帧数与取流帧数一致（4501）；不影响活动段/覆盖结论，后续可评估逐片段抽帧再合并以消除边界丢样。
 14. **并行回放未开放**：单通道/多通道并行需扩 VPS `port_range`、安全组端口和本机并发调度（未实施，评估见 6.8）；`download` 模式与 `playback` 实测同速（约实时），不要期待 download 加速。
-15. **活动扫描流水线边界**：item 65 C 只重叠“下一块单路 fetch”与“上一块下载/删除/SSH复核/拼接/抽帧/检测/写库”，任何时刻仍只有 1 个 fetch、1 个后台 worker，不并行多通道，也不改变单路约 1× 实时取流下限（1h 预计约 65 分钟，见 6.9）；后台 worker 不持 `operation_lock`，用户播放/下载可与 worker 的 HTTP 下载/检测共存但与 fetch 互斥排队。最多 2 个已 fetch 未完成后处理的分块；进程在 fetch/下载/后处理中被强杀时，运行中分块恢复为 `failed`（不覆盖）、临时文件由 TTL 清理，但 VPS 上本次未及删除的临时录像需人工在 MiBeeNvr 清理（正常取消/失败/超时路径会自动 DELETE + SSH 复核清理）。
+15. **活动扫描流水线边界**：item 65 C 只重叠“下一块单路 fetch”与“上一块下载/删除/SSH复核/拼接/抽帧/检测/写库”，任何时刻仍只有 1 个 fetch、1 个后台 worker，不并行多通道，也不改变单路约 1× 实时取流下限（1h 预计约 65 分钟，见 6.9）；后台 worker 不持 `operation_lock`，用户播放/下载可与 worker 的 HTTP 下载/检测共存但与 fetch 互斥排队。最多 2 个已 fetch 未完成后处理的分块；进程在 fetch/下载/后处理中被强杀时，运行中分块恢复为 `failed`（不覆盖）、临时文件由 TTL 清理，但 VPS 上本次未及删除的临时录像需人工在 MiBeeNvr 清理（正常取消/失败/超时路径会自动 DELETE + SSH …
+16. **大华直连的平台/设备依赖**：仅支持 Windows x64（`dhnetsdk.dll`）；需官方 `General_NetSDK_*_Win64` 包（官网下载需大华账号登录/扫码；本仓库不提交 SDK 二进制）与真实 NVR 管理员凭据；NVR 需在局域网可达且开放 SDK 端口（默认 37777）。本机无真实 LAN NVR 与凭据，**未做真实 NVR 查询/下载速度实机联调**；不同 NVR 型号/固件对 `CLIENT_DownloadByTimeEx` 是否超实时、输出 DAV 格式与码流选择存在差异。未验证/不支持的场景（非 Windows、仅公网且无 WAN SDK 映射）应继续使用原有 VPS GB28181 流程或导出文件后本地导入。
+17. **大华直连功能边界**：目前离线/局域网直连仅覆盖录像查询、按时间下载 `.dav` → 无损转 MP4 → 导入/分析，以及活动索引扫描（`source=dahua/auto`）；直连视频没有单独的浏览器原始文件播放台账（活动回放/任意时间段下载仍使用 MiBeeNvr 路径或其临时文件服务）。DAV→MP4 依赖 ffmpeg 的 `dhav` 解复用与 `-c:v copy`；若设备输出加密/私有编码或异常 DAV，会返回可读转封装错误，可改用官方客户端导出后本地导入。H.265 的浏览器兼容性仍与第 9 条相同。
+18. **大华直连配置边界**：`DAHUA_NVR_TZ_OFFSET` 默认 `+08:00`，若设备时区不同需按设备实际时间配置，否则查询/下载时间会偏移；直连下载受 `DAHUA_DOWNLOAD_MAX_SEC`（默认 1800 秒）与 `DAHUA_DOWNLOAD_MAX_MB`（默认 1024 MB）限制；活动扫描 `auto` 只有配置 `DAHUA_NVR_CHANNEL_MAP`（或显式 `dahua_channel`）时才会直连，否则回退国标；直连与 VPS 下载互不共用操作锁，但各自串行（`dahua_lock` / `operation_lock`）。
 
 ---
 
@@ -768,7 +861,13 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 | 下载提示“超过大小上限（X MB）” | 缩短时间段或调整 `DOWNLOAD_MAX_MB`（1–2048）后重启服务；已拉取的 VPS 本次录像会被清理 |
 | 下载/播放任务提示“所选时间段内 NVR 没有已保存录像” | 先用 `GET /api/gb28181/channels/{id}/records?start=&end=` 核对通道与可用录像范围（RFC3339 带时区） |
 | 下载任务失败“删除 MiBeeNvr 服务端录像 … 失败” | 任务不会静默成功：检查 SSH（复核文件）与 MiBeeNvr 删除接口；确认 VPS 无本次残留 mp4、摄像头 `recording_enabled=false` 后重试 |
-| 活动扫描/播放/下载全程未调用乐橙云 | 设计约束：所有视频流量只走 VPS MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090）；若怀疑有旧进程/旧日志，确认服务重启加载当前代码并检查 `app/` 无乐橙接口调用 |
+| 活动扫描/播放/下载全程未调用乐橙云 | 设计约束：局域网 NVR 优先大华 NetSDK 直连，其余走 VPS MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090）；若怀疑有旧进程/旧日志，确认服务重启加载当前代码并检查 `app/` 无乐橙接口调用 |
+| 大华直连页面提示“未配置大华 NVR 直连” | 在 `.env` 设置 `DAHUA_NVR_HOST`、`DAHUA_NVR_USERNAME`、`DAHUA_NVR_PASSWORD`（端口 `DAHUA_NVR_PORT` 默认 37777）后重启；确认 `GET /api/dahua/status` 显示 `missing` 为空；环境变量/`.env` 优先级与 `MIBEENVR_*` 相同 |
+| 大华直连提示“已配置凭据但未找到大华 NetSDK” | 按 5.4.1 从大华官网下载 Win64 SDK 包并执行 `scripts/install_dahua_sdk.py --zip <官方zip>`；确认 `DAHUA_NETSDK_DIR`（默认 `.cache/dahua_sdk/sdk/libs`）存在 `dhnetsdk.dll`、`Infra.dll`、`dhconfigsdk.dll` 等完整 `libs`；`/api/dahua/status` 的 `sdk_available` 应为 true |
+| 大华直连 `/api/dahua/channels` 返回 502 或连接超时/密码错误 | 检查 NVR 局域网连通性、端口 37777（`Test-NetConnection <NVR_IP> -Port 37777`）、账号密码与锁定状态；错误已映射中文错误码且不显示密码。确认 NVR 已启用 SDK/网络访问权限 |
+| 大华直连查询无录像 / 下载失败 | 确认通道号是 NVR SDK 的 0 起始通道（可能不是 GB28181 末尾编号）与录像时间范围；`DAHUA_NVR_CHANNEL_MAP` 仅映射既有 GB 通道 ID；检查 `stream_type=main/sub` 与 NVR 实际录像码流；任务错误中的错误码（如 `0x80000018` 未找到录像）与转封装 stderr 摘要可定位 |
+| 大华直连活动扫描没有走直连（仍走国标） | `source=auto` 只有凭据+SDK 就绪且 `DAHUA_NVR_CHANNEL_MAP` 能解析所选 `channel_id` 时才启用直连；配置映射（例如 `34020000001310000001=0`）并重启，或提交时显式 `source=dahua` + 映射/dahua_channel；`/api/dahua/status.ready` 应为 true |
+| 大华 DAV 转封装失败 | 确认 ffmpeg 来自 `imageio-ffmpeg`（支持 `dhav` 解复用）或系统 ffmpeg 9.x；查看任务错误的 ffmpeg stderr 摘要；文件损坏/加密录像请改用官方客户端导出 MP4 后通过「导入检测」本地导入 |
 | 页面看起来还是旧样式 | 浏览器强制刷新；静态资源已带 mtime 版本号并返回 `Cache-Control: no-cache` |
 | 页面删除/重命名报 `Failed to fetch` 或“无法连接本地服务” | 先看 `.\start.cmd -Status`；服务未监听则执行 `.\start.cmd` 恢复常驻，查看 `logs/daemon.log`、`logs/server.err.log`、`logs/server.out.log`；不要依赖前台终端运行 |
 | 删除视频返回 409 | 两种语义：①消息含“进行中任务/分析中”——等待任务结束；②消息含“文件正在被其它程序占用/未修改任何数据”——关闭正在播放/打开该视频或占用缩略图的程序后重试；重试前数据完整未变 |

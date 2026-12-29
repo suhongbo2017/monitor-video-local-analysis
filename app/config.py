@@ -109,6 +109,20 @@ class Settings:
     mibeenvr_history_timeout_max_sec: int = 1800
     mibeenvr_history_max_fetch_sec: int = 120
 
+    # 大华局域网 NetSDK 直连（绕过 VPS/SSH 与 GB28181 实时回放，直接从局域网 NVR 读取回放/下载）
+    dahua_nvr_host: str = ""
+    dahua_nvr_port: int = 37777
+    dahua_nvr_username: str = field(default="", repr=False)
+    dahua_nvr_password: str = field(default="", repr=False)
+    dahua_netsdk_dir: Path = PROJECT_ROOT / ".cache" / "dahua_sdk" / "sdk" / "libs"
+    dahua_nvr_timeout_sec: int = 15
+    dahua_download_timeout_sec: int = 600
+    dahua_download_max_sec: int = 1800
+    dahua_download_max_mb: int = 1024
+    dahua_nvr_tz_offset: str = "+08:00"
+    dahua_nvr_stream_type: str = "main"
+    dahua_nvr_channel_map: str = ""
+
     # 人形活动索引扫描（固定 1fps 采样；分块时长；单次扫描最大窗口≤24 小时）
     activity_chunk_sec: int = 300
     activity_scan_max_hours: int = 24
@@ -219,6 +233,33 @@ class Settings:
             raise ConfigError("MIBEENVR_TUNNEL_REMOTE_PORT 必须在 1 到 65535 之间")
         if not self.mibeenvr_tunnel_ssh_binary.strip():
             raise ConfigError("MIBEENVR_TUNNEL_SSH_BINARY 不能为空")
+        host = self.dahua_nvr_host.strip()
+        if host and (
+            not re.fullmatch(r"[A-Za-z0-9._:-]+", host)
+            or "://" in host
+            or "@" in host
+        ):
+            raise ConfigError(
+                "DAHUA_NVR_HOST 只能是 IP 或主机名（不能包含协议、用户名、路径或空白）"
+            )
+        if not (1 <= self.dahua_nvr_port <= 65535):
+            raise ConfigError("DAHUA_NVR_PORT 必须在 1 到 65535 之间")
+        if not (1 <= self.dahua_nvr_timeout_sec <= 300):
+            raise ConfigError("DAHUA_NVR_TIMEOUT_SEC 必须在 1 到 300 之间")
+        if not (1 <= self.dahua_download_timeout_sec <= 3600):
+            raise ConfigError("DAHUA_DOWNLOAD_TIMEOUT_SEC 必须在 1 到 3600 之间")
+        if not (1 <= self.dahua_download_max_sec <= 86400):
+            raise ConfigError("DAHUA_DOWNLOAD_MAX_SEC 必须在 1 到 86400 之间")
+        if not (1 <= self.dahua_download_max_mb <= 10240):
+            raise ConfigError("DAHUA_DOWNLOAD_MAX_MB 必须在 1 到 10240 之间")
+        if not re.fullmatch(r"[+-]\d{2}:\d{2}", self.dahua_nvr_tz_offset):
+            raise ConfigError("DAHUA_NVR_TZ_OFFSET 格式必须为 +08:00 或 -05:00")
+        tz_hours = int(self.dahua_nvr_tz_offset[1:3])
+        tz_minutes = int(self.dahua_nvr_tz_offset[4:6])
+        if tz_hours > 14 or tz_minutes > 59:
+            raise ConfigError("DAHUA_NVR_TZ_OFFSET 超出有效范围（-14:00 ~ +14:00）")
+        if self.dahua_nvr_stream_type not in {"main", "sub"}:
+            raise ConfigError("DAHUA_NVR_STREAM_TYPE 仅支持 main 或 sub")
         remote_dir = self.mibeenvr_remote_storage_dir.strip().rstrip("/") or "/"
         if (
             not remote_dir.startswith("/")
@@ -295,6 +336,28 @@ class Settings:
         if not self.mibeenvr_password:
             missing.append("MIBEENVR_PASSWORD")
         return missing
+
+    @property
+    def dahua_nvr_configured(self) -> bool:
+        return bool(
+            self.dahua_nvr_host
+            and self.dahua_nvr_username
+            and self.dahua_nvr_password
+        )
+
+    def missing_dahua_env(self) -> list[str]:
+        missing: list[str] = []
+        if not self.dahua_nvr_host:
+            missing.append("DAHUA_NVR_HOST")
+        if not self.dahua_nvr_username:
+            missing.append("DAHUA_NVR_USERNAME")
+        if not self.dahua_nvr_password:
+            missing.append("DAHUA_NVR_PASSWORD")
+        return missing
+
+    @property
+    def dahua_download_max_bytes(self) -> int:
+        return int(self.dahua_download_max_mb) * 1024 * 1024
 
     def ensure_dirs(self) -> None:
         for path in (
@@ -453,6 +516,23 @@ class Settings:
             mibeenvr_history_max_fetch_sec=_env_int(
                 merged, "MIBEENVR_HISTORY_MAX_FETCH_SEC", 120
             ),
+            dahua_nvr_host=text_allow_empty("DAHUA_NVR_HOST"),
+            dahua_nvr_port=_env_int(merged, "DAHUA_NVR_PORT", 37777),
+            dahua_nvr_username=text_allow_empty("DAHUA_NVR_USERNAME"),
+            dahua_nvr_password=text_allow_empty("DAHUA_NVR_PASSWORD"),
+            dahua_netsdk_dir=_resolve_path(
+                root,
+                text_allow_empty("DAHUA_NETSDK_DIR") or ".cache/dahua_sdk/sdk/libs",
+            ),
+            dahua_nvr_timeout_sec=_env_int(merged, "DAHUA_NVR_TIMEOUT_SEC", 15),
+            dahua_download_timeout_sec=_env_int(
+                merged, "DAHUA_DOWNLOAD_TIMEOUT_SEC", 600
+            ),
+            dahua_download_max_sec=_env_int(merged, "DAHUA_DOWNLOAD_MAX_SEC", 1800),
+            dahua_download_max_mb=_env_int(merged, "DAHUA_DOWNLOAD_MAX_MB", 1024),
+            dahua_nvr_tz_offset=text("DAHUA_NVR_TZ_OFFSET", "+08:00"),
+            dahua_nvr_stream_type=text("DAHUA_NVR_STREAM_TYPE", "main").lower(),
+            dahua_nvr_channel_map=text_allow_empty("DAHUA_NVR_CHANNEL_MAP"),
             activity_chunk_sec=_env_int(merged, "ACTIVITY_CHUNK_SEC", 300),
             activity_scan_max_hours=_env_int(merged, "ACTIVITY_SCAN_MAX_HOURS", 24),
             playback_max_sec=_env_int(merged, "PLAYBACK_MAX_SEC", 600),

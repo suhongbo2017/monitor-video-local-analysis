@@ -1,18 +1,19 @@
-# 架构说明（监控视频分析 v2：本地视频 + GB28181 国标）
+# 架构说明（监控视频分析 v2.1：本地视频 + GB28181 国标 + 大华 NetSDK 局域网直连）
 
 ## 1. 总览
 
 单进程 FastAPI 应用；HTTP 请求只做校验、短查询与任务提交，耗时任务进入线程池后台执行。
-只保留两条视频来源：
+视频来源与读取通道（2026-12-29 起新增局域网大华 NetSDK 直连）：
 
 1. 本地视频上传 / 受控本地路径导入 + 本地人形检测；
-2. GB28181 国标：VPS 上 MiBeeNvr API 单路取流 → 临时录制 → BYE → 录制列表 → 下载 → 登记视频 → 删除 MiBeeNvr 上该录像并复核（VPS 不保存录像）→ 本地人形检测；
-3. NVR 已保存录像：按通道 + 起止时间查询设备侧 `RecordInfo` → 单路回放/下载拉取 → 等待新录制落盘 → 下载 → 登记视频（`source_ref.origin=nvr_history`）→ 删除 MiBeeNvr 上该录像并复核 → 同一人形检测流水线；设备 0 帧/BYE/超时则停止拉取并返回明确错误与手动兜底。
-4. 本地存储：`data/videos/` 源视频总量硬上限 1GB，超限淘汰最旧已完成分析视频；分析成功后立即删除源视频，保留 DB 结果、缩略图、抽帧与标注图；页面/API 展示占用。
-5. 人形活动索引（按需扫描）：按通道+起止时间分块，单路 fetch 严格串行经 MiBeeNvr 回放拉取 NVR 已保存录像（单端口 30000 同一时刻只允许一路）；固定 1 fps 采样人形检测，相邻检出间隔 ≤30 秒合并为活动段，结果/分块覆盖写 SQLite；分块流水线重叠：当前块 fetch 结束后释放单路锁，后台 worker 下载/立即删除 VPS 录像/批量 SSH 复核/拼接/抽帧/检测/写库与下一块 fetch 并行（不并发两个 fetch）；仅后处理完成后才标记分块 succeeded/覆盖；已完成分块复用缓存、支持增量与断点续扫/取消；单次扫描范围 ≤24 小时。
-6. 活动片段播放：按活动段起止时间经 MiBeeNvr 原样拉取原始 MP4（H.265 不转码）到 `data/playback/`，提供 inline `<video>` 文件（支持 Range）与原始文件下载；浏览器不支持 H.265 时页面提示并引导下载原文件；播完/关闭 DELETE + TTL 清理。
-7. 任意时间段下载：按通道+任意起止时间（单次 ≤10 分钟、默认大小上限 200 MB）原样拉取原始 MP4 到 `data/downloads/` 并提供附件下载；完整下载响应完成后立即清理本地临时文件，失败/取消/闲置由 TTL 清理；所有新拉取产生的 VPS 录像下载后立即删除并复核。
-8. **流量边界**：所有视频流量只走本机 FastAPI 与 VPS `47.116.199.150` 的 MiBeeNvr 国标平台（SSH 隧道 `127.0.0.1:19090`），**不调用乐橙云**；不得修改 VPS 配置/端口/auto-INVITE/安全组。新功能与现有路径共用全局串行操作锁，同一时刻只允许 1 路 NVR 拉流/检测。
+2. **大华 NetSDK 局域网直连（优先快速回放）**：`dhnetsdk.dll`（官方 General NetSDK ABI / C# Demo）→ `CLIENT_InitEx` → `CLIENT_LoginEx2` → `CLIENT_SetDeviceMode(RECORD_STREAM_TYPE)` → `CLIENT_QueryRecordFile` 查询 → `CLIENT_DownloadByTimeEx` 直连下载 `.dav` → `CLIENT_StopDownload` → ffmpeg `dhav` 无损转封装 MP4（`-c:v copy`）→ 登记 `source=dahua_netsdk` → 同一人形检测流水线；不经过 VPS/SSH/GB28181 实时回放；
+3. GB28181 国标（无局域网直连时的回退路径）：VPS 上 MiBeeNvr API 单路取流 → 临时录制 → BYE → 录制列表 → 下载 → 登记视频 → 删除 MiBeeNvr 上该录像并复核（VPS 不保存录像）→ 本地人形检测；
+4. NVR 已保存录像：按通道 + 起止时间查询设备侧 `RecordInfo` → 单路回放/下载拉取 → 等待新录制落盘 → 下载 → 登记视频（`source_ref.origin=nvr_history`）→ 删除 MiBeeNvr 上该录像并复核 → 同一人形检测流水线；设备 0 帧/BYE/超时则停止拉取并返回明确错误与手动兜底。
+5. 本地存储：`data/videos/` 源视频总量硬上限 1GB，超限淘汰最旧已完成分析视频；分析成功后立即删除源视频，保留 DB 结果、缩略图、抽帧与标注图；页面/API 展示占用。
+6. 人形活动索引（按需扫描）：按通道+起止时间分块；`source=dahua` 或 `auto`（凭据+SDK就绪+通道可映射）时走大华直连分支（每块 `query → download → remux → 1fps 检测`，不占 VPS）；否则保持原国标分支：单路 fetch 严格串行经 MiBeeNvr 回放拉取 NVR 已保存录像（单端口 30000 同一时刻只允许一路），分块流水线重叠（当前块 fetch 结束后释放单路锁，后台 worker 下载/删除 VPS/SSH 复核/拼接/抽帧/检测/写库与下一块 fetch 并行）；固定 1 fps 采样，相邻检出间隔 ≤30 秒合并为活动段，结果/分块覆盖写 SQLite；分块复用缓存、增量与断点续扫/取消；单次扫描范围 ≤24 小时。
+7. 活动片段播放：按活动段起止时间经 MiBeeNvr 原样拉取原始 MP4（H.265 不转码）到 `data/playback/`，提供 inline `<video>` 文件（支持 Range）与原始文件下载；浏览器不支持 H.265 时页面提示并引导下载原文件；播完/关闭 DELETE + TTL 清理。
+8. 任意时间段下载：按通道+任意起止时间（单次 ≤10 分钟、默认大小上限 200 MB）原样拉取原始 MP4 到 `data/downloads/` 并提供附件下载；完整下载响应完成后立即清理本地临时文件，失败/取消/闲置由 TTL 清理；所有新拉取产生的 VPS 录像下载后立即删除并复核。
+9. **流量边界**：局域网 NVR 优先经本机 `dhnetsdk.dll` 直连；其余 GB28181 流量只走本机 FastAPI 与 VPS `47.116.199.150` 的 MiBeeNvr 国标平台（SSH 隧道 `127.0.0.1:19090`）；**不调用乐橙云**，不得修改 VPS 配置/端口/auto-INVITE/安全组。GB28181 路径与活动播放/下载共用全局串行操作锁；大华直连使用独立 `dahua_lock` 串行下载，不占用 VPS 单路端口。
 
 ```text
 Browser (no CDN, vanilla JS)
@@ -36,6 +37,11 @@ FastAPI (app/main.py)
   │        ├─ 播放：原样拉取原始 MP4 → data/playback/<id>.mp4（temp_media，不转码）
   │        ├─ 下载：时间段校验/原始 MP4 → data/downloads/<id>.mp4（temp_media，不转码）
   │        └─ 清理：DELETE 回调 + 清理线程 TTL（播放/下载/遗留 tmp 目录）+ 启动清理
+  ├─ 大华局域网直连 ── DahuaNetSdkClient (app/dahua_netsdk.py，ctypes → dhnetsdk.dll)
+  │        ├─ GET /api/dahua/status /channels /records、POST /api/dahua/download（任务 dahua_download）
+  │        ├─ CLIENT_QueryRecordFile → CLIENT_DownloadByTimeEx（.dav，进度/超时/大小上限/取消）→ CLIENT_StopDownload
+  │        ├─ remux_dav_to_mp4（app/media.py：ffmpeg -c:v copy，不转码）→ VideoImporter(source=dahua_netsdk)
+  │        └─ 活动扫描 source=dahua/auto：每块 query → download → remux → 1 fps 抽帧/检测/合并（ActivityService._execute_scan_dahua）
   └─ GB28181 国标 ── MiBeeNvrClient (app/mibeenvr.py，HTTP Basic + httpx)
              ├─ DELETE /api/recordings/{id} + GET 复核（app/remote_files.py SSH 复核/兜底删文件）
              ├─ GET  /api/gb28181/devices、/devices/{id}/channels
@@ -50,9 +56,9 @@ FastAPI (app/main.py)
              登记为 source=gb28181 视频 → 进入同一分析流水线
 ```
 
-- 运行时数据都在 `data/`（SQLite + 视频/帧/标注/缩略图/导入目录），模型在 `.cache/models/`；均不提交 Git。
+- 运行时数据都在 `data/`（SQLite + 视频/帧/标注/缩略图/导入目录），模型在 `.cache/models/`，大华 SDK 解压在 `.cache/dahua_sdk/sdk/`（`libs/` + `Demos/PlayBackAndDownloadDemo/`）；均不提交 Git。
 - 配置只从 `.env` 与进程环境变量读取（`app/config.py`）；不存在硬编码凭据。
-- 所有对外错误信息与任务错误经 `app/redact.py` 脱敏（URL、Bearer、Authorization 头、MiBeeNvr 密码）。
+- 所有对外错误信息与任务错误经 `app/redact.py` 脱敏（URL、Bearer、Authorization 头、MiBeeNvr / 大华 NVR 密码）。
 - 默认不自动 INVITE、不自动拉流；一次只操作单路，录完立即 BYE，并在 `finally` 恢复摄像头 `recording_enabled` 原值（通常 `false`）并校验（安全 live-only）。
 - VPS 不保留录像：下载并登记成功后调用 `DELETE /api/recordings/{id}`，复核记录 404，并通过 SSH 确认 VPS 录像文件不存在（必要/API 不可用时 SSH `rm -f` 兜底再复核）；失败写入任务 `errors[]` 与日志。
 
@@ -60,24 +66,26 @@ FastAPI (app/main.py)
 
 | 模块 | 职责 |
 | --- | --- |
-| `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径与范围校验，`gb28181_configured` / `missing_gb28181_env()`；用户名与密码不参与 `repr` |
+| `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径与范围校验，`gb28181_configured` / `missing_gb28181_env()`、`dahua_nvr_configured` / `missing_dahua_env()`；用户名与密码不参与 `repr` |
+| `app/dahua_netsdk.py` | 大华设备网络 SDK ctypes 封装：官方结构体（NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex）、`DahuaSdkLibrary`（dhnetsdk.dll 加载/CLIENT_InitEx/绑定）、`DahuaNetSdkClient`（登录、通道计数、`CLIENT_QueryRecordFile`、`CLIENT_DownloadByTimeEx` 回调进度/超时/大小/取消、`CLIENT_StopDownload`）、NVR 本地时间与 UTC 转换、通道映射、错误码中文化；凭据只从 settings 读取且不进错误 |
 | `app/mibeenvr.py` | MiBeeNvr HTTP 客户端：Basic Auth、超时/错误映射、响应归一化、ID 校验、录制文件流式下载、删除录像并复核（API/SSH 兜底）、NVR 历史录像索引/回放下载开始/状态/停止；异常不含凭据 |
 | `app/remote_files.py` | 通过本机 SSH（沿用隧道 host/user/ssh 二进制）校验/兜底删除 VPS 录像文件；仅允许 `MIBEENVR_REMOTE_STORAGE_DIR` 下视频扩展名文件 |
 | `app/storage.py` | 本地 `data/videos/` 占用统计、1GB 硬上限淘汰、分析成功后删除源视频（保留结果/缩略图/帧/标注图）；`delete_video_completely` 删除视频归属源文件/缩略图/抽帧/标注图与 DB 记录（路径越界/非归属路径跳过，文件删除失败保持 DB 不变） |
-| `app/main.py` | `create_app()` 工厂、lifespan 启动恢复/存储上限检查/关闭客户端、全部 API 路由（含 `/api/storage`）、响应序列化（`file_available/file_url`）、错误映射、媒体/静态文件 |
-| `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 恢复开关并校验 + 落盘轮询 + 下载导入 + VPS 删除复核 + 分析）、`run_gb_import`（已有录制下载导入 + VPS 删除复核）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + VPS 删除复核 + 分析）；`operation_lock` 全局串行锁；`resolve_gb_channel` / `fetch_nvr_window`（扫描/播放/下载共用单路窗口拉取：回放/下载、等待落盘、原始下载、立即删 VPS 录像并复核、取消/失败清理，不转码） |
-| `app/activity.py` | 人形活动索引（固定 1fps、≤30s 合并、分块覆盖/复用/断点续扫/取消、扫描任务；流水线重叠：单路 fetch 串行 + 单一后处理 worker 与下一块 fetch 并行、信号量限制最多 2 个已 fetch 未完成分块、取消/失败/超时清理队列与临时文件）、活动片段播放（原样 MP4 不转码、Range 文件服务、DELETE 清理）、任意时间段下载（≤10min、时长/大小上限、完整下载后清理）、`temp_media` 生命周期与 TTL 清理线程 |
+| `app/main.py` | `create_app()` 工厂（可注入 `dahua_client`）、lifespan 启动恢复/存储上限检查/关闭客户端、全部 API 路由（含 `/api/storage`、`/api/dahua/*`）、响应序列化（`file_available/file_url`）、错误映射（未配置/缺 SDK 503、上游 502）、媒体/静态文件 |
+| `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 恢复开关并校验 + 落盘轮询 + 下载导入 + VPS 删除复核 + 分析）、`run_gb_import`（已有录制下载导入 + VPS 删除复核）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + VPS 删除复核 + 分析）、`submit_dahua_download` / `run_dahua_download_task` / `_execute_dahua_download`（大华 SDK 直连下载 .dav → remux_dav_to_mp4 → 登记 `source=dahua_netsdk` → 可选分析；独立 `dahua_lock`）、`normalize_dahua_download_options` / `normalize_dahua_query_options`；`operation_lock` 全局串行锁；`resolve_gb_channel` / `fetch_nvr_window`（扫描/播放/下载共用单路窗口拉取：回放/下载、等待落盘、原始下载、立即删 VPS 录像并复核、取消/失败清理，不转码） |
+| `app/activity.py` | 人形活动索引（固定 1fps、≤30s 合并、分块覆盖/复用/断点续扫/取消、扫描任务；`_resolve_scan_source` 解析 auto/mibeenvr/dahua；直连分支 `_execute_scan_dahua` 每块 SDK 查询/下载/remux/检测/合并，不占 VPS 单路；原国标流水线重叠：单路 fetch 串行 + 单一后处理 worker 与下一块 fetch 并行、信号量限制最多 2 个已 fetch 未完成分块、取消/失败/超时清理队列与临时文件）、活动片段播放（原样 MP4 不转码、Range 文件服务、DELETE 清理）、任意时间段下载（≤10min、时长/大小上限、完整下载后清理）、`temp_media` 生命周期与 TTL 清理线程 |
 | `app/db.py` | SQLite schema 与数据访问：videos（含 `file_deleted_at/file_deleted_reason`）、tasks、analyses、frames、detections、activity_segments、activity_scan_chunks、temp_media；WAL + 每操作独立连接；启动恢复中断任务（含扫描分块）；存储淘汰候选查询；`rename_video`（仅 original_name）、`list_active_video_tasks`/`has_running_analysis`（删除 409 策略）、`delete_video_records`（单事务删除视频/分析/帧/检测/任务） |
 | `app/videos.py` | 上传/本地导入副本管理、容量预留与超限淘汰、托管文件登记、元数据与缩略图、失败清理（GB 下载复用登记能力） |
-| `app/media.py` | 定位 ffmpeg（`FFMPEG_BINARY` > `imageio-ffmpeg` > PATH）；`ffmpeg -i` 探测时长/分辨率/旋转；缩略图；按 fps 抽帧；中文错误 |
+| `app/media.py` | 定位 ffmpeg（`FFMPEG_BINARY` > `imageio-ffmpeg` > PATH）；`ffmpeg -i` 探测时长/分辨率/旋转；缩略图；按 fps 抽帧；`remux_dav_to_mp4`（`dhav` 解复用 + 裸流回退，`-c:v copy` 无损封装 MP4）；中文错误 |
 | `app/detector.py` | 模型状态/下载校验、letterbox 预处理、ONNX Runtime CPU 推理、person 解码/NMS、坐标反变换、绘制标注图、检测器缓存 |
 | `app/tasks.py` | 线程池提交、未捕获异常兜底写回任务失败、优雅关闭、错误脱敏 |
 | `app/redact.py` | URL / Bearer / Authorization 头 / 密钥替换与 stderr 尾部提取 |
 | `app/security.py` | 上传文件名净化、扩展名白名单、本地导入根目录约束、`/media` 路径解析与目录穿越/符号链接越界防护 |
 | `app/timeutil.py` | `utc_now()` 统一 UTC ISO 时间 |
-| `app/static/` | 方案 B「现代视频运营中台」单页（无构建链、无外部 CDN）：顶部 8 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / NVR 录像 / 活动回放 / 任务）、全局状态条、视频卡片网格 + 详情抽屉（搜索/筛选/排序/重命名/删除真实接口）、检测结果筛选/分页/帧详情抽屉、活动回放扫描/24h 时间线+按天列表/真实 `<video>` 播放与下载兜底/任意时间段下载确认、任务中心自动轮询；`__ASSET_VERSION__` 缓存破坏 |
+| `app/static/` | 方案 B「现代视频运营中台」单页（无构建链、无外部 CDN）：顶部 9 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / 大华直连 / NVR 录像 / 活动回放 / 任务）、全局状态条、视频卡片网格 + 详情抽屉（搜索/筛选/排序/重命名/删除真实接口）、检测结果筛选/分页/帧详情抽屉、大华直连状态/通道/录像查询与快速下载、活动回放扫描（数据源 auto/mibeenvr/dahua）/24h 时间线+按天列表/真实 `<video>` 播放与下载兜底/任意时间段下载确认、任务中心自动轮询；`__ASSET_VERSION__` 缓存破坏 |
 | `scripts/download_model.py` | 独立下载/校验 YOLO11n ONNX 模型 |
-| `tests/` | pytest：配置、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke |
+| `scripts/install_dahua_sdk.py` | 解压官方 Win64 NetSDK 包（仅 `libs/` 与 `Demos/PlayBackAndDownloadDemo/`）到 `.cache/dahua_sdk/sdk/`，校验 DLL；支持 `--zip`/`--url`/`--force` |
+| `tests/` | pytest：配置、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、大华 NetSDK ctypes 封装（struct 大小/时间/通道映射/fake DLL 查询下载/真实 DLL 加载与登录失败/错误脱敏）、大华直连接口与活动扫描直连、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke |
 
 ## 3. 数据表（SQLite `data/app.db`）
 
@@ -124,9 +132,13 @@ FastAPI (app/main.py)
 | POST | `/api/videos/{video_id}/analyze` | JSON：`frame_fps` / `frame_interval_seconds`（二选一）、`confidence_threshold`、`iou_threshold`、`max_frames`、`input_size`；返回 202 `{task, task_id, status}`；未知视频 404、参数非法 400 |
 | GET | `/api/videos/{video_id}/results` | `analysis_id`（可选，默认最新）、`only_with_person`；返回 `{video, analysis, frames[], counts}`；尚未分析 404 |
 | GET | `/api/videos/{video_id}/export` | `format=json|csv`、`analysis_id`、`only_with_person`；附件下载 |
-| GET | `/api/tasks` | `limit`、`type=analysis|gb28181_capture|gb28181_import|gb28181_history` |
+| GET | `/api/tasks` | `limit`、`type=analysis|gb28181_capture|gb28181_import|gb28181_history|dahua_download|activity_scan|activity_playback|nvr_download` |
 | GET | `/api/tasks/{task_id}` | 任务状态/进度/消息/结果/错误 |
 | GET | `/api/gb28181/status` | 恒 200：`{configured, base_url, default_record_seconds, max_record_seconds, recording_wait_sec, timeout_sec, history_timeout_sec, history_timeout_margin_sec, history_timeout_max_sec, history_max_fetch_sec, missing[], message}`；**绝不返回用户名/密码** |
+| GET | `/api/dahua/status` | 恒 200：`{configured, ready, missing[], sdk_available, sdk_dir, host, port, timeout_sec, download_timeout_sec, download_max_sec, download_max_mb, tz_offset, stream_type, channel_map, sdk_reference, message}`；**绝不返回用户名/密码** |
+| GET | `/api/dahua/channels` | 登录大华 NVR 读取通道数/通道列表（映射 GB 通道 ID）；未配置/缺 DLL 503、登录/网络错误 502 |
+| GET | `/api/dahua/records` | `channel`（0–1023）或 `channel_id`（需映射）+ `start`/`end`（RFC3339 或 NVR 本地时间）+ `stream_type=main|sub`；`CLIENT_QueryRecordFile` 返回 `{channel, channel_id, start, end, stream_type, count, records[], elapsed_ms}` |
+| POST | `/api/dahua/download` | JSON `{channel?|channel_id?, start, end, stream_type?, auto_analyze?, ...分析选项}`；返回 202 `dahua_download` 任务；后台 `CLIENT_DownloadByTimeEx` → `.dav` → `remux_dav_to_mp4` → 登记 `source=dahua_netsdk` → 可选分析 |
 | GET | `/api/gb28181/channels` | 读取 MiBeeNvr 设备与通道：`{configured, devices[], channels[], count}`；未配置 503、上游错误 502 |
 | POST | `/api/gb28181/channels/{channel_id}/invite` | 手动单路 INVITE：`{status, device_id, channel_id}`；上游错误 502 |
 | POST | `/api/gb28181/channels/{channel_id}/bye` | 手动 BYE：`{status, channel_id}`；上游错误 502 |
@@ -137,7 +149,7 @@ FastAPI (app/main.py)
 | POST | `/api/gb28181/channels/{channel_id}/recordings/{recording_id}/import` | JSON `{auto_analyze=true, ...分析选项}`；返回 202 任务 `gb28181_import`；下载已有录制片段并导入/分析 |
 | GET | `/media/{rel_path}` | 受控媒体文件服务（安全解析，见第 4 节） |
 | GET | `/api/activity/config` | 活动索引/播放/下载限制与流量说明（不调用乐橙云；`transcode:false`） |
-| POST | `/api/activity/scans` | 创建 `activity_scan` 任务（`{channel_id,start,end}`；≤24h；已有活动扫描 409） |
+| POST | `/api/activity/scans` | 创建 `activity_scan` 任务（`{channel_id,start,end,source?=auto|mibeenvr|dahua,dahua_channel?}`；≤24h；已有活动扫描 409） |
 | GET | `/api/activity/scans`、`/api/activity/scans/{task_id}` | 扫描任务列表 / 状态、进度、分块与覆盖范围 |
 | POST | `/api/activity/scans/{task_id}/cancel` | 取消扫描（安全停止当前拉取/清理，已完成分块保留） |
 | GET | `/api/activity/segments` | 查询活动时间段（`start/end` 或 `date` 或 `start_date/end_date` + `tz_offset`；返回 `segments/coverage`） |
@@ -147,7 +159,7 @@ FastAPI (app/main.py)
 | GET/DELETE | `/api/gb28181/downloads/{id}/file`、`/api/gb28181/downloads/{id}` | 附件下载（Range；完整下载后自动删本地临时文件）/主动清理 |
 | GET | `/api/tasks?type=` | 新增 `activity_scan`/`activity_playback`/`nvr_download` |
 
-通用错误约定：参数/路径/导入问题 400；未配置 MiBeeNvr 503；MiBeeNvr 上游/网络/鉴权错误 502；资源不存在 404；上传超限 413；任务执行失败记录在任务 `status=failed` 与 `error`，不阻塞 HTTP 请求。
+通用错误约定：参数/路径/导入问题 400；未配置 MiBeeNvr / 大华凭据或缺少 NetSDK 503；MiBeeNvr / 大华 NetSDK 上游/网络/鉴权错误 502；资源不存在 404；上传超限 413；任务执行失败记录在任务 `status=failed` 与 `error`，不阻塞 HTTP 请求。
 
 ## 6. GB28181 单路录制流程（`gb28181_capture`）
 
@@ -197,3 +209,40 @@ FastAPI (app/main.py)
 - 清理：播放结束/关闭 → `DELETE /api/activity/play/{id}`；下载完整 GET 完成 → BackgroundTask 立即删除本地临时文件（`delete_reason=download_completed`）；Range/取消/失败/闲置 → `DELETE` 或 TTL 清理线程（`CLEANUP_INTERVAL_SEC` 周期，`PLAYBACK_TTL_SEC`/`DOWNLOAD_TTL_SEC` 到期）与服务启动清理；遗留 `data/tmp/{activity_,play_,down_,nvr_}*` 由清理函数按 TTL/1 小时清理。
 - VPS 不留存：扫描/播放/下载每次拉取产生的录制片段在本地下载成功后立即调用 `delete_recording`（DELETE + 404 复核 + SSH 文件不存在确认）；活动扫描单块多片段的 SSH 文件复核合并为一次批量调用（`verify_remote_files_deleted`）；超限/下载失败/取消/超时也会清理本次已发现与未下载的 VPS 录像；删除失败任务失败并清理本地临时文件（不静默成功）。
 - 流量与串行：新任务与现有 GB 任务共用 `pipeline.operation_lock`。活动扫描流水线中 `operation_lock` 只覆盖单路 fetch 阶段（`fetch_nvr_window_records`），单端口同一时刻仍只允许 1 路 fetch；fetch 结束并登记新录制归属后释放锁，由单一后台 worker 执行 HTTP 下载/立即 API 删除/批量 SSH 复核/拼接/抽帧/检测/写库，与下一块 fetch 重叠。worker 不并发执行两个 fetch、不并行多通道；最多 2 个已 fetch 未完成后处理的分块（`Semaphore(2)`）以限制 VPS 未删除录像、本地临时空间（`data/tmp/activity_*`，每块结束即删）与 ffmpeg/检测资源。仅抽帧/检测/片段合并完成后才写 `activity_scan_chunks.status=succeeded` 计入覆盖；用户播放/下载仍经 `operation_lock` 排队，与后台 worker 的 HTTP 下载/检测可共存。不调用乐橙云。
+
+## 9. 大华 NetSDK 局域网直连（v2.1）
+
+### 9.1 设计目标与数据流
+
+- 录像机位于局域网且能从本机访问 SDK 端口（默认 37777）时，绕过 `GB28181 实时推送（约 1×）→ VPS MiBeeNvr → SSH 隧道`，直接由官方 `dhnetsdk.dll` 读取 NVR 录像文件；避免 VPS 单端口并发限制与隧道带宽瓶颈。
+- 官方 SDK 版本参考：`General_NetSDK_Eng_CSharp_Win64_IS_V3.058.0000004.0.R.2410211`，示例源码 `Demos/PlayBackAndDownloadDemo`（`NetSDK.cs` / `PlayBackAndDownLoadDemo.cs` / `NetSDKStruct.cs`）；本仓库 `app/dahua_netsdk.py` 按相同结构体与函数签名用 ctypes 调用，二进制不提交 Git，由 `scripts/install_dahua_sdk.py` 安装到 `.cache/dahua_sdk/sdk/libs`。
+- 查询/下载流程：
+  1. `CLIENT_InitEx` → `CLIENT_LoginEx2`（TCP，连接超时由 `SetConnectTime(timeout, 1)` 控制）。
+  2. `CLIENT_SetDeviceMode(login, EM_USEDEV_MODE.RECORD_STREAM_TYPE=6, &stream)`（`main=1`/`sub=2`）。
+  3. `CLIENT_QueryRecordFile(login, channel, EM_QUERY_RECORD_TYPE.ALL=0, &start, &end, NULL, buf, 2000*196, &count, waittime, 0)`；`NET_RECORDFILE_INFO` 196 字节、`NET_TIME` 24 字节、`NET_DEVICEINFO_Ex` 100 字节。
+  4. `CLIENT_DownloadByTimeEx(login, channel, 0, &start, &end, dst.dav, fTimeDownLoadPosCallBack, user, NULL, NULL, NULL)`；回调 `dwDownLoadSize == 0xFFFFFFFF` 结束、`0xFFFFFFFE` 失败；`CLIENT_GetDownloadPos` 轮询进度；`CLIENT_StopDownload(handle)` 停止；取消/超时/超大小上限时停止并删除残留 `.dav`。
+  5. `remux_dav_to_mp4`：ffmpeg 9.x `dhav` 解复用器 + `-map 0:v:0 -c:v copy -an -movflags +faststart` 无损转封装为 MP4（不转码；若下载内容为裸 H.264/H.265 流自动回退 `-f h264`/`-f hevc`）。
+  6. `VideoImporter.register_existing_in_place` 登记 `source=dahua_netsdk`，`source_ref` 记录通道/时间段/码流/DAV 字节数/下载耗时/`download_speed_ratio`/转封装耗时/SDK 参考版本（不存密码、不存临时 URL）；可选 `_execute_analysis` 走既有 YOLO 人形检测并在成功后删除源视频。
+- 活动扫描直连：`ActivityService._resolve_scan_source` 解析 `source=auto|mibeenvr|dahua`；`auto` 仅在大华直连 `configured && sdk_available && 通道可映射` 时选择直连，否则回退原 MiBeeNvr 流程。`_execute_scan_dahua` 复用分块覆盖/复用计划，每块 `query_records → download_by_time → remux_dav_to_mp4 → _segment_from_detections`，结果写 `activity_scan_chunks/activity_segments`，`result.source=dahua_netsdk`；不再调用 `cleanup_nvr_recordings`/VPS 删除。
+- 错误与安全：HTTP 未配置 / 缺 SDK 返回 503 中文可读消息；登录/查询/下载错误 502（错误码映射中文，如 `0x8000006B` 连接超时、`0x80000018` 未找到录像）；参数/映射/时间范围 400。状态与错误永不返回 `DAHUA_NVR_PASSWORD`、`IMOU` 凭据；`redact_text` 在全局 secrets 中包含大华密码。`status.channel_map` 只含通道 ID 映射，不含凭据。
+
+### 9.2 配置项（摘要）
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `DAHUA_NVR_HOST` / `DAHUA_NVR_PORT` | 空 / `37777` | 局域网 NVR 地址与 SDK 端口 |
+| `DAHUA_NVR_USERNAME` / `DAHUA_NVR_PASSWORD` | 空 | NVR 凭据（仅 `.env`/环境变量；`repr=False`） |
+| `DAHUA_NETSDK_DIR` | `.cache/dahua_sdk/sdk/libs` | `dhnetsdk.dll` 等官方 libs |
+| `DAHUA_NVR_TIMEOUT_SEC` / `DAHUA_DOWNLOAD_TIMEOUT_SEC` | `15` / `600` | 登录查询超时 / 下载等待超时 |
+| `DAHUA_DOWNLOAD_MAX_SEC` / `DAHUA_DOWNLOAD_MAX_MB` | `1800` / `1024` | 单次直连下载时长 / 大小上限 |
+| `DAHUA_NVR_TZ_OFFSET` | `+08:00` | 设备本地时区（NET_TIME 为本地时间） |
+| `DAHUA_NVR_STREAM_TYPE` | `main` | 默认主/辅码流 |
+| `DAHUA_NVR_CHANNEL_MAP` | 空 | `GB28181通道ID=0起始通道号`，逗号/空白分隔，用于活动扫描 auto 与直连 channel_id |
+
+### 9.3 测试与验证边界
+
+- `tests/test_dahua_netsdk.py`：NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex 大小（24/196/100）、本地/UTC 转换、通道映射与选择、配置校验、状态/缺失配置/缺 SDK、fake SDK 通道/查询/过滤无录像/登录错误/下载回调结束/停止/失败清理/大小上限、真实官方 DLL 加载与登录失败错误脱敏。
+- `tests/test_dahua_api.py`：未配置接口 503、缺 SDK 503、通道/录像查询、参数校验、登录错误 502、无需真实 NVR 的下载→转封装（测试 mock remux）→登记→假检测器分析全链路、`auto_analyze=false`、失败任务/脱敏。
+- `tests/test_dahua_activity.py`：`source=auto` 优先直连、分块结果/缓存复用、无录像分块、未配置 503、无映射 400。
+- 真实验证（本机）：官方 `dhnetsdk.dll` 可加载，端口 1 登录快速失败返回可读错误；官方示例包自带 DAV 样本（69,079 字节，4s 640×480 H.264）经 `remux_dav_to_mp4` 无损转封装（0.091s）、再经真实 YOLO11n 模型分析（4 帧、平均 39.54ms/帧、0 人形）成功；`ffmpeg -i sample.dav` 识别 `dhav`/H.264/A-law。
+- **未实测边界**：本机局域网未发现可达的大华 NVR（官方 SDK 广播搜索无设备），也没有真实 NVR 账号密码，因此 `CLIENT_QueryRecordFile`/`CLIENT_DownloadByTimeEx` 对真实 NVR 的调用与真实下载速度未实机联调；只能通过 fake DLL 回调路径与单独 DAV 转换/分析验证。部署到含局域网 NVR 的环境后按 5.4.1 配置即可实测 `download.speed_ratio`，不得把本地复制样本的模拟速度当作 NVR 实测速度。

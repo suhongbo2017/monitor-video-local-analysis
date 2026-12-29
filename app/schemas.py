@@ -41,6 +41,8 @@ class ActivityScanRequest(BaseModel):
     channel_id: str = ""
     start: str = ""
     end: str = ""
+    source: str = "auto"
+    dahua_channel: int | None = None
 
 
 class ActivityPlayRequest(BaseModel):
@@ -52,6 +54,15 @@ class ActivityPlayRequest(BaseModel):
 class NvrDownloadRequest(BaseModel):
     start: str = ""
     end: str = ""
+
+
+class DahuaDownloadRequest(AnalyzeRequest):
+    channel: int | None = None
+    channel_id: str = ""
+    start: str = ""
+    end: str = ""
+    stream_type: str = "main"
+    auto_analyze: bool = True
 
 
 class VideoRenameRequest(BaseModel):

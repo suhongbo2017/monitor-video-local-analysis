@@ -20,12 +20,13 @@
       <button class="tab" type="button" data-go="library">视频库 <span class="badge" id="navVideoCount">0</span></button>
       <button class="tab" type="button" data-go="results">检测结果</button>
       <button class="tab" type="button" data-go="gb">国标录制</button>
+      <button class="tab" type="button" data-go="dahua">大华直连</button>
       <button class="tab" type="button" data-go="nvr">NVR 录像</button>
       <button class="tab" type="button" data-go="activity">活动回放</button>
       <button class="tab" type="button" data-go="tasks">任务 <span class="dot" id="navTaskDot" style="display:none"></span></button>
     </nav>
     <div class="top-right">
-      <span class="notice" title="仅通过自建 VPS 国标平台取流/下载，不产生乐橙云流量">流量只走 VPS 国标平台，不走乐橙</span>
+      <span class="notice" title="局域网 NVR 走大华 NetSDK 直连；其余走自建 VPS 国标平台；均不调用乐橙云">流量走大华局域网 SDK / VPS 国标平台，不走乐橙</span>
       <span class="notice store" title="分析成功后立即删除本地源视频；本地视频总量上限 1GB">服务端不存录像 · 本地存储 ≤1GB · 用完即删</span>
       <span class="health-dot" id="topStorageMini" title="GET /api/health · GET /api/storage">正在检查服务…</span>
       <button class="btn btn-ghost btn-sm" type="button" data-act="refresh" title="刷新健康状态、存储、视频与任务">刷新</button>
@@ -69,7 +70,7 @@
         <div class="card-head"><h3>本地视频存储与全局策略</h3><span class="row"><code class="api">GET /api/storage</code><button class="btn btn-sm btn-ghost" type="button" data-act="storage-refresh">刷新存储</button></span></div>
         <div id="overviewStorage"></div>
         <div class="policy-list">
-          <div class="policy-item"><span class="pdot">1</span><div><strong>流量只走 VPS 国标平台，不走乐橙</strong>取流、录制、NVR 回放/下载均通过自建 VPS 国标平台（MiBeeNvr），不产生乐橙云流量。</div></div>
+          <div class="policy-item"><span class="pdot">1</span><div><strong>局域网 NVR 优先大华 NetSDK 直连，其余走 VPS 国标平台，不调用乐橙云</strong>局域网录像机通过官方 dhnetsdk.dll 直接查询/快速下载回放（绕过 VPS/SSH 与实时回放）；其他取流/录制/回放仍走自建 VPS 国标平台（MiBeeNvr），不产生乐橙云流量。</div></div>
           <div class="policy-item"><span class="pdot">2</span><div><strong>服务端不存录像 · 本地存储 ≤1GB</strong>仅本机临时保存源视频，data/videos 总量上限 1 GB；分析成功后立即删除源视频（保留检测结果、缩略图、抽帧与标注图）。</div></div>
           <div class="policy-item"><span class="pdot">3</span><div><strong>用完即删</strong>活动回放播放临时文件用完即删；下载临时文件位于 data/downloads/，完整下载后立即删除（TTL 600 秒兜底）；VPS 本次拉取录像立即删除并复核。</div></div>
         </div>
@@ -154,7 +155,7 @@
     <div class="card stack">
       <div class="lib-toolbar">
         <label class="field search"><span class="lbl">搜索名称 / 来源 / 通道</span><input id="libSearch" type="text" placeholder="输入文件名、通道名或视频 ID…" autocomplete="off"></label>
-        <label class="field"><span class="lbl">来源</span><select id="libSource"><option value="">全部来源</option><option value="upload">本地上传</option><option value="local_path">本地路径</option><option value="gb28181">国标录制 / NVR</option></select></label>
+        <label class="field"><span class="lbl">来源</span><select id="libSource"><option value="">全部来源</option><option value="upload">本地上传</option><option value="local_path">本地路径</option><option value="gb28181">国标录制 / NVR</option><option value="dahua_netsdk">大华局域网直连</option></select></label>
         <label class="field"><span class="lbl">状态</span><select id="libStatus"><option value="">全部状态</option><option value="analyzed">已分析</option><option value="imported">待分析</option><option value="analyzing">分析中</option><option value="failed">分析失败</option></select></label>
         <label class="field"><span class="lbl">排序</span><select id="libSort"><option value="newest">导入时间（新→旧）</option><option value="oldest">导入时间（旧→新）</option><option value="persons">有人形帧（多→少）</option><option value="name">名称 A→Z</option></select></label>
         <button class="btn btn-ghost" type="button" data-act="lib-reset">重置筛选</button>
@@ -265,6 +266,43 @@
     </div>
   </section>
 
+  <!-- 大华 NetSDK 局域网直连 -->
+  <section class="view" id="view-dahua">
+    <div class="card stack">
+      <div class="card-head">
+        <h3>大华 NetSDK 局域网直连（快速回放/下载）</h3>
+        <span class="row"><span class="pill info" id="dahuaSdkPill">检查中</span><button class="btn btn-sm" type="button" id="dahuaRefreshStatus">刷新状态</button></span>
+      </div>
+      <div id="dahuaBanner" class="alert info" role="status">正在读取大华直连状态…</div>
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+        <label class="field"><span class="lbl">NVR 通道 <span class="hint" id="dahuaChannelHint"></span></span><select id="dahuaChannel"><option value="">请先连接 NVR 获取通道</option></select></label>
+        <label class="field"><span class="lbl">开始时间（本地时间）</span><input id="dahuaStart" type="datetime-local" step="1"></label>
+        <label class="field"><span class="lbl">结束时间（本地时间）</span><input id="dahuaEnd" type="datetime-local" step="1"></label>
+        <label class="field"><span class="lbl">录像码流</span><select id="dahuaStream"><option value="main">主码流（main）</option><option value="sub">辅码流（sub，体积更小）</option></select></label>
+      </div>
+      <div class="row-between">
+        <label class="check"><input id="dahuaAutoAnalyze" type="checkbox" checked> 下载后自动人形检测（使用「导入检测」中的分析设置）</label>
+        <div class="row">
+          <button class="btn" type="button" id="dahuaLoadChannels">连接 NVR / 刷新通道</button>
+          <button class="btn" type="button" id="dahuaUseLastHour">最近 1 小时</button>
+          <button class="btn btn-primary" type="button" id="dahuaQueryRecords">查询直连录像</button>
+        </div>
+      </div>
+      <div class="alert info" id="dahuLimitHint">大华直连通过官方 dhnetsdk.dll（NetSDK）直接登录局域网 NVR，CLIENT_QueryRecordFile 查询录像、CLIENT_DownloadByTimeEx 按时间下载 .dav，再由 ffmpeg 无损转封装 MP4 并进入本地人形检测；不经过 VPS/SSH 与 GB28181 实时回放。单次时长/体积上限以顶部状态为准。</div>
+      <div id="dahuaResult" class="alert hidden" role="status"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>NVR 录像文件 <span class="hint" id="dahuaRecordsCount"></span></h3><span class="pill">CLIENT_QueryRecordFile</span></div>
+      <div class="table-wrap" id="dahuaRecordsWrap">
+        <table>
+          <thead><tr><th>#</th><th>文件名</th><th>开始时间</th><th>结束时间</th><th>时长</th><th>大小</th><th>操作</th></tr></thead>
+          <tbody id="dahuaRecordsBody"><tr><td colspan="7" class="hint" style="text-align:center;padding:18px">点击「连接 NVR / 刷新通道」并查询直连录像。</td></tr></tbody>
+        </table>
+      </div>
+      <div class="hint" style="margin-top:8px">「快速拉取并分析」提交 <span class="mono">dahua_download</span> 后台任务（<span class="mono">POST /api/dahua/download</span>），进度在任务中心与上方结果区查看；完成后源视频按既有策略在分析后被清理，检测结果/抽帧/标注图保留。</div>
+    </div>
+  </section>
+
   <!-- NVR 已保存录像 -->
   <section class="view" id="view-nvr">
     <div class="card stack">
@@ -312,6 +350,7 @@
       <div id="actBanner" class="alert info" role="status">正在读取活动回放配置…</div>
       <div class="lib-toolbar" style="align-items:flex-end">
         <label class="field" style="flex:1 1 220px;max-width:320px"><span class="lbl">选择通道</span><select id="actChannel"><option value="">请先刷新设备与通道</option></select></label>
+        <label class="field" style="flex:0 1 210px"><span class="lbl">扫描数据源</span><select id="actSource"><option value="auto" selected>自动（大华直连优先，未映射回退国标）</option><option value="mibeenvr">仅 VPS 国标 MiBeeNvr</option><option value="dahua">仅大华 NetSDK 直连</option></select></label>
         <div class="field" style="flex:0 0 auto"><span class="lbl">日期区间（按需选择，不自动全量扫描）</span>
           <div class="row" style="gap:4px" role="group" aria-label="活动扫描时间范围">
             <button class="btn btn-sm" type="button" data-act="act-range" data-range="lastHour">最近 1 小时</button>
@@ -392,6 +431,7 @@
             <option value="gb28181_capture">gb28181_capture · 国标录制</option>
             <option value="gb28181_import">gb28181_import · 录像导入</option>
             <option value="gb28181_history">gb28181_history · NVR 历史拉取</option>
+            <option value="dahua_download">dahua_download · 大华 NetSDK 直连下载</option>
             <option value="activity_scan">activity_scan · 人形活动扫描</option>
             <option value="activity_playback">activity_playback · 活动片段播放拉取</option>
             <option value="nvr_download">nvr_download · NVR 时间段下载</option>

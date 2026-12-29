@@ -16,9 +16,18 @@ from uuid import uuid4
 from PIL import Image
 
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
+from .dahua_netsdk import (
+    OFFICIAL_SDK_REFERENCE,
+    DahuaDownloadCancelled,
+    DahuaNetSdkClient,
+    DahuaNotConfiguredError,
+    DahuaSdkUnavailableError,
+    format_utc as format_dahua_utc,
+    parse_dahua_time,
+)
 from .db import Database
 from .detector import MODEL_DISPLAY_NAME, DetectorManager, annotate_image
-from .media import extract_frames, resolve_ffmpeg
+from .media import extract_frames, remux_dav_to_mp4, resolve_ffmpeg
 from .mibeenvr import (
     MiBeeNvrClient,
     MiBeeNvrNotConfiguredError,
@@ -49,6 +58,10 @@ class AnalysisError(PipelineError):
 
 class Gb28181Error(PipelineError):
     """GB28181 取流/录制/下载导入失败。"""
+
+
+class DahuaPlaybackError(PipelineError):
+    """大华 NetSDK 局域网直连下载/导入失败。"""
 
 
 class OperationCancelled(RuntimeError):
@@ -249,6 +262,76 @@ def normalize_gb_history_options(
     }
 
 
+def normalize_dahua_download_options(
+    settings: Settings,
+    payload: dict[str, Any] | None,
+    *,
+    channel: int,
+    channel_id: str | None,
+) -> dict[str, Any]:
+    """校验大华 NetSDK 直连下载参数（channel 已由 client.resolve_channel 解析）。"""
+    data = dict(payload or {})
+    start_dt = parse_dahua_time(data.get("start"), settings, "开始时间")
+    end_dt = parse_dahua_time(data.get("end"), settings, "结束时间")
+    if end_dt <= start_dt:
+        raise ValueError("结束时间必须晚于开始时间")
+    span = (end_dt - start_dt).total_seconds()
+    max_sec = int(settings.dahua_download_max_sec)
+    if span > max_sec:
+        raise ValueError(
+            f"单次大华直连下载不能超过 {max_sec} 秒（当前 {span:.0f} 秒）；"
+            "请缩小时间范围或调大 DAHUA_DOWNLOAD_MAX_SEC"
+        )
+    stream_type = str(
+        data.get("stream_type") or settings.dahua_nvr_stream_type or "main"
+    ).strip().lower()
+    if stream_type not in {"main", "sub"}:
+        raise ValueError("stream_type 仅支持 main 或 sub")
+    auto_analyze = _parse_bool(data.get("auto_analyze", data.get("analyze", True)))
+    analysis_options = (
+        normalize_analysis_options(settings, data) if auto_analyze else None
+    )
+    return {
+        "channel": int(channel),
+        "channel_id": channel_id,
+        "start": format_dahua_utc(start_dt),
+        "end": format_dahua_utc(end_dt),
+        "stream_type": stream_type,
+        "auto_analyze": auto_analyze,
+        "analysis_options": analysis_options,
+    }
+
+
+def normalize_dahua_query_options(
+    settings: Settings,
+    payload: dict[str, Any] | None,
+    *,
+    channel: int,
+    channel_id: str | None,
+) -> dict[str, Any]:
+    data = dict(payload or {})
+    start_dt = parse_dahua_time(data.get("start"), settings, "开始时间")
+    end_dt = parse_dahua_time(data.get("end"), settings, "结束时间")
+    if end_dt <= start_dt:
+        raise ValueError("结束时间必须晚于开始时间")
+    if end_dt - start_dt > timedelta(days=31):
+        raise ValueError("查询时间范围不能超过 31 天")
+    stream_type = str(
+        data.get("stream_type") or settings.dahua_nvr_stream_type or "main"
+    ).strip().lower()
+    if stream_type not in {"main", "sub"}:
+        raise ValueError("stream_type 仅支持 main 或 sub")
+    return {
+        "channel": int(channel),
+        "channel_id": channel_id,
+        "start": format_dahua_utc(start_dt),
+        "end": format_dahua_utc(end_dt),
+        "stream_type": stream_type,
+        "start_dt": start_dt,
+        "end_dt": end_dt,
+    }
+
+
 def resolve_history_timeout_sec(
     settings: Settings, start: Any, end: Any
 ) -> float:
@@ -295,20 +378,24 @@ class VideoPipeline:
         detector_factory: Callable[[dict[str, Any]], Any] | None = None,
         importer: VideoImporter | None = None,
         storage: VideoStorage | None = None,
+        dahua_client: DahuaNetSdkClient | None = None,
     ):
         self.settings = settings
         self.db = db
         self.tasks = task_manager
         self.mibee = mibee_client
+        self.dahua = dahua_client or DahuaNetSdkClient(settings)
         self.detector_manager = detector_manager or DetectorManager(settings)
         self.detector_factory = detector_factory
         self.storage = storage or VideoStorage(settings, db)
         self.importer = importer or VideoImporter(settings, db, storage=self.storage)
         # 全局串行锁：同一时刻只允许 1 路 NVR 拉流/扫描/播放/下载（避免多路并发压垮 VPS）
         self.operation_lock = threading.RLock()
+        # 大华局域网直连下载独立串行，避免同时多条 SDK 下载互相争用/回调资源
+        self.dahua_lock = threading.RLock()
         self._secrets = tuple(
             secret
-            for secret in (settings.mibeenvr_password,)
+            for secret in (settings.mibeenvr_password, settings.dahua_nvr_password)
             if secret
         )
 
@@ -2198,3 +2285,220 @@ class VideoPipeline:
             raise Gb28181Error(f"视频已导入（{ids}），但人形分析失败：{first}")
         report(98, f"处理完成：{len(videos)} 个视频片段")
         return {"videos": videos, "errors": errors}
+
+    # ---------------- 大华 NetSDK 局域网直连 ----------------
+
+    def submit_dahua_download(self, payload: dict[str, Any] | None) -> dict[str, Any]:
+        if not self.dahua.configured:
+            raise DahuaNotConfiguredError(self.dahua.missing_environment)
+        if not self.dahua.sdk_available:
+            status = self.dahua.status()
+            raise DahuaSdkUnavailableError(
+                status.get("message")
+                or "未找到大华 NetSDK（dhnetsdk.dll），请按 README 安装官方 SDK"
+            )
+        data = dict(payload or {})
+        channel, channel_id = self.dahua.resolve_channel(data)
+        if channel_id is None:
+            try:
+                mapping = self.dahua.channel_map
+            except ValueError:
+                mapping = {}
+            channel_id = next((cid for cid, idx in mapping.items() if idx == channel), None)
+        normalized = normalize_dahua_download_options(
+            self.settings, data, channel=channel, channel_id=channel_id
+        )
+        task_id = uuid4().hex
+        self.db.create_task(
+            task_id=task_id,
+            task_type="dahua_download",
+            params=normalized,
+            message="排队中",
+        )
+        self.tasks.submit(task_id, lambda: self.run_dahua_download_task(task_id))
+        task = self.db.get_task(task_id)
+        assert task is not None
+        return task
+
+    def run_dahua_download_task(self, task_id: str) -> None:
+        task = self.db.get_task(task_id)
+        if task is None:
+            return
+        params = task.get("params") or {}
+        self.db.update_task(
+            task_id,
+            status="running",
+            started_at=utc_now(),
+            progress=1,
+            message="开始大华 NetSDK 直连下载...",
+        )
+        try:
+            with self.dahua_lock:
+                result = self._execute_dahua_download(
+                    task_id,
+                    params,
+                    progress_cb=lambda p, m: self.db.update_task(
+                        task_id, progress=max(1, min(99, int(p))), message=m
+                    ),
+                )
+            message = "大华 NetSDK 直连下载并人形分析完成" if result.get("analysis_id") else "大华 NetSDK 直连下载并导入完成（未自动分析）"
+            self.db.update_task(
+                task_id,
+                status="succeeded",
+                progress=100,
+                message=message,
+                result=result,
+                error=None,
+                finished_at=utc_now(),
+            )
+        except Exception as exc:
+            message = self.error_text(exc)
+            logger.error("dahua download task %s failed: %s", task_id, message)
+            self.db.update_task(
+                task_id,
+                status="failed",
+                error=message,
+                message=message,
+                finished_at=utc_now(),
+            )
+
+    def _execute_dahua_download(
+        self,
+        task_id: str,
+        params: dict[str, Any],
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        def report(percent: int, message: str) -> None:
+            if progress_cb is not None:
+                progress_cb(max(0, min(100, int(percent))), message)
+
+        channel = _to_int(params.get("channel"), "channel")
+        channel_id = params.get("channel_id")
+        stream_type = str(params.get("stream_type") or "main").lower()
+        auto_analyze = bool(params.get("auto_analyze", True))
+        analysis_options = params.get("analysis_options") or {}
+        start_dt = parse_rfc3339(params.get("start"), "开始时间")
+        end_dt = parse_rfc3339(params.get("end"), "结束时间")
+        if end_dt <= start_dt:
+            raise DahuaPlaybackError("结束时间必须晚于开始时间")
+        duration_sec = max(0.0, (end_dt - start_dt).total_seconds())
+        temp_dir = self.settings.tmp_dir / f"dahua_{task_id[:8]}_{uuid4().hex[:8]}"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        dav_path = temp_dir / "source.dav"
+        mp4_path = temp_dir / "video.mp4"
+        try:
+            report(
+                3,
+                f"大华 NetSDK 直连下载：通道 {channel}（{format_dahua_utc(start_dt)} ~ "
+                f"{format_dahua_utc(end_dt)}，{stream_type} 码流）...",
+            )
+
+            def download_progress(percent: int, message: str) -> None:
+                report(5 + int(max(0, min(100, int(percent))) * 0.55), message)
+
+            download = self.dahua.download_by_time(
+                channel,
+                start_dt,
+                end_dt,
+                dav_path,
+                stream_type=stream_type,
+                progress_cb=download_progress,
+                timeout_sec=self.settings.dahua_download_timeout_sec,
+                max_bytes=self.settings.dahua_download_max_bytes,
+            )
+            elapsed = float(download.get("elapsed_sec") or 0.0)
+            size_bytes = int(download.get("size_bytes") or 0)
+            speed_ratio = download.get("download_speed_ratio")
+            speed_text = f"，约 {speed_ratio}× 实时" if speed_ratio is not None else ""
+            report(
+                61,
+                f"大华 NetSDK 下载完成：{size_bytes / (1024 * 1024):.1f} MB，"
+                f"耗时 {elapsed:.2f} 秒{speed_text}；ffmpeg 无损转封装 MP4...",
+            )
+            exe = resolve_ffmpeg(self.settings)
+            remux_started = time.perf_counter()
+            remux_dav_to_mp4(
+                dav_path,
+                mp4_path,
+                exe,
+                timeout_sec=self.settings.ffmpeg_extract_timeout_sec,
+            )
+            remux_elapsed = round(max(0.0, time.perf_counter() - remux_started), 3)
+            report(72, "转封装完成，导入视频库并生成缩略图...")
+
+            stored_abs = self.settings.videos_dir / f"dahua_{uuid4().hex}.mp4"
+            self.storage.ensure_space_for(mp4_path.stat().st_size)
+            shutil.move(str(mp4_path), str(stored_abs))
+            original_name = (
+                f"dahua_ch{channel}_{start_dt.strftime('%Y%m%d_%H%M%S')}_"
+                f"{int(max(1, round(duration_sec)))}s.mp4"
+            )
+            source_ref = {
+                "kind": "dahua_netsdk",
+                "channel": channel,
+                "channel_id": channel_id,
+                "start": format_dahua_utc(start_dt),
+                "end": format_dahua_utc(end_dt),
+                "duration_sec": round(duration_sec, 3),
+                "stream_type": stream_type,
+                "dav_size_bytes": size_bytes,
+                "download_elapsed_sec": elapsed,
+                "download_speed_bps": download.get("download_speed_bps"),
+                "download_speed_ratio": speed_ratio,
+                "remux_elapsed_sec": remux_elapsed,
+                "sdk_reference": OFFICIAL_SDK_REFERENCE,
+            }
+            video = self.importer.register_existing_in_place(
+                stored_abs, original_name, "dahua_netsdk", source_ref
+            )
+            video_id = int(video["id"])
+            self.db.update_task(task_id, video_id=video_id)
+            report(78, f"视频 #{video_id} 已导入；开始人形分析..." if auto_analyze else f"视频 #{video_id} 已导入视频库")
+
+            entry: dict[str, Any] = {
+                "video_id": video_id,
+                "channel": channel,
+                "channel_id": channel_id,
+                "start": format_dahua_utc(start_dt),
+                "end": format_dahua_utc(end_dt),
+                "duration_sec": round(duration_sec, 3),
+                "stream_type": stream_type,
+                "auto_analyze": auto_analyze,
+                "analysis_id": None,
+                "summary": None,
+                "download": {
+                    "size_bytes": size_bytes,
+                    "elapsed_sec": elapsed,
+                    "speed_bps": download.get("download_speed_bps"),
+                    "speed_ratio": speed_ratio,
+                    "media_duration_sec": duration_sec,
+                },
+                "remux_elapsed_sec": remux_elapsed,
+                "sdk_reference": OFFICIAL_SDK_REFERENCE,
+            }
+            if not auto_analyze:
+                report(99, f"大华直连下载完成：视频 #{video_id}")
+                return entry
+
+            def child_progress(percent: int, message: str) -> None:
+                overall = 78 + 20 * max(0.0, min(100.0, float(percent))) / 100.0
+                report(min(98, max(78, int(overall))), f"人形分析（视频 #{video_id}）：{message}")
+
+            try:
+                analysis_result = self._execute_analysis(
+                    video_id,
+                    task_id,
+                    analysis_options,
+                    progress_cb=child_progress,
+                )
+            except Exception as exc:
+                raise DahuaPlaybackError(
+                    f"视频 #{video_id} 已导入，但人形分析失败：{self.error_text(exc)}"
+                ) from exc
+            entry["analysis_id"] = int(analysis_result["analysis_id"])
+            entry["summary"] = analysis_result["summary"]
+            report(99, f"大华直连下载并分析完成：视频 #{video_id}")
+            return entry
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)

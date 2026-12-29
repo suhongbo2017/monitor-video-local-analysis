@@ -343,3 +343,89 @@ def extract_frames(
     if not frames:
         raise MediaError("视频抽帧失败：生成的帧文件名异常")
     return frames
+
+
+def _looks_like_raw_video(path: Path) -> str:
+    """粗略判断非 DHAV 容器的裸流编码（h264 / hevc），用于回退重封装。"""
+    try:
+        head = path.read_bytes()[:4096]
+    except OSError:
+        return ""
+    if head.startswith(b"DHAV"):
+        return ""
+    # Annex-B NAL: 00 00 00 01 <nal_header> 或 00 00 01 <nal_header>
+    for marker in (b"\x00\x00\x00\x01", b"\x00\x00\x01"):
+        pos = head.find(marker)
+        if pos < 0:
+            continue
+        offset = pos + len(marker)
+        if offset >= len(head):
+            continue
+        nal_type = (head[offset] >> 1) & 0x3F  # HEVC nal_unit_type
+        hevc_types = {32, 33, 34, 19, 20, 21, 39}
+        if nal_type in hevc_types:
+            return "hevc"
+        h264_nal = head[offset] & 0x1F
+        if h264_nal in {5, 7, 8, 6, 1}:
+            return "h264"
+    return ""
+
+
+def remux_dav_to_mp4(
+    source_dav: str | Path,
+    dest_mp4: str | Path,
+    exe: str,
+    *,
+    timeout_sec: int = 300,
+) -> Path:
+    """把大华 NetSDK 下载的 .dav 无损重封装为 MP4（-c:v copy，不转码）。
+
+    ffmpeg 9.x 的 dhav 解复用器支持 `.dav`；若下载内容实际是裸 H.264/H.265 流，
+    自动回退 `-f h264` / `-f hevc`。输出仅保留第一条视频流、移除音频，便于浏览器/分析。
+    """
+    source = Path(source_dav)
+    dest = Path(dest_mp4)
+    if not source.is_file():
+        raise MediaError("大华 DAV 文件不存在")
+    if source.stat().st_size <= 0:
+        raise MediaError("大华 DAV 文件为空")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    detail = "未知错误"
+    attempts: list[list[str]] = [[]]
+    raw_codec = _looks_like_raw_video(source)
+    if raw_codec:
+        attempts.append(["-f", raw_codec])
+    for extra_input in attempts:
+        cmd = [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            *extra_input,
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-an",
+            "-sn",
+            "-dn",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+        proc = _run_ffmpeg(cmd, timeout=timeout_sec, label="DAV 转封装 MP4")
+        if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        detail = _error_detail(proc.stderr)
+        if dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+    raise MediaError(f"DAV 转封装 MP4 失败：{detail}")

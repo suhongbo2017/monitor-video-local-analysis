@@ -1,0 +1,973 @@
+"""大华设备网络 SDK（NetSDK）局域网直连：录像查询与快速下载。
+
+参考官方发布包 General_NetSDK_Eng_CSharp_Win64_IS_V3.058.0000004.0.R.2410211：
+- Demos/PlayBackAndDownloadDemo/NetSDKCS/NetSDK.cs（QueryRecordFile / DownloadByTime / StopDownload / GetDownloadPos）
+- Demos/PlayBackAndDownloadDemo/PlayBackAndDownloadDemo/PlayBackAndDownLoadDemo.cs（登录、设码流、按时间下载）
+- Demos/PlayBackAndDownloadDemo/NetSDKCS/NetSDKStruct.cs（NET_TIME / NET_RECORDFILE_INFO / NET_DEVICEINFO_Ex）
+
+本模块通过 ctypes 调用 SDK 的 dhnetsdk.dll，按官方 Demo 的流程：
+    CLIENT_InitEx -> CLIENT_LoginEx2 -> CLIENT_SetDeviceMode(RECORD_STREAM_TYPE)
+    -> CLIENT_QueryRecordFile / CLIENT_DownloadByTimeEx -> CLIENT_StopDownload -> CLIENT_Logout
+
+SDK 二进制不提交 Git；通过 DAHUA_NETSDK_DIR 指向本机解压的 libs 目录。
+"""
+from __future__ import annotations
+
+import atexit
+import ctypes
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+
+from .config import Settings
+
+logger = logging.getLogger("monitor_video.dahua")
+
+OFFICIAL_SDK_REFERENCE = (
+    "General_NetSDK_Eng_CSharp_Win64_IS_V3.058.0000004.0.R.2410211 / PlayBackAndDownloadDemo"
+)
+SDK_DLL_NAME = "dhnetsdk.dll"
+
+# EM_QUERY_RECORD_TYPE.ALL
+EM_QUERY_RECORD_TYPE_ALL = 0
+# EM_USEDEV_MODE.RECORD_STREAM_TYPE（枚举序号 6）
+EM_USEDEV_MODE_RECORD_STREAM_TYPE = 6
+# EM_STREAM_TYPE：MAIN=1, EXTRA_1=2
+STREAM_TYPE_VALUES = {"main": 1, "sub": 2}
+# 官方 Demo：回调 dwDownLoadSize 强转 int 后 -1=结束，-2=失败
+DOWNLOAD_END = 0xFFFFFFFF
+DOWNLOAD_FAILED = 0xFFFFFFFE
+
+_MAX_RECORDS = 2000
+_TZ_RE = re.compile(r"^([+-])(\d{2}):(\d{2})$")
+_CHANNEL_MAP_ITEM_RE = re.compile(r"^([A-Za-z0-9_.-]+)=(\d+)$")
+
+# CLIENT_GetLastError 常见错误码（0x80000000 位为失败标志）
+_SDK_ERRORS: dict[int, str] = {
+    0x80000002: "网络错误",
+    0x80000003: "设备协议不匹配",
+    0x80000004: "无效句柄",
+    0x80000005: "打开通道失败",
+    0x80000007: "用户参数不合法",
+    0x80000008: "SDK 初始化失败",
+    0x80000009: "SDK 清理/未初始化错误",
+    0x80000017: "设备不支持该操作",
+    0x80000018: "未找到录像文件",
+    0x8000001D: "SDK 未初始化",
+    0x80000064: "密码不正确",
+    0x80000065: "账户不存在",
+    0x80000066: "等待登录返回超时",
+    0x80000067: "账户已登录",
+    0x80000068: "账户已被锁定",
+    0x80000069: "账户在黑名单中",
+    0x8000006A: "系统资源不足，设备忙",
+    0x8000006B: "连接超时，请检查网络后重试",
+    0x8000006C: "网络连接失败",
+    0x8000006D: "登录成功但创建视频通道失败，请检查网络连接",
+    0x8000006E: "超过最大连接数",
+    0x8000006F: "设备仅支持协议 3",
+    0x80000070: "UKey 丢失或信息错误",
+    0x80000071: "客户端 IP 无权登录设备",
+    0x80000075: "用户名或密码错误",
+}
+
+_ACTIVE_CALLBACKS: dict[int, "_DownloadContext"] = {}
+_ACTIVE_CALLBACKS_LOCK = threading.Lock()
+_CALLBACK_COUNTER = 0
+_LIBRARIES: dict[str, "DahuaSdkLibrary"] = {}
+_LIBRARIES_LOCK = threading.Lock()
+
+
+class DahuaNetSdkError(RuntimeError):
+    """大华 NetSDK 直连失败（消息可读且不含凭据）。"""
+
+
+class DahuaNotConfiguredError(DahuaNetSdkError):
+    def __init__(self, missing: list[str] | None = None):
+        self.missing = list(missing or [])
+        super().__init__(
+            "未配置大华 NVR 直连（"
+            + " / ".join(self.missing or ["DAHUA_NVR_HOST", "DAHUA_NVR_USERNAME", "DAHUA_NVR_PASSWORD"])
+            + "）：请在项目根目录 .env 中设置后重启服务"
+        )
+
+
+class DahuaSdkUnavailableError(DahuaNetSdkError):
+    """SDK 文件缺失、DLL 加载失败或非 Windows 平台。"""
+
+
+class DahuaApiError(DahuaNetSdkError):
+    def __init__(self, message: str, *, code: int | None = None):
+        self.code = code
+        super().__init__(message)
+
+
+class DahuaDownloadCancelled(RuntimeError):
+    """下载被调用方取消。"""
+
+
+class DahuaSdkTimeout(DahuaNetSdkError):
+    """下载等待超时。"""
+
+
+# ---------------- 官方结构体 ----------------
+
+
+class NET_TIME(ctypes.Structure):
+    _fields_ = [
+        ("dwYear", ctypes.c_uint32),
+        ("dwMonth", ctypes.c_uint32),
+        ("dwDay", ctypes.c_uint32),
+        ("dwHour", ctypes.c_uint32),
+        ("dwMinute", ctypes.c_uint32),
+        ("dwSecond", ctypes.c_uint32),
+    ]
+
+
+class NET_RECORDFILE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("ch", ctypes.c_uint32),
+        ("filename", ctypes.c_char * 124),
+        ("framenum", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("starttime", NET_TIME),
+        ("endtime", NET_TIME),
+        ("driveno", ctypes.c_uint32),
+        ("startcluster", ctypes.c_uint32),
+        ("nRecordFileType", ctypes.c_ubyte),
+        ("bImportantRecID", ctypes.c_ubyte),
+        ("bHint", ctypes.c_ubyte),
+        ("bRecType", ctypes.c_ubyte),
+    ]
+
+
+class NET_DEVICEINFO_Ex(ctypes.Structure):
+    _fields_ = [
+        ("sSerialNumber", ctypes.c_char * 48),
+        ("nAlarmInPortNum", ctypes.c_int),
+        ("nAlarmOutPortNum", ctypes.c_int),
+        ("nDiskNum", ctypes.c_int),
+        ("nDVRType", ctypes.c_int),
+        ("nChanNum", ctypes.c_int),
+        ("byLimitLoginTime", ctypes.c_ubyte),
+        ("byLeftLogTimes", ctypes.c_ubyte),
+        ("bReserved", ctypes.c_ubyte * 2),
+        ("nLockLeftTime", ctypes.c_int),
+        ("Reserved", ctypes.c_ubyte * 24),
+    ]
+
+
+class _DownloadContext:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.failed: str | None = None
+        self.total_kb = 0
+        self.downloaded_kb = 0
+        self.index = 0
+        self.events = 0
+
+    def update(self, total: int, downloaded: int, index: int) -> None:
+        self.events += 1
+        self.total_kb = max(0, int(total))
+        self.downloaded_kb = max(0, int(downloaded))
+        self.index = int(index)
+
+
+# fTimeDownLoadPosCallBack(LLONG lPlayHandle, DWORD dwTotalSize, DWORD dwDownLoadSize,
+#                          int index, NET_RECORDFILE_INFO recordfileinfo, LDWORD dwUser)
+TIME_DOWNLOAD_CALLBACK = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_int64,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_int,
+    NET_RECORDFILE_INFO,
+    ctypes.c_void_p,
+)
+
+
+@TIME_DOWNLOAD_CALLBACK
+def _download_callback(
+    _handle: int,
+    total: int,
+    downloaded: int,
+    index: int,
+    _record: NET_RECORDFILE_INFO,
+    user: int | None,
+) -> None:
+    key = int(user or 0)
+    with _ACTIVE_CALLBACKS_LOCK:
+        ctx = _ACTIVE_CALLBACKS.get(key)
+    if ctx is None:
+        return
+    try:
+        if downloaded == DOWNLOAD_END:
+            ctx.update(total, total if total > 0 else ctx.total_kb, index)
+            ctx.done.set()
+        elif downloaded == DOWNLOAD_FAILED:
+            ctx.failed = "设备下载回调返回失败"
+            ctx.done.set()
+        else:
+            ctx.update(total, downloaded, index)
+    except Exception:  # pragma: no cover - 回调内不能抛异常
+        logger.exception("dahua download callback error")
+
+
+def _next_callback_key() -> int:
+    global _CALLBACK_COUNTER
+    with _ACTIVE_CALLBACKS_LOCK:
+        _CALLBACK_COUNTER += 1
+        key = _CALLBACK_COUNTER
+        return key
+
+
+def _register_callback(ctx: _DownloadContext) -> int:
+    key = _next_callback_key()
+    with _ACTIVE_CALLBACKS_LOCK:
+        _ACTIVE_CALLBACKS[key] = ctx
+    return key
+
+
+def _unregister_callback(key: int) -> None:
+    with _ACTIVE_CALLBACKS_LOCK:
+        _ACTIVE_CALLBACKS.pop(key, None)
+
+
+# ---------------- 错误与时间辅助 ----------------
+
+
+def friendly_sdk_error(code: int) -> str:
+    code32 = int(code) & 0xFFFFFFFF
+    message = _SDK_ERRORS.get(code32)
+    if message:
+        return f"{message}（错误码 0x{code32:08X}）"
+    return f"错误码 0x{code32:08X}"
+
+
+def parse_tz_offset(value: str) -> timezone:
+    match = _TZ_RE.fullmatch(str(value or "").strip())
+    if not match:
+        raise ValueError("DAHUA_NVR_TZ_OFFSET 格式必须为 +08:00 或 -05:00")
+    sign, hours_text, minutes_text = match.groups()
+    hours = int(hours_text)
+    minutes = int(minutes_text)
+    if hours > 14 or minutes > 59:
+        raise ValueError("DAHUA_NVR_TZ_OFFSET 超出有效范围（-14:00 ~ +14:00）")
+    delta = timedelta(hours=hours, minutes=minutes)
+    if sign == "-":
+        delta = -delta
+    return timezone(delta)
+
+
+def parse_dahua_time(value: Any, settings: Settings, label: str = "时间") -> datetime:
+    """解析请求时间；无时区按 NVR 本地时区解释，返回 UTC datetime。"""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{label}不能为空")
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label}格式非法：应为 RFC3339（如 2026-12-29T03:00:00Z）或 YYYY-MM-DD HH:MM:SS"
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=parse_tz_offset(settings.dahua_nvr_tz_offset))
+    return parsed.astimezone(timezone.utc)
+
+
+def format_utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def to_net_time(value: datetime, tz_offset: str = "+08:00") -> NET_TIME:
+    local = value.astimezone(parse_tz_offset(tz_offset))
+    return NET_TIME(
+        dwYear=local.year,
+        dwMonth=local.month,
+        dwDay=local.day,
+        dwHour=local.hour,
+        dwMinute=local.minute,
+        dwSecond=local.second,
+    )
+
+
+def net_time_to_datetime(value: NET_TIME, tz_offset: str = "+08:00") -> datetime | None:
+    try:
+        if not (2000 <= int(value.dwYear) <= 2100):
+            return None
+        local = datetime(
+            int(value.dwYear),
+            int(value.dwMonth),
+            int(value.dwDay),
+            int(value.dwHour),
+            int(value.dwMinute),
+            int(value.dwSecond),
+            tzinfo=parse_tz_offset(tz_offset),
+        )
+        return local.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def decode_native_text(raw: bytes) -> str:
+    data = bytes(raw).split(b"\x00", 1)[0]
+    for encoding in ("utf-8", "gbk", "latin1"):
+        try:
+            return data.decode(encoding).strip()
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin1", errors="replace").strip()
+
+
+def _ansi_bytes(value: str) -> bytes:
+    text = str(value)
+    try:
+        return text.encode("mbcs")
+    except (UnicodeEncodeError, LookupError):
+        return text.encode("utf-8")
+
+
+def parse_channel_map(raw: str | None) -> dict[str, int]:
+    """解析 DAHUA_NVR_CHANNEL_MAP：`gb_id=0,gb_id2=1`。"""
+    text = str(raw or "").strip()
+    result: dict[str, int] = {}
+    if not text:
+        return result
+    for index, item in enumerate(re.split(r"[\s,;]+", text)):
+        token = item.strip()
+        if not token:
+            continue
+        match = _CHANNEL_MAP_ITEM_RE.fullmatch(token)
+        if not match:
+            raise ValueError(
+                f"DAHUA_NVR_CHANNEL_MAP 第 {index + 1} 项格式非法：应为 通道ID=非负整数"
+            )
+        channel_id, channel_text = match.groups()
+        channel = int(channel_text)
+        if channel < 0 or channel > 1023:
+            raise ValueError("DAHUA_NVR_CHANNEL_MAP 中通道号必须在 0 到 1023 之间")
+        if channel_id in result:
+            raise ValueError(f"DAHUA_NVR_CHANNEL_MAP 中通道 ID 重复：{channel_id}")
+        result[channel_id] = channel
+    return result
+
+
+def resolve_channel_selection(
+    payload: Mapping[str, Any], channel_map: Mapping[str, int]
+) -> tuple[int, str | None]:
+    """从请求中的 channel / channel_id 解析 SDK 通道号（0 起始）。"""
+    raw_channel = payload.get("channel")
+    raw_channel_id = str(payload.get("channel_id") or "").strip() or None
+    channel: int | None = None
+    if raw_channel is not None and str(raw_channel).strip() != "":
+        try:
+            channel = int(raw_channel)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("channel（NVR SDK 通道号）必须是整数（0 起始）") from exc
+        if channel < 0 or channel > 1023:
+            raise ValueError("channel（NVR SDK 通道号）必须在 0 到 1023 之间")
+    if raw_channel_id is not None:
+        mapped = channel_map.get(raw_channel_id)
+        if mapped is None:
+            raise ValueError(
+                f"通道 ID {raw_channel_id} 未在 DAHUA_NVR_CHANNEL_MAP 中映射到 NVR 通道号；"
+                "请直接传 channel（0 起始）或配置映射"
+            )
+        if channel is not None and channel != mapped:
+            raise ValueError(
+                f"channel={channel} 与 DAHUA_NVR_CHANNEL_MAP 中 {raw_channel_id}={mapped} 不一致"
+            )
+        channel = mapped
+    if channel is None:
+        raise ValueError("请提供 channel（NVR SDK 通道号，0 起始）或已映射的 channel_id")
+    return channel, raw_channel_id
+
+
+# ---------------- DLL 封装 ----------------
+
+
+class DahuaSdkLibrary:
+    """dhnetsdk.dll 的 ctypes 薄封装（与官方 C# Demo 使用相同的接口与结构体）。"""
+
+    def __init__(self, libs_dir: str | Path):
+        self.libs_dir = Path(libs_dir)
+        self.dll_path = self.libs_dir / SDK_DLL_NAME
+        if sys.platform != "win32":
+            raise DahuaSdkUnavailableError("大华 NetSDK 直连当前仅支持 Windows x64")
+        if not self.libs_dir.is_dir() or not self.dll_path.is_file():
+            raise DahuaSdkUnavailableError(
+                f"未找到大华 NetSDK（{SDK_DLL_NAME}）；"
+                "请按 README 安装官方 General_NetSDK_*_Win64 的 libs 目录"
+            )
+        self._dll_dir_handle = None
+        try:
+            if hasattr(os, "add_dll_directory"):
+                self._dll_dir_handle = os.add_dll_directory(str(self.libs_dir))
+            os.environ["PATH"] = str(self.libs_dir) + os.pathsep + os.environ.get("PATH", "")
+            self.dll = ctypes.CDLL(str(self.dll_path))
+        except OSError as exc:
+            raise DahuaSdkUnavailableError(
+                f"加载大华 NetSDK dhnetsdk.dll 失败：{type(exc).__name__}（请确认 libs 目录完整）"
+            ) from exc
+        self._init_lock = threading.Lock()
+        self._initialized = False
+        self._bind()
+        atexit.register(self.cleanup)
+
+    def _bind(self) -> None:
+        dll = self.dll
+        dll.CLIENT_GetLastError.argtypes = []
+        dll.CLIENT_GetLastError.restype = ctypes.c_int
+        dll.CLIENT_InitEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        dll.CLIENT_InitEx.restype = ctypes.c_int
+        dll.CLIENT_SetConnectTime.argtypes = [ctypes.c_int, ctypes.c_int]
+        dll.CLIENT_SetConnectTime.restype = None
+        dll.CLIENT_Cleanup.argtypes = []
+        dll.CLIENT_Cleanup.restype = None
+        dll.CLIENT_LoginEx2.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_ushort,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(NET_DEVICEINFO_Ex),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        dll.CLIENT_LoginEx2.restype = ctypes.c_int64
+        dll.CLIENT_Logout.argtypes = [ctypes.c_int64]
+        dll.CLIENT_Logout.restype = ctypes.c_int
+        dll.CLIENT_SetDeviceMode.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        dll.CLIENT_SetDeviceMode.restype = ctypes.c_int
+        dll.CLIENT_QueryRecordFile.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(NET_TIME),
+            ctypes.POINTER(NET_TIME),
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        dll.CLIENT_QueryRecordFile.restype = ctypes.c_int
+        dll.CLIENT_DownloadByTimeEx.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(NET_TIME),
+            ctypes.POINTER(NET_TIME),
+            ctypes.c_char_p,
+            TIME_DOWNLOAD_CALLBACK,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        dll.CLIENT_DownloadByTimeEx.restype = ctypes.c_int64
+        dll.CLIENT_StopDownload.argtypes = [ctypes.c_int64]
+        dll.CLIENT_StopDownload.restype = ctypes.c_int
+        dll.CLIENT_GetDownloadPos.argtypes = [
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        dll.CLIENT_GetDownloadPos.restype = ctypes.c_int
+
+    def init(self, connect_timeout_sec: int = 15) -> None:
+        with self._init_lock:
+            if self._initialized:
+                return
+            ok = self.dll.CLIENT_InitEx(None, None, None)
+            if not ok:
+                code = self.dll.CLIENT_GetLastError()
+                raise DahuaApiError(
+                    f"初始化大华 NetSDK 失败：{friendly_sdk_error(code)}", code=code
+                )
+            # 与官方 Demo 一致：设置连接超时并只尝试 1 次，避免登录错误时长时间阻塞
+            self.dll.CLIENT_SetConnectTime(
+                max(1000, int(connect_timeout_sec) * 1000), 1
+            )
+            self._initialized = True
+
+    def cleanup(self) -> None:
+        with self._init_lock:
+            if not self._initialized:
+                return
+            try:
+                self.dll.CLIENT_Cleanup()
+            except Exception:
+                pass
+            self._initialized = False
+
+    def last_error(self) -> int:
+        try:
+            return int(self.dll.CLIENT_GetLastError())
+        except Exception:
+            return 0
+
+
+def _get_library(libs_dir: str | Path) -> DahuaSdkLibrary:
+    key = str(Path(libs_dir).resolve())
+    with _LIBRARIES_LOCK:
+        lib = _LIBRARIES.get(key)
+        if lib is None:
+            lib = DahuaSdkLibrary(libs_dir)
+            _LIBRARIES[key] = lib
+        return lib
+
+
+# ---------------- 客户端 ----------------
+
+
+class DahuaNetSdkClient:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        sdk: DahuaSdkLibrary | None = None,
+    ):
+        self.settings = settings
+        self._injected_sdk = sdk
+        self._channel_map_cache: dict[str, int] | None = None
+        self._channel_map_error: str | None = None
+        try:
+            self._channel_map_cache = parse_channel_map(settings.dahua_nvr_channel_map)
+        except ValueError as exc:
+            self._channel_map_error = str(exc)
+
+    # ---------- 状态 ----------
+
+    @property
+    def missing_environment(self) -> list[str]:
+        return self.settings.missing_dahua_env()
+
+    @property
+    def configured(self) -> bool:
+        return self.settings.dahua_nvr_configured
+
+    @property
+    def sdk_dir(self) -> Path:
+        return self.settings.dahua_netsdk_dir
+
+    @property
+    def sdk_available(self) -> bool:
+        if self._injected_sdk is not None:
+            return True
+        return bool(
+            self.sdk_dir.is_dir() and (self.sdk_dir / SDK_DLL_NAME).is_file()
+        )
+
+    @property
+    def channel_map(self) -> dict[str, int]:
+        if self._channel_map_error:
+            raise ValueError(self._channel_map_error)
+        if self._channel_map_cache is None:
+            self._channel_map_cache = parse_channel_map(
+                self.settings.dahua_nvr_channel_map
+            )
+        return dict(self._channel_map_cache)
+
+    def resolve_channel(self, payload: Mapping[str, Any]) -> tuple[int, str | None]:
+        if self._channel_map_error:
+            raise ValueError(self._channel_map_error)
+        return resolve_channel_selection(payload, self.channel_map)
+
+    def _display_sdk_dir(self) -> str:
+        try:
+            return self.sdk_dir.resolve().relative_to(
+                self.settings.project_root.resolve()
+            ).as_posix()
+        except ValueError:
+            return str(self.sdk_dir)
+
+    def status(self) -> dict[str, Any]:
+        missing = self.missing_environment
+        configured = self.configured
+        sdk_available = self.sdk_available
+        ready = configured and sdk_available and not self._channel_map_error
+        message: str | None = None
+        if self._channel_map_error:
+            message = self._channel_map_error
+        elif missing:
+            message = (
+                "未配置大华 NVR 直连（"
+                + " / ".join(missing)
+                + "）：请在项目根目录 .env 中设置后重启服务；未配置时不影响原 NVR/本地功能"
+            )
+        elif not sdk_available:
+            message = (
+                "已配置大华 NVR 凭据，但未找到大华 NetSDK（dhnetsdk.dll）："
+                f"请按 README 安装官方 General_NetSDK_*_Win64 到 {self._display_sdk_dir()}"
+            )
+        try:
+            channel_map = self.channel_map
+        except ValueError:
+            channel_map = {}
+        return {
+            "configured": configured,
+            "ready": ready,
+            "missing": missing,
+            "sdk_available": sdk_available,
+            "sdk_dir": self._display_sdk_dir(),
+            "host": self.settings.dahua_nvr_host,
+            "port": self.settings.dahua_nvr_port,
+            "timeout_sec": self.settings.dahua_nvr_timeout_sec,
+            "download_timeout_sec": self.settings.dahua_download_timeout_sec,
+            "download_max_sec": self.settings.dahua_download_max_sec,
+            "download_max_mb": self.settings.dahua_download_max_mb,
+            "tz_offset": self.settings.dahua_nvr_tz_offset,
+            "stream_type": self.settings.dahua_nvr_stream_type,
+            "channel_map": channel_map,
+            "sdk_reference": OFFICIAL_SDK_REFERENCE,
+            "message": message,
+        }
+
+    def _require_ready(self) -> DahuaSdkLibrary:
+        if not self.configured:
+            raise DahuaNotConfiguredError(self.missing_environment)
+        if self._injected_sdk is not None:
+            return self._injected_sdk
+        if not self.sdk_available:
+            raise DahuaSdkUnavailableError(
+                "未找到大华 NetSDK（dhnetsdk.dll）：请按 README 安装官方 "
+                f"General_NetSDK_*_Win64 的 libs 目录到 {self._display_sdk_dir()}"
+            )
+        return _get_library(self.sdk_dir)
+
+    # ---------- 登录 ----------
+
+    @contextmanager
+    def _session(self) -> Iterator[tuple[DahuaSdkLibrary, int, NET_DEVICEINFO_Ex]]:
+        sdk = self._require_ready()
+        sdk.init(self.settings.dahua_nvr_timeout_sec)
+        device_info = NET_DEVICEINFO_Ex()
+        error = ctypes.c_int(0)
+        login_id = sdk.dll.CLIENT_LoginEx2(
+            _ansi_bytes(self.settings.dahua_nvr_host),
+            int(self.settings.dahua_nvr_port),
+            _ansi_bytes(self.settings.dahua_nvr_username),
+            _ansi_bytes(self.settings.dahua_nvr_password),
+            0,  # EM_LOGIN_SPAC_CAP_TYPE.TCP
+            None,
+            ctypes.pointer(device_info),
+            ctypes.pointer(error),
+        )
+        if not login_id:
+            # 优先采用 CLIENT_GetLastError（官方 Demo 的 NetGetLastError 行为）；
+            # 旧自定义结构体输出 nError 在部分版本下可能不可靠。
+            code = sdk.last_error() or int(error.value)
+            raise DahuaApiError(
+                f"登录大华 NVR 失败（{self.settings.dahua_nvr_host}:{self.settings.dahua_nvr_port}）："
+                f"{friendly_sdk_error(code)}",
+                code=code,
+            )
+        try:
+            yield sdk, int(login_id), device_info
+        finally:
+            try:
+                sdk.dll.CLIENT_Logout(int(login_id))
+            except Exception:
+                pass
+
+    def _set_stream_type(self, sdk: DahuaSdkLibrary, login_id: int, stream_type: str) -> None:
+        value = STREAM_TYPE_VALUES.get(str(stream_type or "").strip().lower())
+        if value is None:
+            raise ValueError("stream_type 仅支持 main 或 sub")
+        stream = ctypes.c_int(value)
+        ok = sdk.dll.CLIENT_SetDeviceMode(
+            login_id,
+            EM_USEDEV_MODE_RECORD_STREAM_TYPE,
+            ctypes.cast(ctypes.byref(stream), ctypes.c_void_p),
+        )
+        if not ok:
+            # 官方 Demo 不检查该返回值；部分旧设备不支持时继续使用默认码流
+            logger.warning(
+                "大华 NetSDK 设置码流类型失败（stream=%s，error=%s），继续使用设备默认码流",
+                stream_type,
+                friendly_sdk_error(sdk.last_error()),
+            )
+
+    # ---------- 设备/通道 ----------
+
+    def list_channels(self) -> dict[str, Any]:
+        started = time.perf_counter()
+        with self._session() as (_sdk, _login_id, info):
+            count = max(0, int(info.nChanNum))
+            reverse = {value: key for key, value in self.channel_map.items()}
+            channels = []
+            for index in range(count):
+                mapped_id = reverse.get(index)
+                channels.append(
+                    {
+                        "channel": index,
+                        "name": f"通道 {index}" + (f"（{mapped_id}）" if mapped_id else ""),
+                        "channel_id": mapped_id,
+                    }
+                )
+            return {
+                "host": self.settings.dahua_nvr_host,
+                "port": self.settings.dahua_nvr_port,
+                "channel_count": count,
+                "device_type": int(info.nDVRType),
+                "disk_count": int(info.nDiskNum),
+                "alarm_in": int(info.nAlarmInPortNum),
+                "alarm_out": int(info.nAlarmOutPortNum),
+                "serial_number": decode_native_text(info.sSerialNumber),
+                "channels": channels,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+            }
+
+    # ---------- 录像查询 ----------
+
+    @staticmethod
+    def _record_to_dict(
+        info: NET_RECORDFILE_INFO, tz_offset: str
+    ) -> dict[str, Any] | None:
+        start = net_time_to_datetime(info.starttime, tz_offset)
+        end = net_time_to_datetime(info.endtime, tz_offset)
+        if start is None or end is None or end < start:
+            return None
+        duration = (end - start).total_seconds()
+        return {
+            "channel": int(info.ch),
+            "name": decode_native_text(info.filename),
+            "start_time": format_utc(start),
+            "end_time": format_utc(end),
+            "duration_sec": round(duration, 3),
+            "file_size_kb": int(info.size),
+            "file_size": int(info.size) * 1024,
+            "framenum": int(info.framenum),
+            "record_type": int(info.nRecordFileType),
+            "important": bool(info.bImportantRecID),
+            "stream_index": int(info.bRecType),
+        }
+
+    def query_records(
+        self,
+        channel: int,
+        start: datetime,
+        end: datetime,
+        *,
+        stream_type: str | None = None,
+    ) -> dict[str, Any]:
+        if channel < 0:
+            raise ValueError("channel 不能为负数")
+        stream = (stream_type or self.settings.dahua_nvr_stream_type or "main").lower()
+        if stream not in STREAM_TYPE_VALUES:
+            raise ValueError("stream_type 仅支持 main 或 sub")
+        started = time.perf_counter()
+        start_nt = to_net_time(start, self.settings.dahua_nvr_tz_offset)
+        end_nt = to_net_time(end, self.settings.dahua_nvr_tz_offset)
+        with self._session() as (sdk, login_id, _info):
+            self._set_stream_type(sdk, login_id, stream)
+            records = (NET_RECORDFILE_INFO * _MAX_RECORDS)()
+            count = ctypes.c_int(0)
+            max_len = ctypes.sizeof(NET_RECORDFILE_INFO) * _MAX_RECORDS
+            ok = sdk.dll.CLIENT_QueryRecordFile(
+                login_id,
+                int(channel),
+                EM_QUERY_RECORD_TYPE_ALL,
+                ctypes.pointer(start_nt),
+                ctypes.pointer(end_nt),
+                None,
+                ctypes.cast(records, ctypes.c_void_p),
+                int(max_len),
+                ctypes.pointer(count),
+                max(1000, self.settings.dahua_nvr_timeout_sec * 1000),
+                0,  # bTime=false，与官方 Demo 一致
+            )
+            if not ok:
+                code = sdk.last_error()
+                if (int(code) & 0xFFFFFFFF) == 0x80000018:
+                    return {
+                        "channel": int(channel),
+                        "stream_type": stream,
+                        "records": [],
+                        "count": 0,
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+                    }
+                raise DahuaApiError(
+                    f"查询大华 NVR 录像失败：{friendly_sdk_error(code)}", code=code
+                )
+            total = max(0, min(int(count.value), _MAX_RECORDS))
+            result: list[dict[str, Any]] = []
+            for index in range(total):
+                item = self._record_to_dict(
+                    records[index], self.settings.dahua_nvr_tz_offset
+                )
+                if item is not None:
+                    result.append(item)
+            result.sort(key=lambda rec: (rec["start_time"], rec["name"]))
+            return {
+                "channel": int(channel),
+                "stream_type": stream,
+                "records": result,
+                "count": len(result),
+                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 1),
+            }
+
+    # ---------- 按时间下载 ----------
+
+    def download_by_time(
+        self,
+        channel: int,
+        start: datetime,
+        end: datetime,
+        dest_path: str | Path,
+        *,
+        stream_type: str | None = None,
+        progress_cb: Any = None,
+        cancel_event: threading.Event | None = None,
+        timeout_sec: int | None = None,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """调用 CLIENT_DownloadByTimeEx 下载录像（SDK 输出 .dav 文件）。
+
+        返回下载统计（不含凭据）；失败时清理残留文件并抛出可读异常。
+        """
+        if channel < 0:
+            raise ValueError("channel 不能为负数")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest.unlink()
+        stream = (stream_type or self.settings.dahua_nvr_stream_type or "main").lower()
+        if stream not in STREAM_TYPE_VALUES:
+            raise ValueError("stream_type 仅支持 main 或 sub")
+        timeout = int(timeout_sec or self.settings.dahua_download_timeout_sec)
+        size_limit = int(max_bytes or self.settings.dahua_download_max_bytes)
+        start_nt = to_net_time(start, self.settings.dahua_nvr_tz_offset)
+        end_nt = to_net_time(end, self.settings.dahua_nvr_tz_offset)
+        ctx = _DownloadContext()
+        callback_key = _register_callback(ctx)
+        handle = 0
+        started = time.perf_counter()
+        started_mono = time.monotonic()
+        last_report = -1
+        timed_out = False
+        stopped = False
+        with self._session() as (sdk, login_id, _info):
+            try:
+                self._set_stream_type(sdk, login_id, stream)
+                handle = int(
+                    sdk.dll.CLIENT_DownloadByTimeEx(
+                        login_id,
+                        int(channel),
+                        EM_QUERY_RECORD_TYPE_ALL,
+                        ctypes.pointer(start_nt),
+                        ctypes.pointer(end_nt),
+                        _ansi_bytes(str(dest)),
+                        _download_callback,
+                        ctypes.c_void_p(callback_key),
+                        None,
+                        None,
+                        None,
+                    )
+                )
+                if not handle:
+                    code = sdk.last_error()
+                    raise DahuaApiError(
+                        f"启动大华 NVR 按时间下载失败：{friendly_sdk_error(code)}",
+                        code=code,
+                    )
+                deadline = time.monotonic() + max(1, timeout)
+                while not ctx.done.wait(0.1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DahuaDownloadCancelled("用户取消大华 NVR 下载")
+                    total_kb = ctx.total_kb
+                    down_kb = ctx.downloaded_kb
+                    total = ctypes.c_int(0)
+                    down = ctypes.c_int(0)
+                    if sdk.dll.CLIENT_GetDownloadPos(
+                        ctypes.c_int64(handle), ctypes.pointer(total), ctypes.pointer(down)
+                    ):
+                        if int(total.value) > 0:
+                            total_kb = int(total.value)
+                            ctx.total_kb = total_kb
+                        if int(down.value) >= 0:
+                            down_kb = int(down.value)
+                            ctx.downloaded_kb = down_kb
+                    if dest.is_file():
+                        size = dest.stat().st_size
+                        if size > size_limit:
+                            raise DahuaApiError(
+                                f"下载文件超过大小上限（{size_limit // (1024 * 1024)} MB）"
+                            )
+                    if progress_cb is not None:
+                        elapsed_now = time.monotonic() - started_mono
+                        pct = (
+                            min(99, int(down_kb * 100 / total_kb))
+                            if total_kb > 0
+                            else min(90, int(elapsed_now / max(1, timeout) * 90))
+                        )
+                        if pct != last_report:
+                            last_report = pct
+                            progress_cb(pct, f"大华 NetSDK 下载中：{down_kb}/{total_kb} KB")
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                if timed_out:
+                    raise DahuaSdkTimeout(
+                        f"大华 NVR 下载超时（{timeout} 秒），已停止下载"
+                    )
+                if ctx.failed:
+                    raise DahuaApiError(f"大华 NVR 下载失败：{ctx.failed}")
+            finally:
+                if handle:
+                    try:
+                        sdk.dll.CLIENT_StopDownload(ctypes.c_int64(handle))
+                        stopped = True
+                    except Exception:
+                        pass
+                _unregister_callback(callback_key)
+                if sys.exc_info()[0] is not None:
+                    try:
+                        dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        elapsed = max(0.0, time.perf_counter() - started)
+        if not dest.is_file() or dest.stat().st_size <= 0:
+            dest.unlink(missing_ok=True)
+            raise DahuaApiError("大华 NVR 下载完成但未生成有效录像文件")
+        size_bytes = dest.stat().st_size
+        if size_bytes > size_limit:
+            dest.unlink(missing_ok=True)
+            raise DahuaApiError(
+                f"下载文件超过大小上限（{size_limit // (1024 * 1024)} MB）"
+            )
+        media_duration = max(0.0, (end - start).total_seconds())
+        return {
+            "path": str(dest),
+            "size_bytes": size_bytes,
+            "elapsed_sec": round(elapsed, 3),
+            "download_speed_bps": round(size_bytes / elapsed, 1) if elapsed > 0 else None,
+            "download_speed_ratio": round(media_duration / elapsed, 2)
+            if elapsed > 0
+            else None,
+            "media_duration_sec": round(media_duration, 3),
+            "total_kb": ctx.total_kb,
+            "downloaded_kb": ctx.downloaded_kb,
+            "stream_type": stream,
+            "stopped": stopped,
+        }
