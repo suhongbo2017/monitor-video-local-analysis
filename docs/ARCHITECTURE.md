@@ -9,7 +9,7 @@
 2. GB28181 国标：VPS 上 MiBeeNvr API 单路取流 → 临时录制 → BYE → 录制列表 → 下载 → 登记视频 → 删除 MiBeeNvr 上该录像并复核（VPS 不保存录像）→ 本地人形检测；
 3. NVR 已保存录像：按通道 + 起止时间查询设备侧 `RecordInfo` → 单路回放/下载拉取 → 等待新录制落盘 → 下载 → 登记视频（`source_ref.origin=nvr_history`）→ 删除 MiBeeNvr 上该录像并复核 → 同一人形检测流水线；设备 0 帧/BYE/超时则停止拉取并返回明确错误与手动兜底。
 4. 本地存储：`data/videos/` 源视频总量硬上限 1GB，超限淘汰最旧已完成分析视频；分析成功后立即删除源视频，保留 DB 结果、缩略图、抽帧与标注图；页面/API 展示占用。
-5. 人形活动索引（按需扫描）：按通道+起止时间分块串行经 MiBeeNvr 回放拉取 NVR 已保存录像，固定 1 fps 采样人形检测，相邻检出间隔 ≤30 秒合并为活动段，结果/分块覆盖写 SQLite；已完成分块复用缓存、支持增量与断点续扫/取消；单次扫描范围 ≤24 小时。
+5. 人形活动索引（按需扫描）：按通道+起止时间分块，单路 fetch 严格串行经 MiBeeNvr 回放拉取 NVR 已保存录像（单端口 30000 同一时刻只允许一路）；固定 1 fps 采样人形检测，相邻检出间隔 ≤30 秒合并为活动段，结果/分块覆盖写 SQLite；分块流水线重叠：当前块 fetch 结束后释放单路锁，后台 worker 下载/立即删除 VPS 录像/批量 SSH 复核/拼接/抽帧/检测/写库与下一块 fetch 并行（不并发两个 fetch）；仅后处理完成后才标记分块 succeeded/覆盖；已完成分块复用缓存、支持增量与断点续扫/取消；单次扫描范围 ≤24 小时。
 6. 活动片段播放：按活动段起止时间经 MiBeeNvr 原样拉取原始 MP4（H.265 不转码）到 `data/playback/`，提供 inline `<video>` 文件（支持 Range）与原始文件下载；浏览器不支持 H.265 时页面提示并引导下载原文件；播完/关闭 DELETE + TTL 清理。
 7. 任意时间段下载：按通道+任意起止时间（单次 ≤10 分钟、默认大小上限 200 MB）原样拉取原始 MP4 到 `data/downloads/` 并提供附件下载；完整下载响应完成后立即清理本地临时文件，失败/取消/闲置由 TTL 清理；所有新拉取产生的 VPS 录像下载后立即删除并复核。
 8. **流量边界**：所有视频流量只走本机 FastAPI 与 VPS `47.116.199.150` 的 MiBeeNvr 国标平台（SSH 隧道 `127.0.0.1:19090`），**不调用乐橙云**；不得修改 VPS 配置/端口/auto-INVITE/安全组。新功能与现有路径共用全局串行操作锁，同一时刻只允许 1 路 NVR 拉流/检测。
@@ -31,7 +31,7 @@ FastAPI (app/main.py)
   │        ├─ 结果：SQLite analyses / frames / detections
   │        └─ 存储：VideoStorage (app/storage.py) 上限淘汰 + 分析后删源视频
   ├─ 人形活动 / 播放 / 下载 ── ActivityService (app/activity.py)
-  │        ├─ 扫描：分块覆盖计划（activity_scan_chunks）→ NVR 窗口拉取（pipeline.fetch_nvr_window）
+  │        ├─ 扫描：分块覆盖计划（activity_scan_chunks）→ 阶段 1 单路 fetch（pipeline.fetch_nvr_window_records，持 operation_lock）→ 阶段 2 后台 worker 下载/删除/SSH复核/拼接/抽帧/检测/写库（pipeline.download_nvr_recordings + activity worker，不持 fetch 锁，与下一块 fetch 重叠）
   │        │        → 1fps 抽帧 + 本地人形检测 → 活动段合并（activity_segments，≤30s 间隔）
   │        ├─ 播放：原样拉取原始 MP4 → data/playback/<id>.mp4（temp_media，不转码）
   │        ├─ 下载：时间段校验/原始 MP4 → data/downloads/<id>.mp4（temp_media，不转码）
@@ -66,7 +66,7 @@ FastAPI (app/main.py)
 | `app/storage.py` | 本地 `data/videos/` 占用统计、1GB 硬上限淘汰、分析成功后删除源视频（保留结果/缩略图/帧/标注图）；`delete_video_completely` 删除视频归属源文件/缩略图/抽帧/标注图与 DB 记录（路径越界/非归属路径跳过，文件删除失败保持 DB 不变） |
 | `app/main.py` | `create_app()` 工厂、lifespan 启动恢复/存储上限检查/关闭客户端、全部 API 路由（含 `/api/storage`）、响应序列化（`file_available/file_url`）、错误映射、媒体/静态文件 |
 | `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 恢复开关并校验 + 落盘轮询 + 下载导入 + VPS 删除复核 + 分析）、`run_gb_import`（已有录制下载导入 + VPS 删除复核）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + VPS 删除复核 + 分析）；`operation_lock` 全局串行锁；`resolve_gb_channel` / `fetch_nvr_window`（扫描/播放/下载共用单路窗口拉取：回放/下载、等待落盘、原始下载、立即删 VPS 录像并复核、取消/失败清理，不转码） |
-| `app/activity.py` | 人形活动索引（固定 1fps、≤30s 合并、分块覆盖/复用/断点续扫/取消、扫描任务）、活动片段播放（原样 MP4 不转码、Range 文件服务、DELETE 清理）、任意时间段下载（≤10min、时长/大小上限、完整下载后清理）、`temp_media` 生命周期与 TTL 清理线程 |
+| `app/activity.py` | 人形活动索引（固定 1fps、≤30s 合并、分块覆盖/复用/断点续扫/取消、扫描任务；流水线重叠：单路 fetch 串行 + 单一后处理 worker 与下一块 fetch 并行、信号量限制最多 2 个已 fetch 未完成分块、取消/失败/超时清理队列与临时文件）、活动片段播放（原样 MP4 不转码、Range 文件服务、DELETE 清理）、任意时间段下载（≤10min、时长/大小上限、完整下载后清理）、`temp_media` 生命周期与 TTL 清理线程 |
 | `app/db.py` | SQLite schema 与数据访问：videos（含 `file_deleted_at/file_deleted_reason`）、tasks、analyses、frames、detections、activity_segments、activity_scan_chunks、temp_media；WAL + 每操作独立连接；启动恢复中断任务（含扫描分块）；存储淘汰候选查询；`rename_video`（仅 original_name）、`list_active_video_tasks`/`has_running_analysis`（删除 409 策略）、`delete_video_records`（单事务删除视频/分析/帧/检测/任务） |
 | `app/videos.py` | 上传/本地导入副本管理、容量预留与超限淘汰、托管文件登记、元数据与缩略图、失败清理（GB 下载复用登记能力） |
 | `app/media.py` | 定位 ffmpeg（`FFMPEG_BINARY` > `imageio-ffmpeg` > PATH）；`ffmpeg -i` 探测时长/分辨率/旋转；缩略图；按 fps 抽帧；中文错误 |
@@ -126,7 +126,7 @@ FastAPI (app/main.py)
 | GET | `/api/videos/{video_id}/export` | `format=json|csv`、`analysis_id`、`only_with_person`；附件下载 |
 | GET | `/api/tasks` | `limit`、`type=analysis|gb28181_capture|gb28181_import|gb28181_history` |
 | GET | `/api/tasks/{task_id}` | 任务状态/进度/消息/结果/错误 |
-| GET | `/api/gb28181/status` | 恒 200：`{configured, base_url, default_record_seconds, max_record_seconds, recording_wait_sec, timeout_sec, history_timeout_sec, history_max_fetch_sec, missing[], message}`；**绝不返回用户名/密码** |
+| GET | `/api/gb28181/status` | 恒 200：`{configured, base_url, default_record_seconds, max_record_seconds, recording_wait_sec, timeout_sec, history_timeout_sec, history_timeout_margin_sec, history_timeout_max_sec, history_max_fetch_sec, missing[], message}`；**绝不返回用户名/密码** |
 | GET | `/api/gb28181/channels` | 读取 MiBeeNvr 设备与通道：`{configured, devices[], channels[], count}`；未配置 503、上游错误 502 |
 | POST | `/api/gb28181/channels/{channel_id}/invite` | 手动单路 INVITE：`{status, device_id, channel_id}`；上游错误 502 |
 | POST | `/api/gb28181/channels/{channel_id}/bye` | 手动 BYE：`{status, channel_id}`；上游错误 502 |
@@ -171,7 +171,7 @@ FastAPI (app/main.py)
 2. `POST /api/gb28181/channels/{id}/records/fetch` 校验参数、`mode`（playback/download），按 `MIBEENVR_HISTORY_MAX_FETCH_SEC` 从 start 截断窗口；创建 `gb28181_history` 后台任务。
 3. 后台任务读取通道/摄像头，记录拉取前录制 ID 基线；`POST /api/gb28181/channels/{id}/playback|download` 启动单路拉取。
 3.5 启动前先按请求窗口调用 `list_channel_records` 检查是否有已保存录像（无录像立即失败并提示，不启动回放/下载）；若该通道当前存在残留活动会话（上次进程异常退出等），先调用 `DELETE .../playback|download` 并确认 `active=false` 后继续。
-4. 按 `MIBEENVR_POLL_INTERVAL_SEC` 轮询 `GET .../playback|download` 的 `active/frames`，最长 `MIBEENVR_HISTORY_TIMEOUT_SEC`；超时/状态异常仍在活动时 `DELETE .../playback|download` 清理；0 帧结束或超时立即失败并返回中文错误 + 手动兜底提示（提示从 MiBeeNvr/客户端导出后本地导入）。
+4. 按 `MIBEENVR_POLL_INTERVAL_SEC` 轮询 `GET .../playback|download` 的 `active/frames`，超时默认动态计算为 `请求窗口 + MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC`（默认 30 秒），并受 `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC`（默认 1800 秒）上限约束；`MIBEENVR_HISTORY_TIMEOUT_SEC>0` 时为显式固定超时（兼容旧配置）。超时/状态异常仍在活动时 `DELETE .../playback|download` 清理；0 帧结束或超时立即失败并返回中文错误 + 手动兜底提示（提示从 MiBeeNvr/客户端导出后本地导入）。
 5. 观测到帧且会话结束后，等待新录制 ID 落盘（`MIBEENVR_RECORDING_WAIT_SEC`）；未发现新可下载片段则失败。
 6. 复用 `_process_gb_recordings` 下载、登记（`source=gb28181`，`source_ref.origin=nvr_history`）、删除 VPS 上对应录像并复核、按需调用 `_execute_analysis`（成功后删除本地源视频）；结果写入任务 `result`。
 7. 当前 VPS 实测：设备侧 playback/download 在 30 秒内 0 帧后被 MiBeeNvr 回收/BYE，无新录制；因此真实拉取走失败分支并展示手动兜底，设备恢复后同一流程自动成功。
@@ -195,5 +195,5 @@ FastAPI (app/main.py)
 - 活动扫描临时文件：`data/tmp/activity_<task>_<chunk>/`（原始下载片段 + 抽帧），分块结束即删；不写入 `data/videos/`、不建立 `videos` 记录。
 - 播放临时文件：`data/playback/<playback_id>.mp4`；下载临时文件：`data/downloads/<download_id>.mp4`；登记在 `temp_media`，不占用 `data/videos` 1GB 配额，`data/` 已忽略不提交。
 - 清理：播放结束/关闭 → `DELETE /api/activity/play/{id}`；下载完整 GET 完成 → BackgroundTask 立即删除本地临时文件（`delete_reason=download_completed`）；Range/取消/失败/闲置 → `DELETE` 或 TTL 清理线程（`CLEANUP_INTERVAL_SEC` 周期，`PLAYBACK_TTL_SEC`/`DOWNLOAD_TTL_SEC` 到期）与服务启动清理；遗留 `data/tmp/{activity_,play_,down_,nvr_}*` 由清理函数按 TTL/1 小时清理。
-- VPS 不留存：扫描/播放/下载每次拉取产生的录制片段在本地下载成功后立即调用 `delete_recording`（DELETE + 404 复核 + SSH 文件不存在确认）；超限/下载失败也会尽力删除本次 VPS 录像；删除失败任务失败并清理本地临时文件（不静默成功）。
-- 流量与串行：新任务与现有 GB 任务共用 `pipeline.operation_lock`，同一时刻只执行 1 路 NVR 拉流/检测；不调用乐橙云。
+- VPS 不留存：扫描/播放/下载每次拉取产生的录制片段在本地下载成功后立即调用 `delete_recording`（DELETE + 404 复核 + SSH 文件不存在确认）；活动扫描单块多片段的 SSH 文件复核合并为一次批量调用（`verify_remote_files_deleted`）；超限/下载失败/取消/超时也会清理本次已发现与未下载的 VPS 录像；删除失败任务失败并清理本地临时文件（不静默成功）。
+- 流量与串行：新任务与现有 GB 任务共用 `pipeline.operation_lock`。活动扫描流水线中 `operation_lock` 只覆盖单路 fetch 阶段（`fetch_nvr_window_records`），单端口同一时刻仍只允许 1 路 fetch；fetch 结束并登记新录制归属后释放锁，由单一后台 worker 执行 HTTP 下载/立即 API 删除/批量 SSH 复核/拼接/抽帧/检测/写库，与下一块 fetch 重叠。worker 不并发执行两个 fetch、不并行多通道；最多 2 个已 fetch 未完成后处理的分块（`Semaphore(2)`）以限制 VPS 未删除录像、本地临时空间（`data/tmp/activity_*`，每块结束即删）与 ffmpeg/检测资源。仅抽帧/检测/片段合并完成后才写 `activity_scan_chunks.status=succeeded` 计入覆盖；用户播放/下载仍经 `operation_lock` 排队，与后台 worker 的 HTTP 下载/检测可共存。不调用乐橙云。

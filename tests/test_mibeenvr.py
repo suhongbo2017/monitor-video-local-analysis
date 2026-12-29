@@ -330,6 +330,45 @@ def test_error_mapping_redacts_credentials_and_never_logs_header(tmp_path: Path)
     assert not dest.exists()
 
 
+def test_delete_recording_deferred_remote_verification_batch(tmp_path: Path):
+    from conftest import FakeRemoteFiles
+
+    paths = {
+        "rec-1": "/var/lib/mibee-nvr/gb-x/202612/28/09/clip-1.mp4",
+        "rec-2": "/var/lib/mibee-nvr/gb-x/202612/28/09/clip-2.mp4",
+    }
+    deleted: set[str] = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rec_id = request.url.path.rstrip("/").split("/")[-1]
+        if request.method == "GET":
+            if rec_id in deleted:
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(
+                200, json={"id": rec_id, "file_path": paths[rec_id], "merge_path": ""}
+            )
+        if request.method == "DELETE":
+            deleted.add(rec_id)
+            return httpx.Response(200, json={"status": "deleted"})
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    remote_files = FakeRemoteFiles(list(paths.values()))
+    client = _client(tmp_path, handler)
+    client._remote_files = remote_files
+    deferred: list[str] = []
+    for rec_id in paths:
+        result = client.delete_recording(rec_id, verify_remote_files=False)
+        assert result["verified"] is True
+        assert result["remote_paths"] == [paths[rec_id]]
+        # 延后复核：API 删除成功但尚未执行 SSH 检查
+        assert paths[rec_id] in remote_files.paths
+        deferred.extend(result["remote_paths"])
+    summary = client.verify_remote_files_deleted(deferred)
+    assert summary == {"remote_files_checked": 2, "remote_removed_via_ssh": 2}
+    assert remote_files.remove_calls == list(paths.values())
+    assert remote_files.paths == set()
+
+
 def test_delete_recording_api_verification_and_ssh_fallback(tmp_path: Path):
     from conftest import FakeRemoteFiles
 

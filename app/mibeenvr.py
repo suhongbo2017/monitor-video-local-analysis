@@ -579,12 +579,16 @@ class MiBeeNvrClient:
                 f"保存录像文件失败：{type(exc).__name__}"
             ) from exc
 
-    def delete_recording(self, recording_id: str) -> dict[str, Any]:
+    def delete_recording(
+        self, recording_id: str, *, verify_remote_files: bool = True
+    ) -> dict[str, Any]:
         """删除 MiBeeNvr 上的录像并确认 DB 记录与 VPS 磁盘文件均已消失。
 
         优先使用 MiBeeNvr API `DELETE /api/recordings/{id}`；若 API 不可用（405/501）
         或 API 删除后文件仍留在磁盘，则通过现有 SSH 配置兜底删除并再次校验。
         任何一步失败都会抛出 MiBeeNvrError，不静默当作成功。
+        `verify_remote_files=False` 时仅完成 API 删除与 404 复核，返回待 SSH 复核的
+        `remote_paths`，供调用方在批量下载后一次 SSH 校验，减少往返开销。
         """
         recording = validate_identifier(recording_id, "录像 ID")
         path = f"/api/recordings/{quote(recording, safe='')}"
@@ -650,32 +654,59 @@ class MiBeeNvrClient:
                     f"删除 MiBeeNvr 录像 {recording} 失败：删除接口返回成功但录像记录仍然存在"
                 )
             if not existed_before and not file_paths:
-                return {
+                result = {
                     "status": "already_deleted",
                     "recording_id": recording,
                     "verified": True,
                     "remote_files_checked": 0,
                     "remote_removed_via_ssh": 0,
                 }
+                if not verify_remote_files:
+                    result["remote_paths"] = []
+                return result
 
         remote_removed = 0
-        for remote_path in file_paths:
+        if verify_remote_files:
             try:
-                if self._remote_files.exists(remote_path):
-                    # MiBeeNvr 删除接口的磁盘删除是非致命的；文件仍在时通过 SSH 兜底删除
-                    self._remote_files.remove(remote_path)
-                    remote_removed += 1
-                    if self._remote_files.exists(remote_path):
-                        raise RemoteFilesError("SSH 删除后 VPS 录像文件仍然存在")
+                remote_removed = self._verify_remote_paths(file_paths)
             except Exception as exc:
                 raise MiBeeNvrError(
                     f"删除 MiBeeNvr 录像 {recording} 后确认 VPS 文件不存在失败：{self._clean(exc)}"
                 ) from exc
 
-        return {
+        result = {
             "status": "deleted_via_ssh" if api_unavailable else "deleted",
             "recording_id": recording,
             "verified": True,
-            "remote_files_checked": len(file_paths),
+            "remote_files_checked": len(file_paths) if verify_remote_files else 0,
             "remote_removed_via_ssh": remote_removed,
+        }
+        if not verify_remote_files:
+            result["remote_paths"] = list(file_paths)
+        return result
+
+    def _verify_remote_paths(self, file_paths: list[str]) -> int:
+        if not file_paths:
+            return 0
+        existing = self._remote_files.existing_many(file_paths)
+        if not existing:
+            return 0
+        # MiBeeNvr 删除接口的磁盘删除是非致命的；文件仍在时通过 SSH 兜底删除并复核
+        self._remote_files.remove_many(existing)
+        if self._remote_files.existing_many(existing):
+            raise RemoteFilesError("SSH 删除后 VPS 录像文件仍然存在")
+        return len(existing)
+
+    def verify_remote_files_deleted(self, paths: list[str]) -> dict[str, int]:
+        """批量通过 SSH 复核/兜底删除 VPS 录像文件（用于单块多片段的统一清理校验）。"""
+        targets = [str(path) for path in paths if str(path or "").strip()]
+        try:
+            removed = self._verify_remote_paths(targets)
+        except Exception as exc:
+            raise MiBeeNvrError(
+                f"确认 VPS 录像文件不存在失败：{self._clean(exc)}"
+            ) from exc
+        return {
+            "remote_files_checked": len(targets),
+            "remote_removed_via_ssh": removed,
         }

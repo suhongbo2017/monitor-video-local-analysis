@@ -2154,7 +2154,7 @@
     return {
       sampleFps: Number(cfg.sample_fps ?? 1),
       mergeGap: Number(cfg.merge_gap_sec ?? 30),
-      chunkSec: Number(cfg.chunk_sec ?? 60),
+      chunkSec: Number(cfg.chunk_sec ?? 300),
       scanMaxHours: scanHours,
       scanMaxSec: Number(cfg.scan_max_sec ?? scanHours * 3600),
       playbackMaxSec: Number(cfg.playback_max_sec ?? 600),

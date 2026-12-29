@@ -103,11 +103,14 @@ class Settings:
     mibeenvr_recording_wait_sec: int = 30
     mibeenvr_poll_interval_sec: float = 1.0
     # NVR 已保存录像（设备侧 RecordInfo + 回放/下载拉取）：等待超时与单次最大拉取时长
-    mibeenvr_history_timeout_sec: int = 45
+    # 0 = 按实际请求窗口动态计算：窗口 + margin，并受 max 上限约束；>0 = 显式固定超时
+    mibeenvr_history_timeout_sec: int = 0
+    mibeenvr_history_timeout_margin_sec: int = 30
+    mibeenvr_history_timeout_max_sec: int = 1800
     mibeenvr_history_max_fetch_sec: int = 120
 
     # 人形活动索引扫描（固定 1fps 采样；分块时长；单次扫描最大窗口≤24 小时）
-    activity_chunk_sec: int = 60
+    activity_chunk_sec: int = 300
     activity_scan_max_hours: int = 24
     # 活动片段浏览器播放（原样 H.265 不转码；超长按时长上限截断并提示；临时文件 TTL 自动清理）
     playback_max_sec: int = 600
@@ -174,8 +177,16 @@ class Settings:
             raise ConfigError("MIBEENVR_RECORDING_WAIT_SEC 必须在 1 到 600 之间")
         if not (0.05 <= self.mibeenvr_poll_interval_sec <= 10.0):
             raise ConfigError("MIBEENVR_POLL_INTERVAL_SEC 必须在 0.05 到 10 之间")
-        if not (1 <= self.mibeenvr_history_timeout_sec <= 600):
-            raise ConfigError("MIBEENVR_HISTORY_TIMEOUT_SEC 必须在 1 到 600 之间")
+        if not (0 <= self.mibeenvr_history_timeout_sec <= 3600):
+            raise ConfigError(
+                "MIBEENVR_HISTORY_TIMEOUT_SEC 必须在 0 到 3600 之间（0=按窗口动态计算）"
+            )
+        if not (0 <= self.mibeenvr_history_timeout_margin_sec <= 600):
+            raise ConfigError(
+                "MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC 必须在 0 到 600 之间"
+            )
+        if not (1 <= self.mibeenvr_history_timeout_max_sec <= 3600):
+            raise ConfigError("MIBEENVR_HISTORY_TIMEOUT_MAX_SEC 必须在 1 到 3600 之间")
         if not (1 <= self.mibeenvr_history_max_fetch_sec <= 3600):
             raise ConfigError("MIBEENVR_HISTORY_MAX_FETCH_SEC 必须在 1 到 3600 之间")
         if not (2 <= self.activity_chunk_sec <= 600):
@@ -431,12 +442,18 @@ class Settings:
                 merged, "MIBEENVR_POLL_INTERVAL_SEC", 1.0
             ),
             mibeenvr_history_timeout_sec=_env_int(
-                merged, "MIBEENVR_HISTORY_TIMEOUT_SEC", 45
+                merged, "MIBEENVR_HISTORY_TIMEOUT_SEC", 0
+            ),
+            mibeenvr_history_timeout_margin_sec=_env_int(
+                merged, "MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC", 30
+            ),
+            mibeenvr_history_timeout_max_sec=_env_int(
+                merged, "MIBEENVR_HISTORY_TIMEOUT_MAX_SEC", 1800
             ),
             mibeenvr_history_max_fetch_sec=_env_int(
                 merged, "MIBEENVR_HISTORY_MAX_FETCH_SEC", 120
             ),
-            activity_chunk_sec=_env_int(merged, "ACTIVITY_CHUNK_SEC", 60),
+            activity_chunk_sec=_env_int(merged, "ACTIVITY_CHUNK_SEC", 300),
             activity_scan_max_hours=_env_int(merged, "ACTIVITY_SCAN_MAX_HOURS", 24),
             playback_max_sec=_env_int(merged, "PLAYBACK_MAX_SEC", 600),
             playback_ttl_sec=_env_int(merged, "PLAYBACK_TTL_SEC", 300),

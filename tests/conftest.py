@@ -48,7 +48,10 @@ _ENV_KEYS = (
     "MIBEENVR_RECORDING_WAIT_SEC",
     "MIBEENVR_POLL_INTERVAL_SEC",
     "MIBEENVR_HISTORY_TIMEOUT_SEC",
+    "MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC",
+    "MIBEENVR_HISTORY_TIMEOUT_MAX_SEC",
     "MIBEENVR_HISTORY_MAX_FETCH_SEC",
+    "ACTIVITY_CHUNK_SEC",
     "MIBEENVR_TUNNEL_ENABLED",
     "MIBEENVR_TUNNEL_HOST",
     "MIBEENVR_TUNNEL_USER",
@@ -83,8 +86,11 @@ def build_settings(tmp_path: Path, **extra: Any) -> Settings:
         "MIBEENVR_MAX_RECORD_SECONDS": 300,
         "MIBEENVR_RECORDING_WAIT_SEC": 5,
         "MIBEENVR_POLL_INTERVAL_SEC": 1.0,
-        "MIBEENVR_HISTORY_TIMEOUT_SEC": 45,
+        "MIBEENVR_HISTORY_TIMEOUT_SEC": 0,
+        "MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC": 30,
+        "MIBEENVR_HISTORY_TIMEOUT_MAX_SEC": 1800,
         "MIBEENVR_HISTORY_MAX_FETCH_SEC": 120,
+        "ACTIVITY_CHUNK_SEC": 300,
         "MIBEENVR_TUNNEL_ENABLED": False,
         "MIBEENVR_REMOTE_STORAGE_DIR": "/var/lib/mibee-nvr",
         "TASK_WORKERS": 1,
@@ -182,6 +188,13 @@ class FakeRemoteFiles:
         if self.remove_errors:
             raise RuntimeError(self.remove_errors.pop(0))
         self.paths.discard(path)
+
+    def existing_many(self, paths: list[str]) -> list[str]:
+        return [path for path in paths if path in self.paths]
+
+    def remove_many(self, paths: list[str]) -> None:
+        for path in paths:
+            self.remove(path)
 
 
 @pytest.fixture

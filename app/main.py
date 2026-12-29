@@ -314,6 +314,8 @@ def create_app(
             "recording_wait_sec": settings.mibeenvr_recording_wait_sec,
             "timeout_sec": settings.mibeenvr_timeout_sec,
             "history_timeout_sec": settings.mibeenvr_history_timeout_sec,
+            "history_timeout_margin_sec": settings.mibeenvr_history_timeout_margin_sec,
+            "history_timeout_max_sec": settings.mibeenvr_history_timeout_max_sec,
             "history_max_fetch_sec": settings.mibeenvr_history_max_fetch_sec,
             "missing": missing,
             "message": None

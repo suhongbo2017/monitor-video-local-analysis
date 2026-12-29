@@ -3,7 +3,7 @@
 约束（item 58 / item 61）：
 - 所有视频流量只经本机 FastAPI 与 VPS MiBeeNvr 国标平台（SSH 隧道），不调用任何乐橙云接口；
 - 固定 1 fps 采样做人形检测；相邻检出间隔 ≤30 秒合并为同一活动段；
-- 扫描按需触发，单通道单次最多 24 小时，按 60 秒（可配置）分块串行；已完成分块可复用、失败/取消可续扫；
+- 扫描按需触发，单通道单次最多 24 小时，按 300 秒（可配置）分块串行；已完成分块可复用、失败/取消可续扫；
 - 播放/下载均原样拉取 MiBeeNvr 原始 MP4（H.265 不转码），单次最长 10 分钟；
 - 同一时刻只允许 1 路串行拉流/检测（共用 pipeline.operation_lock）；
 - VPS 不留存录像：下载成功后立即删除 MiBeeNvr 上对应录像并复核；本地临时文件用后/TTL 清理。
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import queue
 import re
 import shutil
 import threading
@@ -165,6 +166,18 @@ def merge_intervals(
         else:
             merged.append((start, end))
     return merged
+
+
+def _record_overlaps_window(
+    record: dict[str, Any], window_start: datetime, window_end: datetime
+) -> bool:
+    """判断设备侧录像段是否与分块窗口重叠；时间缺失/非法时保守视为重叠。"""
+    try:
+        rec_start = parse_rfc3339(record.get("start_time"), "录像开始时间")
+        rec_end = parse_rfc3339(record.get("end_time"), "录像结束时间")
+    except ValueError:
+        return True
+    return rec_end > window_start and rec_start < window_end
 
 
 def subtract_intervals(
@@ -700,6 +713,7 @@ class ActivityService:
         combined_video: Path,
         model_name: str,
         detector: Any,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         """抽帧（1fps）+ 人形检测；返回 (分块内合并后的片段, 采样帧数, 检出帧数)。"""
         exe = resolve_ffmpeg(self.settings)
@@ -720,6 +734,8 @@ class ActivityService:
         positives: list[dict[str, Any]] = []
         samples_total = 0
         for frame in extracted:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled("用户取消")
             if frame.timestamp_sec >= duration_sec - 1e-9:
                 continue
             try:
@@ -751,6 +767,8 @@ class ActivityService:
                         "max_confidence": max_conf,
                     }
                 )
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("用户取消")
         segments = build_segments_from_positives(
             positives, chunk_start, chunk_end
         )
@@ -785,6 +803,8 @@ class ActivityService:
         frames_with_person: int,
         cancelled: bool = False,
         progress: int = 0,
+        chunk_timings: list[dict[str, Any]] | None = None,
+        wall_sec: float | None = None,
     ) -> dict[str, Any]:
         channel_id = str(params["channel_id"])
         start = str(params["start"])
@@ -831,6 +851,13 @@ class ActivityService:
             "cancelled": cancelled,
             "progress": progress,
             "message": message,
+            "pipeline": {
+                "overlap": True,
+                "fetch_concurrency": 1,
+                "post_workers": 1,
+            },
+            "wall_sec": wall_sec,
+            "chunk_timings": list(chunk_timings or []),
         }
 
     def _execute_scan(
@@ -943,9 +970,28 @@ class ActivityService:
         )
 
         # 首次需要拉流时才读取通道信息（全命中缓存不访问 VPS）。
+        # 同时一次查询待扫描范围的全部 NVR 录像索引，后续分块复用，避免每块重复 RecordInfo 往返。
+        prefetched_records: list[dict[str, Any]] | None = None
         try:
             with self._operation(cancel_event):
                 channel = self.pipeline.resolve_gb_channel(channel_id)
+                prefetch_start = min(
+                    parse_rfc3339(str(chunk["window_start"]), "扫描开始时间")
+                    for chunk in pending
+                )
+                prefetch_end = max(
+                    parse_rfc3339(str(chunk["window_end"]), "扫描结束时间")
+                    for chunk in pending
+                )
+                try:
+                    prefetched_records = self.mibee.list_channel_records(
+                        channel_id,
+                        format_rfc3339(prefetch_start),
+                        format_rfc3339(prefetch_end),
+                    )
+                except Exception:
+                    # 预查询失败时回退到逐块查询，保持原有错误提示与重试语义
+                    prefetched_records = None
         except OperationCancelled:
             # 尚未开始分块：标记全部待扫描分块为已取消并返回
             for chunk in pending:
@@ -991,184 +1037,516 @@ class ActivityService:
             raise Gb28181Error(f"加载人形检测模型失败：{message}") from exc
 
         total_pending = len(pending)
-        for index, chunk in enumerate(pending):
-            chunk_id = int(chunk["id"])
-            window_start = str(chunk["window_start"])
-            window_end = str(chunk["window_end"])
-            label = f"分块 {index + 1}/{total_pending}（{window_start} ~ {window_end}）"
+        scan_started = time.monotonic()
+        state_lock = threading.Lock()
+        stats = {
+            "scanned_chunks": 0,
+            "recordings_total": 0,
+            "frames_total": 0,
+            "frames_with_person": 0,
+        }
+        chunk_timings: dict[int, dict[str, Any]] = {}
+        abort_event = threading.Event()
+        worker_errors: list[tuple[str, Exception]] = []
+        job_queue: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
+        # 最多同时存在 2 个已 fetch 但未后处理完成的分块（1 个后台处理 + 1 个当前 fetch），
+        # 既隐藏下载/后处理耗时，又限制 VPS 未删除录像/本地临时空间与 ffmpeg/检测资源。
+        post_slots = threading.Semaphore(2)
 
-            if cancel_event.is_set():
-                for rest in pending[index:]:
-                    self.db.update_activity_scan_chunk(
-                        rest["id"], status="cancelled", error="用户取消"
+        class _CombinedCancel:
+            def is_set(self) -> bool:
+                return cancel_event.is_set() or abort_event.is_set()
+
+        combined_cancel = _CombinedCancel()
+
+        def snapshot_done() -> int:
+            with state_lock:
+                return reused_chunks + stats["scanned_chunks"]
+
+        def compute_progress(fraction: float = 0.0) -> int:
+            if total_chunks <= 0:
+                return 50
+            done = snapshot_done()
+            return max(2, min(98, 2 + int(96 * (done + fraction) / total_chunks)))
+
+        def build_timings_snapshot() -> list[dict[str, Any]]:
+            with state_lock:
+                return [
+                    dict(item)
+                    for _, item in sorted(
+                        chunk_timings.items(),
+                        key=lambda pair: str(pair[1].get("window_start") or ""),
                     )
-                result = self._build_scan_result(
-                    params=params,
-                    channel=channel,
-                    chunks=self.db.list_activity_scan_chunks(task_id=task_id),
-                    reused_chunks=reused_chunks,
-                    scanned_chunks=scanned_chunks,
-                    recordings_total=recordings_total,
-                    frames_total=frames_total_total,
-                    frames_with_person=frames_with_person_total,
-                    cancelled=True,
-                    progress=compute_progress(),
+                ]
+
+        def mark_remaining_cancelled(chunks: list[dict[str, Any]], error: str) -> None:
+            for rest in chunks:
+                self.db.update_activity_scan_chunk(
+                    rest["id"], status="cancelled", error=error
                 )
-                return result
 
-            self.db.update_activity_scan_chunk(chunk_id, status="running", error=None)
-            report(compute_progress(), f"扫描{label}：查询 NVR 已保存录像...")
-            temp_dir = self.settings.tmp_dir / f"activity_{task_id[:8]}_{chunk_id}"
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        def chunk_progress_for(
+            chunk_id: int, label: str, fraction_base: float, fraction_span: float
+        ):
+            def callback(percent: int, message: str) -> None:
+                fraction = max(0.0, min(1.0, float(percent) / 100.0))
+                report(
+                    compute_progress(fraction_base + fraction_span * fraction),
+                    f"{label}：{message}",
+                )
+
+            return callback
+
+        def process_job(job: dict[str, Any]) -> None:
+            chunk_id = int(job["chunk_id"])
+            label = str(job["label"])
+            temp_dir = Path(job["temp_dir"])
+            timing = job["timing"]
+            records = list(job["records"])
+            recordings_found = int(job["recordings_found"])
+            downloaded = False
             try:
-                chunk_start_dt = parse_rfc3339(window_start, "分块开始时间")
-                chunk_end_dt = parse_rfc3339(window_end, "分块结束时间")
-                with self._operation(cancel_event):
-                    if cancel_event.is_set():
-                        raise OperationCancelled("用户取消")
-                    try:
-                        records = self.mibee.list_channel_records(
-                            channel_id, window_start, window_end
-                        )
-                    except Exception as exc:
-                        raise Gb28181Error(
-                            f"查询 NVR 录像索引失败：{self.pipeline.error_text(exc)}"
-                        ) from exc
-                    recordings_found = len(records)
-                    new_segments = []
-                    if recordings_found == 0:
-                        self.db.update_activity_scan_chunk(
-                            chunk_id,
-                            status="succeeded",
-                            recordings_total=0,
-                            frames_total=0,
-                            frames_with_person=0,
-                            segments_count=0,
-                            error=None,
-                        )
-                    else:
-                        def chunk_progress(percent: int, message: str) -> None:
-                            fraction = max(0.0, min(1.0, float(percent) / 100.0))
-                            report(
-                                compute_progress(fraction),
-                                f"{label}：{message}",
-                            )
+                if cancel_event.is_set() or abort_event.is_set():
+                    reason = (
+                        "用户取消"
+                        if cancel_event.is_set()
+                        else "前序分块失败，扫描中止"
+                    )
+                    cleanup_errors = self.pipeline.cleanup_nvr_recordings(records)
+                    if cleanup_errors:
+                        raise Gb28181Error("；".join(cleanup_errors))
+                    self.db.update_activity_scan_chunk(
+                        chunk_id, status="cancelled", error=reason
+                    )
+                    with state_lock:
+                        timing.update(status="cancelled", error=reason)
+                    return
 
-                        pull = self.pipeline.fetch_nvr_window(
-                            channel_id,
-                            window_start,
-                            window_end,
-                            mode="playback",
-                            channel=channel,
-                            dest_dir=temp_dir,
-                            progress_cb=chunk_progress,
-                            cancel_event=cancel_event,
-                            max_bytes=self.settings.download_max_bytes,
-                        )
-                        files: list[Path] = list(pull.get("files") or [])
-                        if not files:
-                            raise Gb28181Error("拉取完成但未获得任何录像文件")
-                        exe = resolve_ffmpeg(self.settings)
-                        combined = concat_original_files(
-                            files, temp_dir / "combined.mp4", exe
-                        )
-                        if cancel_event.is_set():
-                            raise OperationCancelled("用户取消")
-                        report(
-                            compute_progress(0.9),
-                            f"{label}：1 fps 抽帧并人形检测...",
-                        )
-                        (
-                            new_segments,
-                            chunk_frames,
-                            chunk_with_person,
-                        ) = self._segment_from_detections(
-                            task_id=task_id,
-                            channel_id=channel_id,
-                            chunk_start=chunk_start_dt,
-                            chunk_end=chunk_end_dt,
-                            combined_video=combined,
-                            model_name=model_name,
-                            detector=detector,
-                        )
-                        self.db.update_activity_scan_chunk(
-                            chunk_id,
-                            status="succeeded",
-                            recordings_total=recordings_found,
-                            frames_total=chunk_frames,
-                            frames_with_person=chunk_with_person,
-                            segments_count=len(new_segments),
-                            error=None,
-                        )
-                        recordings_total += recordings_found
-                        frames_total_total += chunk_frames
-                        frames_with_person_total += chunk_with_person
-                scanned_chunks += 1
-                done_chunks += 1
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                temp_dir.mkdir(parents=True, exist_ok=True)
+                with state_lock:
+                    timing["download_start"] = round(
+                        time.monotonic() - scan_started, 3
+                    )
+                download = self.pipeline.download_nvr_recordings(
+                    records,
+                    temp_dir,
+                    camera_id=str((channel or {}).get("camera_id") or f"gb-{channel_id}"),
+                    progress_cb=chunk_progress_for(chunk_id, label, 0.1, 0.55),
+                    cancel_event=combined_cancel,
+                    max_bytes=self.settings.download_max_bytes,
+                )
+                downloaded = True
+                dl_timings = download.get("timings") or {}
+                with state_lock:
+                    timing["download_end"] = round(
+                        time.monotonic() - scan_started, 3
+                    )
+                    timing["download_sec"] = round(
+                        float(dl_timings.get("download_sec") or 0.0), 3
+                    )
+                    timing["delete_sec"] = round(
+                        float(dl_timings.get("delete_sec") or 0.0), 3
+                    )
+                    timing["ssh_verify_sec"] = round(
+                        float(dl_timings.get("ssh_verify_sec") or 0.0), 3
+                    )
+                    timing["download_details"] = dl_timings.get("records") or {}
+                files: list[Path] = list(download.get("files") or [])
+                if not files:
+                    raise Gb28181Error("拉取完成但未获得任何录像文件")
+                if cancel_event.is_set() or abort_event.is_set():
+                    raise OperationCancelled(
+                        "用户取消" if cancel_event.is_set() else "前序分块失败，扫描中止"
+                    )
+                exe = resolve_ffmpeg(self.settings)
+                combined = concat_original_files(files, temp_dir / "combined.mp4", exe)
+                report(
+                    compute_progress(0.7),
+                    f"{label}：1 fps 抽帧并人形检测...",
+                )
+                with state_lock:
+                    timing["post_start"] = round(
+                        time.monotonic() - scan_started, 3
+                    )
+                (
+                    new_segments,
+                    chunk_frames,
+                    chunk_with_person,
+                ) = self._segment_from_detections(
+                    task_id=task_id,
+                    channel_id=channel_id,
+                    chunk_start=job["chunk_start"],
+                    chunk_end=job["chunk_end"],
+                    combined_video=combined,
+                    model_name=model_name,
+                    detector=detector,
+                    cancel_event=combined_cancel,
+                )
+                # 只有抽帧/检测/片段合并全部完成后才标记分块 succeeded（覆盖），
+                # 避免进程中断/取消把未后处理分块误记为已覆盖。
+                self.db.update_activity_scan_chunk(
+                    chunk_id,
+                    status="succeeded",
+                    recordings_total=recordings_found,
+                    frames_total=chunk_frames,
+                    frames_with_person=chunk_with_person,
+                    segments_count=len(new_segments),
+                    error=None,
+                )
+                with state_lock:
+                    timing["post_end"] = round(time.monotonic() - scan_started, 3)
+                    timing["post_sec"] = round(
+                        max(0.0, float(timing["post_end"]) - float(timing["post_start"])),
+                        3,
+                    )
+                    timing.update(
+                        status="succeeded",
+                        frames=chunk_frames,
+                        frames_with_person=chunk_with_person,
+                        segments=len(new_segments),
+                    )
+                    stats["scanned_chunks"] += 1
+                    stats["recordings_total"] += recordings_found
+                    stats["frames_total"] += chunk_frames
+                    stats["frames_with_person"] += chunk_with_person
                 report(
                     compute_progress(),
                     f"{label}：完成"
                     + (
                         f"，{len(new_segments)} 个活动片段"
-                        if recordings_found > 0 and new_segments
+                        if new_segments
                         else "，未发现人形活动"
-                        if recordings_found > 0
-                        else "，该时间段无 NVR 录像"
                     ),
                 )
-            except OperationCancelled:
+            except OperationCancelled as exc:
+                reason = (
+                    "用户取消"
+                    if cancel_event.is_set()
+                    else "前序分块失败，扫描中止"
+                    if abort_event.is_set()
+                    else str(exc)
+                )
                 self.db.update_activity_scan_chunk(
-                    chunk_id, status="cancelled", error="用户取消"
+                    chunk_id, status="cancelled", error=reason
                 )
-                for rest in pending[index + 1:]:
-                    self.db.update_activity_scan_chunk(
-                        rest["id"], status="cancelled", error="用户取消"
-                    )
-                result = self._build_scan_result(
-                    params=params,
-                    channel=channel,
-                    chunks=self.db.list_activity_scan_chunks(task_id=task_id),
-                    reused_chunks=reused_chunks,
-                    scanned_chunks=scanned_chunks,
-                    recordings_total=recordings_total,
-                    frames_total=frames_total_total,
-                    frames_with_person=frames_with_person_total,
-                    cancelled=True,
-                    progress=compute_progress(),
-                )
-                return result
+                with state_lock:
+                    timing.update(status="cancelled", error=reason)
             except Exception as exc:
                 message = self.pipeline.error_text(exc)
                 logger.error(
-                    "activity scan chunk failed task=%s chunk=%s: %s",
+                    "activity scan post-processing failed task=%s chunk=%s: %s",
                     task_id,
                     chunk_id,
                     message,
                 )
+                cleanup_errors: list[str] = []
+                if not downloaded:
+                    cleanup_errors = self.pipeline.cleanup_nvr_recordings(records)
+                if cleanup_errors:
+                    message = f"{message}；清理异常：" + "；".join(cleanup_errors)
                 self.db.update_activity_scan_chunk(
                     chunk_id, status="failed", error=message
                 )
-                for rest in pending[index + 1:]:
-                    self.db.update_activity_scan_chunk(
-                        rest["id"],
-                        status="cancelled",
-                        error="前序分块失败，扫描中止",
-                    )
-                raise Gb28181Error(f"{label} 扫描失败：{message}") from exc
+                with state_lock:
+                    timing.update(status="failed", error=message)
+                with state_lock:
+                    worker_errors.append((label, exc))
+                abort_event.set()
             finally:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+                with state_lock:
+                    timing["temp_removed"] = not temp_dir.exists()
 
+        def worker_loop() -> None:
+            while True:
+                job = job_queue.get()
+                if job is None:
+                    return
+                try:
+                    process_job(job)
+                finally:
+                    post_slots.release()
+
+        worker = threading.Thread(
+            target=worker_loop,
+            name=f"activity-post-{task_id[:8]}",
+            daemon=True,
+        )
+        worker.start()
+
+        failed_label: str | None = None
+        failed_error: Exception | None = None
+        cancelled_result = False
+        try:
+            for index, chunk in enumerate(pending):
+                chunk_id = int(chunk["id"])
+                window_start = str(chunk["window_start"])
+                window_end = str(chunk["window_end"])
+                label = (
+                    f"分块 {index + 1}/{total_pending}"
+                    f"（{window_start} ~ {window_end}）"
+                )
+
+                if cancel_event.is_set() or abort_event.is_set():
+                    error = (
+                        "用户取消"
+                        if cancel_event.is_set()
+                        else "前序分块失败，扫描中止"
+                    )
+                    mark_remaining_cancelled(pending[index:], error)
+                    cancelled_result = cancel_event.is_set()
+                    break
+
+                # 等待后台后处理槽位（最多 2 个已 fetch 未完成后处理的分块）
+                slot_acquired = False
+                while True:
+                    if post_slots.acquire(timeout=0.2):
+                        slot_acquired = True
+                        break
+                    if cancel_event.is_set() or abort_event.is_set():
+                        break
+                if not slot_acquired:
+                    error = (
+                        "用户取消"
+                        if cancel_event.is_set()
+                        else "前序分块失败，扫描中止"
+                    )
+                    mark_remaining_cancelled(pending[index:], error)
+                    cancelled_result = cancel_event.is_set()
+                    break
+
+                transferred = False
+                chunk_start_dt = parse_rfc3339(window_start, "分块开始时间")
+                chunk_end_dt = parse_rfc3339(window_end, "分块结束时间")
+                try:
+                    with self._operation(combined_cancel):
+                        if combined_cancel.is_set():
+                            raise OperationCancelled("取消")
+                        if prefetched_records is not None:
+                            records = [
+                                rec
+                                for rec in prefetched_records
+                                if _record_overlaps_window(
+                                    rec, chunk_start_dt, chunk_end_dt
+                                )
+                            ]
+                        else:
+                            try:
+                                records = self.mibee.list_channel_records(
+                                    channel_id, window_start, window_end
+                                )
+                            except Exception as exc:
+                                raise Gb28181Error(
+                                    "查询 NVR 录像索引失败："
+                                    f"{self.pipeline.error_text(exc)}"
+                                ) from exc
+                        recordings_found = len(records)
+                        if recordings_found == 0:
+                            self.db.update_activity_scan_chunk(
+                                chunk_id,
+                                status="succeeded",
+                                recordings_total=0,
+                                frames_total=0,
+                                frames_with_person=0,
+                                segments_count=0,
+                                error=None,
+                            )
+                            with state_lock:
+                                stats["scanned_chunks"] += 1
+                                chunk_timings[chunk_id] = {
+                                    "chunk_id": chunk_id,
+                                    "window_start": window_start,
+                                    "window_end": window_end,
+                                    "status": "succeeded",
+                                    "recordings": 0,
+                                    "recordings_found": 0,
+                                    "frames": 0,
+                                    "frames_with_person": 0,
+                                    "segments": 0,
+                                    "fetch_sec": 0.0,
+                                    "download_sec": 0.0,
+                                    "delete_sec": 0.0,
+                                    "ssh_verify_sec": 0.0,
+                                    "post_sec": 0.0,
+                                }
+                            report(
+                                compute_progress(),
+                                f"扫描{label}：该时间段无 NVR 录像（已记覆盖）",
+                            )
+                        else:
+                            self.db.update_activity_scan_chunk(
+                                chunk_id, status="running", error=None
+                            )
+                            report(
+                                compute_progress(),
+                                f"扫描{label}：拉取 NVR 录像（单路 playback）...",
+                            )
+                            fetch_started_mono = time.monotonic()
+                            timing: dict[str, Any] = {
+                                "chunk_id": chunk_id,
+                                "window_start": window_start,
+                                "window_end": window_end,
+                                "status": "running",
+                                "recordings": recordings_found,
+                                "recordings_found": recordings_found,
+                                "fetch_start": round(
+                                    fetch_started_mono - scan_started, 3
+                                ),
+                            }
+                            fetch = self.pipeline.fetch_nvr_window_records(
+                                channel_id,
+                                window_start,
+                                window_end,
+                                mode="playback",
+                                channel=channel,
+                                progress_cb=chunk_progress_for(
+                                    chunk_id, label, 0.0, 0.35
+                                ),
+                                cancel_event=combined_cancel,
+                            )
+                            fetch_ended_mono = time.monotonic()
+                            temp_dir = (
+                                self.settings.tmp_dir
+                                / f"activity_{task_id[:8]}_{chunk_id}"
+                            )
+                            timing.update(
+                                fetch_end=round(fetch_ended_mono - scan_started, 3),
+                                fetch_sec=round(
+                                    fetch_ended_mono - fetch_started_mono, 3
+                                ),
+                                fetch_timeout_sec=fetch.get("timeout_sec"),
+                                fetch_frames_seen=fetch.get("frames_seen"),
+                            )
+                            job = {
+                                "chunk_id": chunk_id,
+                                "label": label,
+                                "chunk_start": chunk_start_dt,
+                                "chunk_end": chunk_end_dt,
+                                "temp_dir": str(temp_dir),
+                                "records": list(fetch.get("selected") or []),
+                                "recordings_found": int(
+                                    fetch.get("recordings_found") or 0
+                                ),
+                                "timing": timing,
+                            }
+                            with state_lock:
+                                chunk_timings[chunk_id] = timing
+                            # fetch 阶段结束、新录制归属登记完成：交给后处理队列；
+                            # 释放 fetch 锁后下一块即可开始单路拉取（不同时并发两个 fetch）。
+                            job_queue.put(job)
+                            transferred = True
+                            report(
+                                compute_progress(),
+                                f"扫描{label}：拉取完成（{fetch.get('frames_seen')} 帧），"
+                                "已交后台下载/检测，继续下一块...",
+                            )
+                except OperationCancelled as exc:
+                    if cancel_event.is_set():
+                        self.db.update_activity_scan_chunk(
+                            chunk_id, status="cancelled", error="用户取消"
+                        )
+                        mark_remaining_cancelled(
+                            pending[index + 1:], "用户取消"
+                        )
+                        cancelled_result = True
+                    else:
+                        reason = "前序分块失败，扫描中止"
+                        self.db.update_activity_scan_chunk(
+                            chunk_id, status="cancelled", error=reason
+                        )
+                        mark_remaining_cancelled(pending[index + 1:], reason)
+                    with state_lock:
+                        chunk_timings.setdefault(
+                            chunk_id,
+                            {
+                                "chunk_id": chunk_id,
+                                "window_start": window_start,
+                                "window_end": window_end,
+                                "recordings": 0,
+                                "frames": 0,
+                            },
+                        ).update(status="cancelled")
+                    break
+                except Exception as exc:
+                    message = self.pipeline.error_text(exc)
+                    logger.error(
+                        "activity scan chunk failed task=%s chunk=%s: %s",
+                        task_id,
+                        chunk_id,
+                        message,
+                    )
+                    self.db.update_activity_scan_chunk(
+                        chunk_id, status="failed", error=message
+                    )
+                    mark_remaining_cancelled(
+                        pending[index + 1:], "前序分块失败，扫描中止"
+                    )
+                    with state_lock:
+                        chunk_timings.setdefault(
+                            chunk_id,
+                            {
+                                "chunk_id": chunk_id,
+                                "window_start": window_start,
+                                "window_end": window_end,
+                                "recordings": 0,
+                                "frames": 0,
+                            },
+                        ).update(status="failed", error=message)
+                    failed_label = label
+                    failed_error = exc
+                    break
+                finally:
+                    if slot_acquired and not transferred:
+                        post_slots.release()
+        finally:
+            job_queue.put(None)
+            worker.join()
+
+        if worker_errors:
+            err_label, err_exc = worker_errors[0]
+            raise Gb28181Error(
+                f"{err_label} 扫描失败：{self.pipeline.error_text(err_exc)}"
+            ) from err_exc
+        if failed_error is not None:
+            raise Gb28181Error(
+                f"{failed_label} 扫描失败：{self.pipeline.error_text(failed_error)}"
+            ) from failed_error
+        if cancelled_result or cancel_event.is_set():
+            with state_lock:
+                snapshot = dict(stats)
+            result = self._build_scan_result(
+                params=params,
+                channel=channel,
+                chunks=self.db.list_activity_scan_chunks(task_id=task_id),
+                reused_chunks=reused_chunks,
+                scanned_chunks=snapshot["scanned_chunks"],
+                recordings_total=snapshot["recordings_total"],
+                frames_total=snapshot["frames_total"],
+                frames_with_person=snapshot["frames_with_person"],
+                cancelled=True,
+                progress=compute_progress(),
+                chunk_timings=build_timings_snapshot(),
+                wall_sec=round(time.monotonic() - scan_started, 3),
+            )
+            return result
+
+        with state_lock:
+            snapshot = dict(stats)
+        wall_sec = round(time.monotonic() - scan_started, 3)
         result = self._build_scan_result(
             params=params,
             channel=channel,
             chunks=self.db.list_activity_scan_chunks(task_id=task_id),
             reused_chunks=reused_chunks,
-            scanned_chunks=scanned_chunks,
-            recordings_total=recordings_total,
-            frames_total=frames_total_total,
-            frames_with_person=frames_with_person_total,
+            scanned_chunks=snapshot["scanned_chunks"],
+            recordings_total=snapshot["recordings_total"],
+            frames_total=snapshot["frames_total"],
+            frames_with_person=snapshot["frames_with_person"],
             progress=99,
             cancelled=False,
+            chunk_timings=build_timings_snapshot(),
+            wall_sec=wall_sec,
         )
         report(99, result["message"])
         return result

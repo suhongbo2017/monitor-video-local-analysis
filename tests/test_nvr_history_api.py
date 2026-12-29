@@ -126,6 +126,8 @@ class FakeHistoryBackend:
         self.records_override: list[dict[str, Any]] | None = None
         self.fetch_posts: list[tuple[str, str, dict[str, Any]]] = []
         self.stop_calls: list[tuple[str, str]] = []
+        self.records_queries: list[tuple[str, str, str]] = []
+        self.delay_polls = 20
         self.downloads: list[str] = []
         self.delete_calls: list[str] = []
         self.delete_error: tuple[int, str] | None = None
@@ -212,6 +214,9 @@ class FakeHistoryBackend:
                     return httpx.Response(
                         400, json={"code": "BAD_REQUEST", "error": "invalid range"}
                     )
+                self.records_queries.append(
+                    (channel, query.get("start", ""), query.get("end", ""))
+                )
                 rows = (
                     self.records_override
                     if self.records_override is not None
@@ -308,6 +313,13 @@ class FakeHistoryBackend:
                             200, json=self._status_payload(channel, action, st)
                         )
                     if self.behavior == "timeout_zero":
+                        return httpx.Response(
+                            200, json=self._status_payload(channel, action, st)
+                        )
+                    if self.behavior == "delayed_success":
+                        st["frames"] = polls * 2
+                        if polls >= self.delay_polls:
+                            self._finish_fetch(add_recording=True)
                         return httpx.Response(
                             200, json=self._status_payload(channel, action, st)
                         )
@@ -532,6 +544,8 @@ def test_records_query_normalization_validation_and_errors(tmp_path: Path, sampl
     with TestClient(app) as client:
         status = client.get("/api/gb28181/status").json()
         assert status["history_timeout_sec"] == 5
+        assert status["history_timeout_margin_sec"] == 30
+        assert status["history_timeout_max_sec"] == 1800
         assert status["history_max_fetch_sec"] == 120
 
         resp = client.get(
@@ -787,6 +801,107 @@ def test_history_fetch_timeout_zero_frames_stops_and_fails(
         assert backend.downloads == []
         assert detector.calls == 0
         assert client.get("/api/videos").json()["total"] == 0
+
+
+def test_resolve_history_timeout_dynamic_cap_and_explicit_override(
+    tmp_path: Path,
+):
+    from datetime import datetime, timezone
+    from app.pipeline import resolve_history_timeout_sec
+
+    settings = build_settings(tmp_path)
+    start = datetime(2026, 12, 28, 3, 0, tzinfo=timezone.utc)
+    assert settings.mibeenvr_history_timeout_sec == 0
+    assert resolve_history_timeout_sec(
+        settings, start, start + timedelta(seconds=60)
+    ) == 90.0
+    assert resolve_history_timeout_sec(
+        settings, start, start + timedelta(seconds=300)
+    ) == 330.0
+    # 受 max 上限约束，不会无限等待
+    assert resolve_history_timeout_sec(
+        settings, start, start + timedelta(hours=2)
+    ) == 1800.0
+
+    # 显式固定超时兼容旧配置，同样受 max 上限约束
+    fixed = build_settings(tmp_path, MIBEENVR_HISTORY_TIMEOUT_SEC=45)
+    assert resolve_history_timeout_sec(
+        fixed, start, start + timedelta(seconds=60)
+    ) == 45.0
+    capped = build_settings(
+        tmp_path,
+        MIBEENVR_HISTORY_TIMEOUT_SEC=0,
+        MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC=30,
+        MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=120,
+    )
+    assert resolve_history_timeout_sec(
+        capped, start, start + timedelta(seconds=300)
+    ) == 120.0
+
+    with pytest.raises(Exception):
+        build_settings(tmp_path, MIBEENVR_HISTORY_TIMEOUT_SEC=-1)
+    with pytest.raises(Exception):
+        build_settings(tmp_path, MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=0)
+
+
+def test_history_fetch_auto_timeout_waits_for_delayed_stream_and_reports_timeout(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, _, backend, _ = _make_app(
+        tmp_path,
+        sample_video,
+        MIBEENVR_HISTORY_TIMEOUT_SEC=0,
+        MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC=1,
+        MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=60,
+        MIBEENVR_POLL_INTERVAL_SEC=0.05,
+    )
+    backend.behavior = "delayed_success"
+    backend.delay_polls = 20
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/records/fetch",
+            json={
+                "start": QUERY_START,
+                "end": "2026-12-28T03:00:02Z",
+                "auto_analyze": False,
+            },
+        )
+        assert submitted.status_code == 202, submitted.text
+        task = wait_task(client, submitted.json()["task_id"], timeout=15)
+        assert task["status"] == "succeeded", task
+        # 2 秒窗口 + 1 秒余量 = 3 秒动态超时（旧固定 1 秒会截断/失败）
+        assert task["result"]["timeout_sec"] == 3.0
+        assert backend.stop_calls == []
+        entry = task["result"]["videos"][0]
+        assert entry["vps_deleted"] is True
+        assert [row["id"] for row in backend.recordings[f"gb-{CH1}"]] == ["old-1"]
+
+
+def test_history_fetch_auto_timeout_capped_and_cleans_up_on_zero_frames(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, _, backend, detector = _make_app(
+        tmp_path,
+        sample_video,
+        MIBEENVR_HISTORY_TIMEOUT_SEC=0,
+        MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC=30,
+        MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=1,
+        MIBEENVR_POLL_INTERVAL_SEC=0.05,
+    )
+    backend.behavior = "timeout_zero"
+    with TestClient(app) as client:
+        submitted = client.post(
+            f"/api/gb28181/channels/{CH1}/records/fetch",
+            json={"start": QUERY_START, "end": "2026-12-28T03:00:30Z"},
+        )
+        assert submitted.status_code == 202, submitted.text
+        task = wait_task(client, submitted.json()["task_id"], timeout=15)
+        assert task["status"] == "failed"
+        assert "等待 1 秒后仍为 0 帧" in task["error"]
+        assert backend.stop_calls == [("playback", CH1)]
+        assert backend.fetch_state["active"] is False
+        assert backend.downloads == []
+        assert detector.calls == 0
 
 
 def test_history_fetch_frames_but_no_recording_fails(

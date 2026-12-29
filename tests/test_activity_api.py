@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from app.activity import (
     subtract_intervals,
 )
 from app.main import create_app
+from app.pipeline import Gb28181Error, OperationCancelled
 from app.mibeenvr import MiBeeNvrClient
 from conftest import build_settings
 from test_nvr_history_api import CH1, CH2, PASSWORD, USERNAME, FakeHistoryBackend
@@ -310,6 +312,8 @@ def test_activity_scan_chunks_merges_and_reuses_cache(
         assert [row["id"] for row in backend.recordings[f"gb-{CH1}"]] == ["old-1"]
         assert backend.remote_files.paths == set()
         assert len(backend.delete_calls) == 3
+        # 预查询一次整段录像索引，3 个分块复用，避免每块重复 RecordInfo 往返
+        assert len(backend.records_queries) == 1
 
         # 扫描任务状态/分块/覆盖范围接口
         status = client.get(f"/api/activity/scans/{task_id}")
@@ -1104,6 +1108,297 @@ def test_activity_api_validation_and_unconfigured(
                 resp = uclient.request(method, url, json=payload)
                 assert resp.status_code == 503, (url, resp.text)
                 assert "未配置 MiBeeNvr" in resp.json()["detail"]
+
+
+
+
+# ---------------- item 65 C：下载/分析流水线重叠 ----------------
+
+
+def test_activity_scan_pipeline_overlaps_next_fetch_with_previous_download_and_post(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    download_started = threading.Event()
+    second_fetch_started = threading.Event()
+    state = {"posts": 0}
+
+    def handler_override(request: httpx.Request, orig):
+        if request.method == "POST" and request.url.path.endswith("/playback"):
+            state["posts"] += 1
+            if state["posts"] >= 2:
+                second_fetch_started.set()
+            return orig(request)
+        if (
+            request.method == "GET"
+            and request.url.path.startswith("/api/recordings/")
+            and request.url.path.endswith("/download")
+        ):
+            if not download_started.is_set():
+                download_started.set()
+                assert second_fetch_started.wait(timeout=10), (
+                    "下一块 fetch 未能在上一块下载完成前启动"
+                )
+            return orig(request)
+        return orig(request)
+
+    # 全部帧都检出 1 人：跨分块应合并为一个连续活动段（无重复写入）
+    detector = SequenceDetector([1, 1, 1, 1, 1, 1])
+    app, settings, backend, det = _make_app(
+        tmp_path,
+        sample_video,
+        detector=detector,
+        handler_override=handler_override,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/activity/scans",
+            json={"channel_id": CH1, "start": SCAN_START, "end": SCAN_END},
+        )
+        assert resp.status_code == 202, resp.text
+        task = wait_task(client, resp.json()["task_id"], timeout=30)
+        assert task["status"] == "succeeded", task
+        result = task["result"]
+        assert result["pipeline"]["overlap"] is True
+        assert result["pipeline"]["fetch_concurrency"] == 1
+        assert result["pipeline"]["post_workers"] == 1
+        assert result["chunks_scanned"] == 3
+        assert result["coverage"]["covered_percent"] == 100.0
+        assert result["frames_total"] == 6
+        assert result["frames_with_person"] == 6
+        assert det.calls == 6
+        # 流水线重叠：第 2 块 fetch 在第 1 块下载完成前已开始
+        timings = sorted(result["chunk_timings"], key=lambda t: t["window_start"])
+        assert len(timings) == 3
+        assert all(t["status"] == "succeeded" for t in timings)
+        assert timings[1]["fetch_start"] < timings[0]["download_end"]
+        assert timings[1]["fetch_start"] < timings[0]["post_end"]
+        assert timings[0]["post_sec"] >= 0
+        assert timings[0]["download_sec"] >= 0
+        # 跨分块合并：1 个连续段，6 个采样，无重复段
+        segments = result["segments"]
+        assert len(segments) == 1
+        assert segments[0]["start_time"] == "2026-12-28T03:00:00Z"
+        assert segments[0]["end_time"] == "2026-12-28T03:00:06Z"
+        assert segments[0]["samples"] == 6
+        assert segments[0]["source_task_id"] == task["id"]
+        # 顺序处理：最终只保留原有 old-1 与唯一活动段
+        assert [row["id"] for row in backend.recordings[f"gb-{CH1}"]] == ["old-1"]
+        assert backend.remote_files.paths == set()
+        assert len(backend.delete_calls) == 3
+        assert not any(
+            p.name.startswith("activity_") for p in settings.tmp_dir.iterdir()
+        )
+
+
+def test_activity_scan_cancel_during_postprocessing_does_not_cover_and_resumes(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    class BlockingDetector:
+        model_name = "BlockingDetector"
+
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.block = True
+
+        def detect(self, image, *, confidence_threshold=0.35, iou_threshold=0.45):
+            if self.block:
+                self.entered.set()
+                self.release.wait(timeout=10)
+            return (
+                [
+                    {
+                        "class_id": 0,
+                        "class_name": "person",
+                        "confidence": 0.9,
+                        "x1": 10,
+                        "y1": 12,
+                        "x2": 90,
+                        "y2": 160,
+                    }
+                ],
+                1.0,
+            )
+
+    detector = BlockingDetector()
+    app, settings, backend, det = _make_app(
+        tmp_path, sample_video, detector=detector
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/activity/scans",
+            json={"channel_id": CH1, "start": SCAN_START, "end": SCAN_END},
+        )
+        assert resp.status_code == 202, resp.text
+        task_id = resp.json()["task_id"]
+        assert detector.entered.wait(timeout=10), "后处理未开始"
+        # 后处理尚未完成：分块必须仍为 running，不得提前记为 succeeded/覆盖
+        status = client.get(f"/api/activity/scans/{task_id}").json()
+        statuses = [c["status"] for c in status["chunks"]]
+        assert "succeeded" not in statuses
+        assert "running" in statuses
+        assert status["coverage"]["covered_seconds"] == 0.0
+        assert client.get(
+            "/api/activity/segments",
+            params={"channel_id": CH1, "start": SCAN_START, "end": SCAN_END},
+        ).json()["count"] == 0
+
+        cancel = client.post(f"/api/activity/scans/{task_id}/cancel")
+        assert cancel.status_code == 200
+        detector.release.set()
+        task = wait_task(client, task_id, timeout=30)
+        assert task["status"] == "cancelled", task
+        status = client.get(f"/api/activity/scans/{task_id}").json()
+        assert all(c["status"] == "cancelled" for c in status["chunks"])
+        assert status["coverage"]["covered_seconds"] == 0.0
+        assert backend.fetch_state["active"] is False
+        assert [row["id"] for row in backend.recordings[f"gb-{CH1}"]] == ["old-1"]
+        assert backend.remote_files.paths == set()
+        assert not any(
+            p.name.startswith("activity_") for p in settings.tmp_dir.iterdir()
+        )
+
+        # 取消/中断后重新扫描同一范围：未完成分块全部重扫（不复用），最终 100% 覆盖
+        detector.block = False
+        resp2 = client.post(
+            "/api/activity/scans",
+            json={"channel_id": CH1, "start": SCAN_START, "end": SCAN_END},
+        )
+        assert resp2.status_code == 202, resp2.text
+        task2 = wait_task(client, resp2.json()["task_id"], timeout=30)
+        assert task2["status"] == "succeeded", task2
+        result2 = task2["result"]
+        assert result2["chunks_reused"] == 0
+        assert result2["chunks_scanned"] == 3
+        assert result2["coverage"]["covered_percent"] == 100.0
+        assert result2["segments_found"] == 1
+        assert result2["segments"][0]["samples"] == 6
+        assert [row["id"] for row in backend.recordings[f"gb-{CH1}"]] == ["old-1"]
+        assert backend.remote_files.paths == set()
+
+
+def test_activity_scan_timeout_zero_frames_fails_and_cleans_vps_and_temp(
+    tmp_path: Path, sample_video: Path, wait_task
+):
+    app, settings, backend, det = _make_app(
+        tmp_path,
+        sample_video,
+        MIBEENVR_HISTORY_TIMEOUT_SEC=1,
+        MIBEENVR_POLL_INTERVAL_SEC=0.05,
+    )
+    backend.behavior = "timeout_zero"
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/activity/scans",
+            json={
+                "channel_id": CH1,
+                "start": "2026-12-28T03:00:00Z",
+                "end": "2026-12-28T03:00:02Z",
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        task = wait_task(client, resp.json()["task_id"], timeout=20)
+        assert task["status"] == "failed", task
+        assert "等待 1 秒后仍为 0 帧" in task["error"]
+        assert backend.stop_calls == [("playback", CH1)]
+        assert backend.fetch_state["active"] is False
+        assert backend.downloads == []
+        assert backend.delete_calls == []
+        assert [row["id"] for row in backend.recordings[f"gb-{CH1}"]] == ["old-1"]
+        assert backend.remote_files.paths == set()
+        assert det.calls == 0
+        status = client.get(f"/api/activity/scans/{task['id']}").json()
+        assert status["chunks"][0]["status"] == "failed"
+        assert status["coverage"]["covered_seconds"] == 0.0
+        assert not any(
+            p.name.startswith("activity_") for p in settings.tmp_dir.iterdir()
+        )
+
+
+def _add_multi_recordings(backend: Any, sample_bytes: bytes, count: int = 3) -> list[dict[str, Any]]:
+    camera = f"gb-{CH1}"
+    added: list[dict[str, Any]] = []
+    for i in range(1, count + 1):
+        rec_id = f"multi-{i}"
+        file_path = f"/var/lib/mibee-nvr/multi-{i}.mp4"
+        row = {
+            "id": rec_id,
+            "camera_id": camera,
+            "started_at": "2026-12-28T03:00:00Z",
+            "ended_at": "2026-12-28T03:00:02Z",
+            "duration": 2.0,
+            "file_size": len(sample_bytes),
+            "format": "h265",
+            "merge_status": "merged",
+            "file_path": file_path,
+        }
+        backend.recordings[camera].append(row)
+        backend.remote_files.paths.add(file_path)
+        added.append(row)
+    return added
+
+
+def test_download_nvr_recordings_failure_cleans_all_selected_records_and_local_files(
+    tmp_path: Path, sample_video: Path
+):
+    app, settings, backend, _ = _make_app(tmp_path, sample_video)
+    records = _add_multi_recordings(backend, sample_video.read_bytes(), 3)
+    backend.download_error = (500, "multi download boom")
+    with TestClient(app):
+        pipeline = app.state.pipeline
+        dest = settings.tmp_dir / "multi_dl_fail"
+        with pytest.raises(Gb28181Error, match="下载录像片段"):
+            pipeline.download_nvr_recordings(
+                records,
+                dest,
+                camera_id=f"gb-{CH1}",
+                max_bytes=settings.download_max_bytes,
+            )
+        # 失败片段 + 尚未下载的后续片段都在 VPS 删除并 SSH 复核
+        assert set(backend.delete_calls) == {"multi-1", "multi-2", "multi-3"}
+        assert [
+            row["id"] for row in backend.recordings[f"gb-{CH1}"]
+        ] == ["old-1"]
+        assert backend.remote_files.paths == set()
+        assert list(dest.iterdir()) == []
+
+
+def test_download_nvr_recordings_cancel_cleans_remaining_vps_and_local_files(
+    tmp_path: Path, sample_video: Path
+):
+    cancel_event = threading.Event()
+
+    def handler_override(request: httpx.Request, orig):
+        response = orig(request)
+        if (
+            request.method == "GET"
+            and request.url.path.startswith("/api/recordings/")
+            and request.url.path.endswith("/download")
+        ):
+            cancel_event.set()
+        return response
+
+    app, settings, backend, _ = _make_app(
+        tmp_path, sample_video, handler_override=handler_override
+    )
+    records = _add_multi_recordings(backend, sample_video.read_bytes(), 3)
+    with TestClient(app):
+        pipeline = app.state.pipeline
+        dest = settings.tmp_dir / "multi_dl_cancel"
+        with pytest.raises(OperationCancelled):
+            pipeline.download_nvr_recordings(
+                records,
+                dest,
+                camera_id=f"gb-{CH1}",
+                cancel_event=cancel_event,
+                max_bytes=settings.download_max_bytes,
+            )
+        assert set(backend.delete_calls) == {"multi-1", "multi-2", "multi-3"}
+        assert [
+            row["id"] for row in backend.recordings[f"gb-{CH1}"]
+        ] == ["old-1"]
+        assert backend.remote_files.paths == set()
+        assert list(dest.iterdir()) == []
 
 
 def test_no_lecheng_cloud_paths_and_docs(tmp_path: Path) -> None:

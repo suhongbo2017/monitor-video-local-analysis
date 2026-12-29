@@ -198,8 +198,11 @@ project-root/
 | `MIBEENVR_MAX_RECORD_SECONDS` | `300` | 单次录制允许的最大时长（秒，1–600） |
 | `MIBEENVR_RECORDING_WAIT_SEC` | `30` | BYE 后等待录制文件在 MiBeeNvr 落盘并可下载的最长秒数 |
 | `MIBEENVR_POLL_INTERVAL_SEC` | `1.0` | 录制进度、历史拉取状态与录制列表轮询间隔（秒） |
-| `MIBEENVR_HISTORY_TIMEOUT_SEC` | `45` | NVR 已保存录像拉取等待媒体/结束的最长秒数（1–600）；超时自动停止拉取并失败 |
+| `MIBEENVR_HISTORY_TIMEOUT_SEC` | `0` | NVR 已保存录像拉取等待媒体/结束超时（0–3600 秒）。`0`（默认）按实际请求窗口动态计算：`窗口 + MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC`；`>0` 为显式固定超时（兼容旧配置，仍受 MAX 上限约束）；超时自动停止拉取并失败 |
+| `MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC` | `30` | 动态超时余量（秒，0–600）；覆盖设备回放启动/尾部多余推流与网络抖动 |
+| `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC` | `1800` | 动态/固定超时的合理上限（秒，1–3600），避免异常会话无限等待 |
 | `MIBEENVR_HISTORY_MAX_FETCH_SEC` | `120` | NVR 已保存录像单次拉取最大时长（1–3600 秒）；超出时从所选开始时间截断，避免 VPS 长流 |
+| `ACTIVITY_CHUNK_SEC` | `300` | 活动扫描分块时长（秒，2–600）；每块串行经 MiBeeNvr 单路回放拉取；默认 300 秒（可配置），仍受单次扫描≤24 小时约束 |
 | `MIBEENVR_TUNNEL_ENABLED` | `true` | 应用启动时自动确保 SSH 隧道；设为 `false` 关闭自动隧道，改用手工 ssh |
 | `MIBEENVR_TUNNEL_HOST` | `47.116.199.150` | 隧道目标 VPS 主机（只接受主机名/IP） |
 | `MIBEENVR_TUNNEL_USER` | `root` | SSH 用户名；沿用本机现有 SSH 密钥/配置，不保存密码 |
@@ -277,7 +280,7 @@ project-root/
    - 约束：同一时间只拉一路；不修改 VPS 配置、端口、安全组或连续录像开关；不产生乐橙云费用。
 5. **活动回放**（独立「活动回放」标签：按需扫描 / 活动段 24 小时时间线+按天列表 / 页内播放 / 任意时间段下载）：
    - 页面明确提示：**所有视频流量只走 VPS 47.116.199.150 的 MiBeeNvr 国标平台（SSH 隧道 127.0.0.1:19090），不调用乐橙云**。
-   - 选择通道 + 开始/结束时间 → 点击 **扫描所选时间段人形活动**：后台按 ≤`ACTIVITY_CHUNK_SEC`（默认 60 秒）分块串行拉取该通道 NVR 录像、1 fps 抽帧人形检测、相邻检出 ≤30 秒合并为活动时间段；页面显示进度条/分块/覆盖百分比，可 **取消扫描**；单次扫描最长 24 小时（超出提示分多次扫描），已完成分块复用缓存，失败/取消/重启后再次扫描同一范围会从已完成分块续扫；也可点击 **查询活动时间段** 按范围或按天（接口支持 `date`/`start_date`/`end_date` + `tz_offset`）查询已索引片段。
+   - 选择通道 + 开始/结束时间 → 点击 **扫描所选时间段人形活动**：后台按 ≤`ACTIVITY_CHUNK_SEC`（默认 300 秒，可配置 2–600 秒）分块串行拉取该通道 NVR 录像、1 fps 抽帧人形检测、相邻检出 ≤30 秒合并为活动时间段；每块拉取等待超时默认按 `请求窗口 + 30 秒` 动态计算（`MIBEENVR_HISTORY_TIMEOUT_SEC=0`，上限 `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=1800`），不再被固定 45 秒截断；待扫描范围会先一次查询 `records` 复用录像索引，每块多片段下载完成后统一一次 SSH 复核 VPS 文件删除；页面显示进度条/分块/覆盖百分比，可 **取消扫描**；单次扫描最长 24 小时（超出提示分多次扫描），已完成分块复用缓存，失败/取消/重启后再次扫描同一范围会从已完成分块续扫；也可点击 **查询活动时间段** 按范围或按天（接口支持 `date`/`start_date`/`end_date` + `tz_offset`）查询已索引片段。
    - 活动时间段列表展示起止时间、时长、最大/平均人数、最大置信度、采样帧数、是否复用缓存；每行 **播放** / **填入下载**。
    - **播放**：点击后原样拉取该段原始 MP4（H.265 不转码）到临时文件，`<video controls>` 实际加载播放；若浏览器无法解码 H.265，页面显示中文原因与 **下载该文件（原始 MP4，不转码）** 按钮（用 VLC/PotPlayer 等本地播放器打开）；播放结束/关闭或闲置超时（`PLAYBACK_TTL_SEC`，默认 300 秒）自动删除临时文件；片段超过 10 分钟会从开始时间截断并在页面提示。
    - **下载**：选择通道 + 任意起止时间 → 点击 **下载所选时间段**（单次最长 10 分钟、默认大小上限 200 MB，超出返回中文错误）；后台经 MiBeeNvr 拉取原始 MP4（不转码）→ 返回附件下载；完整下载后本地临时文件自动清理（失败/取消/闲置由 TTL 清理）；VPS 本次拉取产生的录像在下载后立即删除并复核。
@@ -536,7 +539,7 @@ curl.exe -X POST http://127.0.0.1:8000/api/gb28181/channels/34020000001310000001
 $env:FRONTEND_E2E_URL="http://127.0.0.1:8010"; .\.venv\Scripts\python.exe -m pytest -q tests\test_frontend_browser.py
 ```
 
-结果（本次删除/NVR 修复后最新）：`90 passed, 3 skipped`（2 个 skip 为 Windows 当前权限不支持创建符号链接的路径安全用例；第 3 个 skip 为需设置 `ACTIVITY_E2E=1` 的真实浏览器活动回归包装用例，真实浏览器活动回归已通过 `node tests/browser_activity.mjs` 直接执行，见 6.6）。`tests/test_video_management.py` 11 个用例覆盖重命名成功/校验/404、删除源文件+缩略图+抽帧/标注图+DB 记录+任务记录清理、`GET /api/storage` 同步、`file_available=false` 删除、关联结果不可查、路径越界/绝对路径/指向其它视频/其它视频帧目录跳过、进行中任务/分析中 409 策略、Windows 文件占用 409 回滚、瞬时占用重试成功、真实文件占用释放后重试成功、启动清理暂存目录、其它视频不受影响；更新 `tests/browser_smoke.mjs` 覆盖 8 模块切换、卡片菜单视口、重命名（校验/真实 PATCH/XSS 转义）、删除取消/确认真实 DELETE + 存储刷新、结果筛选/分页/帧抽屉、自动轮询无重叠、移动端无溢出、0 console/page/log 错误、0 外部请求；`tests/browser_activity.mjs` 按新 UI 更新为真实短窗口扫描/播放/下载/清理回归。原 `tests/test_activity_api.py` 等 item 61 覆盖继续通过。
+结果（本次 item 65 修复后最新）：`99 passed, 3 skipped`（2 个 skip 为 Windows 当前权限不支持创建符号链接的路径安全用例；第 3 个 skip 为需设置 `ACTIVITY_E2E=1` 的真实浏览器活动回归包装用例，真实浏览器活动回归已通过 `node tests/browser_activity.mjs` 直接执行，见 6.6）。`tests/test_video_management.py` 11 个用例覆盖重命名成功/校验/404、删除源文件+缩略图+抽帧/标注图+DB 记录+任务记录清理、`GET /api/storage` 同步、`file_available=false` 删除、关联结果不可查、路径越界/绝对路径/指向其它视频/其它视频帧目录跳过、进行中任务/分析中 409 策略、Windows 文件占用 409 回滚、瞬时占用重试成功、真实文件占用释放后重试成功、启动清理暂存目录、其它视频不受影响；更新 `tests/browser_smoke.mjs` 覆盖 8 模块切换、卡片菜单视口、重命名（校验/真实 PATCH/XSS 转义）、删除取消/确认真实 DELETE + 存储刷新、结果筛选/分页/帧抽屉、自动轮询无重叠、移动端无溢出、0 console/page/log 错误、0 外部请求；`tests/browser_activity.mjs` 按新 UI 更新为真实短窗口扫描/播放/下载/清理回归。原 `tests/test_activity_api.py` 等 item 61 覆盖继续通过；item 65 新增用例覆盖动态超时公式/上限/显式固定兼容、延迟推流不被截断、自动超时 0 帧清理、单块多片段延迟批量 SSH 复核，以及下载/分析流水线重叠（下一块 fetch 在上一块下载完成前启动、单路 fetch 不并发、跨分块段合并无重复、取消/后处理中断不提前覆盖并可续扫、超时 0 帧清理、多片段失败/取消时清理全部 VPS 录像与本地临时文件）。
 
 原覆盖范围：配置校验、MiBeeNvr Mock HTTP 客户端（含 `DELETE /api/recordings/{id}` + GET 复核、SSH 兜底删除/失败报错；`tests/test_mibeenvr.py`）、通道列表、手动 INVITE/BYE、录制下载导入/分析全流程与失败分支（INVITE 失败清理、开启开关异常仍恢复原值、BYE 失败仍恢复开关、BYE 后无新录制、下载失败脱敏、缺失片段、VPS 删除失败明确记录与 SSH 兜底复核等）、**NVR 已保存录像**（录像索引查询/校验/脱敏、回放/下载两种拉取方式成功并自动分析、区间截断、0 帧/BYE 立即结束、0 帧超时停止清理、观测到帧但无新录制、启动/状态/下载上游失败、未配置 503；`tests/test_nvr_history_api.py`）、**本地存储策略**（分析成功后删源视频但保留 DB/缩略图/抽帧/标注图、结果/导出可查看、失败分析保留源视频、1GB 上限仅淘汰最旧已完成分析视频并重新核算、正在分析/有运行中任务/未分析视频受保护、空间不足拒绝导入、`/api/storage` 与旧库迁移；`tests/test_storage.py`）、本地导入/分析、路径安全、检测器后处理、真实 headless Chrome 页面 smoke（含 NVR 区块结构、只读查询交互与存储占用小字），以及 SSH 隧道端口复用/命令选项/断线重连退避（`tests/test_tunnel.py`）。真实隧道验证：已有手工隧道 `127.0.0.1:19090` 被应用启动直接复用（ssh 进程仍只有原手工进程），`127.0.0.1:8000` 重启后健康检查正常、通道接口返回 43 条、headless Chrome 页面 smoke 通过；另用本地端口 19091 -> VPS 19090 验证真实 ssh 自动建立、通道可加载并在停止后仅清理自身子进程。
 
@@ -649,22 +652,93 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 - **截图（不提交，`D:/PI/imou-video/_tmp_verify/`）**：`page-after.png`、`delete-error-409.png`、`nvr-error.png`、`nvr-records.png`、`nvr-success.png`、`nvr-real-records.png`、`nvr-real-success.png`、`page-after-real.png`。
 - **本地/服务验证**：`scripts/start.ps1 -Status` 端口监听与 `/api/health=ok`；`-InstallAutostart` 写入当前用户 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\ImouVideoServer` 登录自启动；守护进程父进程为 `WmiPrvSE.exe`（脱离 Orca/终端会话）。
 
+### 6.8 item 65 超时截断修复 / 大分块 / Playback vs Download / 多路并行评估（2026-12-29；方案 C 流水线重叠实施后实测见 6.9）
+
+**超时来源（已证实为应用侧，不是 MiBeeNvr 硬限制）**
+- 旧任务 `6d7d368e`（60 块 × 60s 窗口）VPS 日志每块 `fetch started 08:07:19.668 → playback BYE sent 08:08:04.744 = 45.076s`，正是本地 `MIBEENVR_HISTORY_TIMEOUT_SEC=45` 到期后应用调用 `DELETE .../playback` 触发 BYE；每块只拿到 `frames_total=44`（约 44s），60 块共 2639 帧（完整应约 3600）。
+- MiBeeNvr 源码（`D:/PI/mibee-nvr-fix/src/gb28181-go`）与 VPS 配置确认：站端无 45s 硬限制；仅 `playbackStartupTimeout=30s`（无媒体回收）、`playbackStallTimeout=12s`（流结束后静默约 12–15s 才判定 ended，构成每块约 +15s 尾部）、`stall_watchdog=90s`。截断根因是应用固定 45s 等待短于 60s 块实际拉取时长。
+
+**修复与优化（默认配置）**
+- `MIBEENVR_HISTORY_TIMEOUT_SEC=0`（默认自动）：`超时 = min(实际请求窗口 + MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC(默认30), MIBEENVR_HISTORY_TIMEOUT_MAX_SEC(默认1800))`；`>0` 仍为显式固定超时（兼容旧配置，受 max 约束）；超时/异常仍 `DELETE` 停止并失败。回放/下载/活动扫描/历史拉取共用该规则，结果返回 `timeout_sec`。
+- `ACTIVITY_CHUNK_SEC` 默认 `300`（可配置 2–600，单次扫描≤24h 不变）；活动扫描对待扫描范围一次预查询 `records` 复用录像索引（预查询失败回退逐块）；单块多片段下载后 API 立即删除并统一一次 SSH 批量复核/兜底删除；保留缓存复用、断点续扫、进度、取消、合并逻辑。
+- 活动扫描本来就是每块先下载原始片段到 `data/tmp/activity_*`，再 `ffmpeg` 1fps 抽帧、本地 YOLO 检测（实测约 2s/分钟，不是瓶颈）；瓶颈在设备实时回放取流与下载。
+
+**真实短扫描（通道 `34020000001310000001`，都是未覆盖段、单分块）**
+
+| 分块 | 任务/窗口 | 帧数/人形帧 | 耗时分解（HTTP 日志与任务时间） | 总耗时 |
+| --- | --- | --- | --- | --- |
+| 60s | `21d08388` / `03:05:00Z~03:06:00Z` | `frames_total=60`（无 44 截断）、人形 6、覆盖 100% | 解析/预查询/基线/POST 0.4s；fetch 75.7s（窗口 60s + 约 15s 尾部，VPS 912 帧）；落盘等待 0.1s；2 片段下载+删除 18.1s；批 SSH 复核+拼接/抽帧/检测/写库约 9.5s | 104s（01:48:20→01:50:04Z） |
+| 300s | `8e793e7d` / `03:00:00Z~03:05:00Z` | `frames_total=296`（≈300，无截断）、人形 144、活动段 1 段 219s（最大 2 人）、覆盖 100% | 预查询/基线/POST 0.6s；fetch 315.1s（VPS 4501 帧，窗口 300s + 约 15s 尾部）；落盘等待 0.04s；10 片段下载+API 删除 92.1s；批 SSH 复核+拼接/抽帧/检测/写库 28s | 437s（01:40:20→01:47:37Z） |
+
+- 对比：每媒体秒墙钟 60s 块 1.73 s/s、300s 块 1.46 s/s；每块固定尾部约 15s 与下载（约 0.41–0.46 MB/s，SSH 隧道约 3.3–3.7 Mbps）随字节线性增长；300s 块显著摊薄尾部/索引/启动开销。按单路推算 1h 完整扫描：300s 块约 87 分钟，60s 块约 104 分钟（旧 45s 截断 65 分钟但每 60s 漏约 16s，不可用）。残留：10 片段 concat 后 1fps 采样 296/300（约 1.3%，片段边界 PTS/容器时长漂移，解码帧数 4501 完整；60s 2 片段为 60/60）；后续可评估避免 concat 边界丢样。
+
+**同一 3 分钟窗口 Playback vs Download（`03:00:00Z~03:03:00Z`，1280×720 H.265 无音频，有人活动）**
+
+| 指标 | Playback | Download |
+| --- | --- | --- |
+| POST 返回 | 0.097s | 0.123s |
+| fetch 墙钟（POST→active=false） | 195.42s（180s 窗口 + 15.4s 尾部，2701 帧） | 195.50s（2701 帧） |
+| 新录制片段 | 6 段，共 23,171,367 字节（单段 31.8–34.7s；容器时长和 194.36s） | 6 段，共 23,171,367 字节（逐段字节完全相同） |
+| 合并后媒体/解码 | 177.88s（ffmpeg Duration）/ 2701 帧可解码（rc=0，5 条片段边界 DTS 提示）；1280×720，bitrate 1041.47 kbps | 177.88s / 2701 帧（rc=0，同样 5 条提示）；bitrate 相同 |
+| 下载+删除（本地落盘） | 56.59s（约 0.41 MB/s） | 56.90s |
+| 总墙钟（POST→合并文件就绪） | 252.40s（0.705× 实时；fetch 段 0.91× 实时） | 252.84s（0.704×；fetch 段 0.91×） |
+| VPS 资源（MiBeeNvr cgroup） | CPU 4.15s/4.2min；RSS 约 72–76 MB；memory.peak 261 MB 未变化 | CPU 4.18s；RSS 约 72 MB |
+
+结论：DH-NVR808-64-HDS2 对 `s=Download` 未产生超实时/更低固定开销（设备仍按接近实时推送，且 MiBeeNvr 同样有约 15s 结束尾部）；两者耗时/字节/帧数一致。**现有活动扫描本来就是每块先下载到本地再抽帧/检测**，瓶颈在设备实时取流（约 1x）+ MiBeeNvr 尾部 + SSH 隧道下载（约 0.41 MB/s），不在本地检测（约 2s/分钟）。不建议扫描改用 download 模式；后续可评估“取流过程中边下已落盘片段”的并发下载优化以隐藏下载时间，但涉及录制清理时序，需单独验证，本次未改。
+
+**多路并行可行性（只读评估 + 现有条件下实测；未改 VPS 配置/端口/安全组）**
+- MiBeeNvr/gb28181-go 源码：`PortManager` 每个 INVITE 会话独占一个端口（无 SO_REUSEPORT/同端口多路复用，各会话独立 TCP 监听与 SSRC）；`playbacks`/`playbackSessions` 按 channelID 管理，**同通道**新拉取会先停止旧拉取（`StopPlayback` → BYE），不能同通道并发；**不同通道**并发受端口池限制，`port_range=30000-30000` 时第二个会话在分配端口即失败。
+- 实测（当前配置）：CH1 启动 playback 后立即启动 CH2 playback → CH2 返回 `HTTP 502 playback start failed: ... failed to allocate port: gb28181: no available RTP ports`；`ss` 仅见 `172.28.55.189:30000 ← 120.196.153.210` 单条连接；CH1 不受影响。同通道第二次 playback 被接受并替换首个（日志 BYE/session stopped 第一路后新建第二路，状态 start/end 更新为第二路）。清理后 `recordings total=0`、无 mp4、30000 无连接、`recording_enabled=false`。
+- 设备：Dahua DH-NVR808-64-HDS2（64 路/8 盘位）。同系列公开资料：808-16-HDS2 与 808-64-HDS3/I 均标注“最大支持 16 路回放”、解码约 16×1080P/32×720P；808-64-HDS2 精确页面未取到，按同系列推断并非 2–3 路上限（需端口放开后实测 GB28181 并发会话）。实测单路 720p H.265 码率约 **1.04 Mbps**，每路需约 1.04 Mbps 设备上行 + VPS→本机同量级下行（SSH 隧道单流实测约 0.41 MB/s≈3.3 Mbps）；N 路约 N×1.04 Mbps（3 路约 3.1 Mbps 上行 + 下载）。
+- VPS/本机容量：VPS 2C/1.6G（当前其他服务占用后约 600MB 可用；MiBeeNvr `MemoryMax=400M`、`GOMEMLIMIT=256MiB`、单流 RSS≈70–76MB、历史峰值 261MB；磁盘剩 22GB）；2–3 路内存/CPU 余量可接受（单流 CPU 约 4s/4min），5 路需监控 400M 上限与磁盘临时文件（每路 5min 块约 42MB），10 路风险高。本机 6 核：10 路 × 1fps × 约 35ms ≈ 0.35 核理论推理 + ffmpeg/下载，CPU 不是首要瓶颈；SSH 隧道带宽（约 3.3 Mbps 量级）与 VPS 内存/公网带宽、设备并发能力才是限制。
+- 需要老板批准的改动清单（本次均未执行）：① VPS `mibee-nvr.yaml` 的 `gb28181.port_range` 从 `30000-30000` 扩为 `30000-(30000+N-1)` 并在低峰重启 mibee-nvr（`media_transport=tcp-passive`、`auto-INVITE=0`、`stall_watchdog=90s` 可保持不变）；② 阿里云安全组入站放行 TCP `30000-(30000+N-1)`（建议仅放行设备源 IP `120.196.153.210/32`；若源 IP 不固定则按现有 30000 规则处理风险更高）；③ 本机应用改造：全局 `operation_lock` 改为可配置 N 并发信号量 + 按通道锁（同通道仍串行），并补充并发/清理/回归测试；④ 端口放开后做 2–3 路真实并发验证（监控 VPS 内存/CPU/网卡、设备日志、本机下载与检测），再决定是否扩到 5 路。
+- 建议与预期：先上 **2 路**、观察后最多 **3 路**（开放 TCP 30000-30001 或 30000-30002）；仅并行不同通道，禁止同通道并发（MiBeeNvr 会替换）。单通道 1h 扫描约 87 分钟（300s 块；60s 块约 104 分钟）；并行不会加速单通道（每路仍是实时流且同通道仅允许一个 fetch），N 路并行可让 N 个通道在约 87–100 分钟内都完成（受共享隧道下载/CPU/内存影响可能略慢），不是把单路 1h 变 1h/N。download 模式不更快；未来单通道可考虑边取边下，但需单独设计与验证。
+
+
+### 6.9 item 65 方案 A+B+C 已实施：动态超时 + 默认 300s 分块 + 下载/分析流水线重叠（2026-12-29）
+
+**实现摘要**
+- **A 动态超时（修 45s 截断）**：`MIBEENVR_HISTORY_TIMEOUT_SEC=0`（默认）按实际请求窗口动态计算 `min(窗口 + MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC(30), MIBEENVR_HISTORY_TIMEOUT_MAX_SEC(1800))`；显式 `>0` 保持固定超时兼容并受 MAX 约束；`/api/gb28181/status` 返回三个配置项，回放/下载/历史/活动扫描结果返回 `timeout_sec`；超时仍 `DELETE` 停止并失败。
+- **B 默认 300s 分块 + 批量清理**：`ACTIVITY_CHUNK_SEC` 默认 300（2–600 可配）；扫描待处理范围一次预查询 `records` 复用录像索引；下载后逐片段立即 `DELETE /api/recordings/{id}` 并复核 404，单块多片段 SSH 文件复核合并为一次批量调用（残留则批量 `rm -f` 兜底并复核）。
+- **C 下载/分析流水线重叠**：把单路 fetch 阶段与后处理队列分离。`pipeline.fetch_nvr_window_records` 仅在占用唯一 TCP 30000 的 fetch 阶段持 `operation_lock`，拿到新录制列表并登记归属后立即释放锁；由单一后台 worker 执行 `download_nvr_recordings`（HTTP 下载 → 逐片段 API 删除 → 批量 SSH 复核）→ 拼接 → 1fps 抽帧 → 人形检测 → 跨块合并写库，同时下一块开始 fetch；`Semaphore(2)` 限制最多 2 个已 fetch 未完成后处理的分块；不并发两个 fetch、不并行多通道。仅后处理完成后才写 `activity_scan_chunks.status=succeeded` 计入覆盖，崩溃/取消/失败不会把未处理分块当已覆盖；取消/失败/超时时清理活动会话、本次新建及未下载的 VPS 录像（批量 SSH 复核）、后台队列与 `data/tmp/activity_*` 临时文件；用户播放/下载仍经 `operation_lock` 与单路 fetch 排队。任务结果新增 `pipeline`、`wall_sec`、`chunk_timings[]`（每块 fetch/download/delete/ssh_verify/post 与相对时间线）。
+
+**真实短测（默认配置，常驻 8000 新代码，通道 `34020000001310000001`，窗口 `2026-12-28T03:06:00Z~03:13:00Z`，420s，两块：300s + 120s）**
+- 任务 `5784fd473a164257ab95b20d0eb59f4e`：`succeeded`，`02:40:19Z→02:48:42Z`，`result.wall_sec=502.469s`（8m22s，0.196× 额外开销，即 **1.196× 实时**）；覆盖 `420/420s=100%`；分块均 `succeeded`（recordings_total=1/1）。
+- 结果：`frames_total=416`（297+119，为窗口 420s 的 99.0%，无超时截断；两块 `fetch_timeout_sec=330/150s`，实际 fetch 315.5/135.9s）；`frames_with_person=204`；3 个活动段：`03:06:42–03:07:40`（58s，最大 2 人，max_conf 0.9181，samples 52）、`03:08:44–03:10:26`（102s，最大 3 人，max_conf 0.9005，samples 102）、`03:11:53–03:12:52`（59s，最大 2 人，max_conf 0.9102，samples 50）。
+
+| 块 | 窗口 | fetch（timeout） | 下载/删除/SSH复核 | 后处理（拼接+抽帧+检测+写库） | 帧数/人形帧 | 段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 03:06–03:11（300s） | 315.469s（330s；VPS 4505 帧） | 91.546s / 1.217s / 1.750s（10 片段 38,603,271B） | 24.500s（410.328→434.828s） | 297 / 154 | 2 |
+| 2 | 03:11–03:13（120s） | 135.875s（150s；VPS 1801 帧） | 36.047s / 0.594s / 1.437s（4 片段 15,524,988B） | 12.828s（489.594→502.422s） | 119 / 50 | 1 |
+
+- **流水线重叠实测**：块 2 fetch 在 `t=315.469s`（块 1 下载开始的同一时刻）启动，持续到 `t=451.344s`；块 1 的下载+删除+SSH复核+后处理 `315.469→434.828s`（共 119.36s）完全落在块 2 fetch 窗口内被隐藏。按顺序总和 `fetch+download+post=616.265s` 对比实际 `wall_sec=502.469s`，**节省 113.8s（18.5%）**。
+- **1h 推算**：12×300s 块时每块 fetch≈315.5s（300s 实时 + 约 15.5s MiBeeNvr 结束尾部）→ `12×315.5≈3786s（63.1min）`，仅最后一块需追加约 120s 下载+后处理（其余块均被下一块 fetch 隐藏）→ 加上准备/落盘等待约 2s，预计完整 1h 约 **65.2 分钟（≈1.09× 实时）**，接近单路物理下限 60 分钟（不可消除：设备 1× 回放 + 每块约 15s MiBeeNvr 尾部）；若改 60s 块约 60×75.5s+最后约 28s ≈ **76 分钟**（仍显著优于串行 104 分钟）。300s 块仍有 concat 边界采样损耗（本次 416/420≈1.0%，此前 296/300≈1.3%）；不提供多通道并行能力（单端口限制不变）。
+
+**清理与状态确认（短测前后 + 最终复查）**
+- VPS：`recordings total=0`、`find /var/lib/mibee-nvr -name '*.mp4'` 计数 0、`ss` 30000 无连接、通道 `recording_enabled=false`、`mibee-nvr` active；`mibee-nvr.yaml` SHA-256 前后一致 `4e255114118adc49809df9118762a1cbff47e35e9c00e2518853fce264bf6936`（`port_range=30000-30000`、`media_transport=tcp-passive`、`stall_watchdog=90s` 未改，未动安全组/NVR 配置）。
+- 本地：`data/tmp` 无 `activity_*` 残留；`/api/storage` 前后均 `82,534,606B / 1GB（7.7%，6 个视频文件）`；8000 常驻 `scripts/start.ps1` 守护（WMI 脱离会话），`/api/health=ok`、`/api/activity/config` 默认 `chunk_sec=300`、`/api/gb28181/status` 默认 `history_timeout=0/margin=30/max=1800`；全程只访问 MiBeeNvr（127.0.0.1:19090 隧道）与 SSH，无乐橙请求。
+- **app.db 清理**：备份 `D:/PI/imou-video/_tmp_verify/app.db.before_item65_cleanup.bak` 后精确删除评估遗留 2 条测试扫描（任务 `8e793e7d351f4340bce0bfa63c53f7a4`、`21d08388f77c4a9c90c02f33eef0a9eb`，对应 2 分块与 1 合并活动段 id 14；通道 `34020000001310000001`，`03:00–03:06Z`）；`GET /api/activity/scans` 已不再显示这两条，其余历史任务保留。
+- **测试与产物**：`pytest -q` 全量 `99 passed, 3 skipped`；`tests/test_frontend_browser.py`（headless Chrome `browser_smoke`）在重启后的新 8000 上 `1 passed`；真实活动浏览器回归 `node tests/browser_activity.mjs`（窗口 `03:06:42Z~03:06:52Z`，复用覆盖 1 块、显示活动段 #15 58s）通过：点击播放真实拉取原始 H.265（7.3 MB，fetch+下载约 90–100s；脚本播放加载等待由 90s 调整为 180s 以适配真实活动段长于旧 20s 测试段）、Chrome `error.code=4` 显示中文 H.265 不转码提示 + 原文件下载按钮、关闭后临时文件 DELETE/404；时间下载 10.7s/1.4MB hevc 就绪并 DELETE 清理；视频库 17→17、0 console/page/资源错误。截图/日志：`D:/PI/imou-video/_tmp_verify/item65_real_test.log`、`item65_real_test_task.json`、`item65_real_test_snapshots.json`、`item65_browser_activity.png`、`item65_browser_activity-player.png`、`item65_browser_activity.log`。
+
 ---
 
 ## 7. 已知限制与风险
 
 1. **SSH 隧道依赖**：VPS 上 MiBeeNvr API 只监听回环 `127.0.0.1:19090`。应用启动时默认自动建立/复用本机 SSH 隧道并在断线后重连（见 8.1）；若禁用自动隧道或本机 SSH 不可用，上游请求会失败（502/WinError 10061），请按 8.1 自检或手工兜底。不要为图省事把 VPS API 暴露到公网或修改监听/端口配置。
-2. **单路与单端口限制**：VPS 仅开放 TCP 30000、auto-INVITE 关闭；同一时间只能拉一路。请勿并发提交多个录制任务或同时手动 INVITE；应用内 GB28181 录制/导入/历史拉取与活动扫描/播放/下载任务共用全局串行锁，同一时刻只执行 1 路 NVR 拉流/检测，但仍建议等前一路结束/BYE 后再提交下一个任务。
+2. **单路与单端口限制**：VPS 仅开放 TCP 30000、auto-INVITE 关闭；MiBeeNvr 当前 `port_range=30000-30000` 与单端口安全组决定同一时刻只能拉一路（多路需老板批准扩端口+安全组+应用并发调度，见 6.8；实测当前第二个不同通道 playback 在分配端口即失败 `no available RTP ports`，同通道新拉取会替换旧拉取）。请勿并发提交多个录制任务或同时手动 INVITE；应用内 GB28181 录制/导入/历史拉取与活动扫描/播放/下载任务共用全局串行锁，同一时刻只执行 1 路 NVR 拉流/检测，但仍建议等前一路结束/BYE 后再提交下一个任务。
 3. **录制开关临时变更**：录制期间会把该摄像头 `recording_enabled` 临时设为 `true`，BYE 后在 `finally` 中恢复为 `false`（或原已开启状态）。若应用进程在录制中被强杀/断电，开关可能停留在 `true`；请手动在 MiBeeNvr 界面/API 关闭该摄像头录制并 BYE。
 4. **设备侧回放/下载**：VPS 上 MiBeeNvr 已修复历史回放/下载（SDP `t=` UNIX、`u=`、TCP passive 30000、BYE Call-ID、回放片段 Standalone 不合并；单路 TCP 30000、auto-INVITE 关闭、port_range 30000-30000），真实 Playback/Download 可生成新录制并在下载后删除。若设备 0 帧/BYE/超时，新功能任务会返回明确中文错误并清理 VPS 本次拉取记录；请确认通道在线与 `records` 时间范围后重试。
-5. **NVR 历史录像拉取上限与清理**：`records/fetch` 单次拉取最多 `MIBEENVR_HISTORY_MAX_FETCH_SEC`（默认 120 秒，超出从开始时间截断），等待上限 `MIBEENVR_HISTORY_TIMEOUT_SEC`（默认 45 秒）；超时/异常会调用 `DELETE /api/gb28181/channels/{id}/playback|download` 停止单路拉取。活动扫描单次扫描范围最长 24 小时（每块 ≤`ACTIVITY_CHUNK_SEC`，默认 60 秒串行）；播放/下载单次最长 10 分钟（600 秒）且带上限提示。禁止并发多路或长时间拉流，以免占满 VPS（2C/1.6G）与设备端口。
+5. **NVR 历史录像拉取上限与清理**：`records/fetch` 单次拉取最多 `MIBEENVR_HISTORY_MAX_FETCH_SEC`（默认 120 秒，超出从开始时间截断），等待超时默认按 `请求窗口 + 30 秒` 动态计算（`MIBEENVR_HISTORY_TIMEOUT_SEC=0`，上限 `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=1800`；显式设置 `MIBEENVR_HISTORY_TIMEOUT_SEC>0` 时按固定值且仍受上限约束）；超时/异常会调用 `DELETE /api/gb28181/channels/{id}/playback|download` 停止单路拉取。活动扫描单次扫描范围最长 24 小时（每块 ≤`ACTIVITY_CHUNK_SEC`，默认 300 秒串行）；播放/下载单次最长 10 分钟（600 秒）且带上限提示。禁止并发多路或长时间拉流，以免占满 VPS（2C/1.6G）与设备端口。
 6. **录制分段**：MiBeeNvr 单段约 30 秒滚动，一次录制可能产生多段新录制；应用会导入并分析所有新片段（过滤不足 1 秒的尾段，没有 ≥1 秒片段时回退最大的一个）。MiBeeNvr 后续滚动合并可能改变录制 ID/文件，建议录制后尽快下载。
 7. **落盘等待超时**：BYE 或历史拉取结束后默认最多等待 30 秒（`MIBEENVR_RECORDING_WAIT_SEC`）；若超时未看到新录制，任务失败并提示刷新录制列表手动下载导入。
 8. **本地服务无鉴权**：应用默认只绑定 `127.0.0.1`，请勿直接暴露到公网。
 9. **H.265 播放**：活动片段播放与时间段下载均**原样返回 MiBeeNvr 原始 MP4（H.265/HEVC），不转码**。浏览器对 H.265 支持不一致：不支持时 `<video>` 会报解码/格式错误，页面会显示明确中文提示并提供“下载该文件（原始 MP4，不转码）”按钮，请用本地播放器（VLC / PotPlayer 等）打开。活动片段超过 10 分钟时只截断播放前 10 分钟并提示；下载超过 10 分钟直接拒绝。原有分析后源视频用完即删策略不变。
 10. **源视频用完即删的取舍**：分析成功后源视频文件立即删除，仅保留 DB 结果、缩略图、抽帧原图与标注图；因此不能二次分析或回放原片，需要保留原片时请在导入前自行备份或关闭自动分析（未分析视频不会被自动删除，但会受 1GB 上限/新导入空间校验约束）。
 11. **本地 1GB 硬上限**：`data/videos/` 总量超过 `VIDEO_STORAGE_MAX_MB` 时只淘汰最旧的「已完成分析」视频源文件；正在分析/录制/下载中、未分析、失败视频不会被删除。若仍无法腾出空间，新导入/下载登记会被拒绝（400），需等待任务完成或手动处理。
-12. **VPS 文件复核依赖 SSH**：删除录像后需通过本机现有 SSH 访问（与隧道相同 host/user/ssh）复核/兜底删除 VPS 录像文件；SSH 不可用时删除校验会失败并记录在任务 `errors`（`stage=vps_delete`），不会静默成功。仅允许操作 `MIBEENVR_REMOTE_STORAGE_DIR` 下的录像扩展名文件。
+12. **VPS 文件复核依赖 SSH**：删除录像后需通过本机现有 SSH 访问（与隧道相同 host/user/ssh）复核/兜底删除 VPS 录像文件；SSH 不可用时删除校验会失败并记录在任务 `errors`（`stage=vps_delete`），不会静默成功。仅允许操作 `MIBEENVR_REMOTE_STORAGE_DIR` 下的录像扩展名文件。活动扫描单块多片段已合并为一次批量 SSH 复核（残留时批量兜底删除并复核），仍逐片段立即调用 MiBeeNvr API 删除并复核 404。
+13. **多片段拼接采样损耗**：300s 单块 10 个约 30s 片段 `ffmpeg -c copy` 拼接后 1fps 抽帧实测 296/300（约 1.3%，60s 2 片段为 60/60），解码总帧数与取流帧数一致（4501）；不影响活动段/覆盖结论，后续可评估逐片段抽帧再合并以消除边界丢样。
+14. **并行回放未开放**：单通道/多通道并行需扩 VPS `port_range`、安全组端口和本机并发调度（未实施，评估见 6.8）；`download` 模式与 `playback` 实测同速（约实时），不要期待 download 加速。
+15. **活动扫描流水线边界**：item 65 C 只重叠“下一块单路 fetch”与“上一块下载/删除/SSH复核/拼接/抽帧/检测/写库”，任何时刻仍只有 1 个 fetch、1 个后台 worker，不并行多通道，也不改变单路约 1× 实时取流下限（1h 预计约 65 分钟，见 6.9）；后台 worker 不持 `operation_lock`，用户播放/下载可与 worker 的 HTTP 下载/检测共存但与 fetch 互斥排队。最多 2 个已 fetch 未完成后处理的分块；进程在 fetch/下载/后处理中被强杀时，运行中分块恢复为 `failed`（不覆盖）、临时文件由 TTL 清理，但 VPS 上本次未及删除的临时录像需人工在 MiBeeNvr 清理（正常取消/失败/超时路径会自动 DELETE + SSH 复核清理）。
 
 ---
 

@@ -324,7 +324,7 @@
         <label class="field" id="actCustomEndWrap" style="flex:0 1 210px"><span class="lbl">结束时间（本地）</span><input id="actCustomEnd" type="datetime-local" step="1"></label>
         <button class="btn btn-primary" type="button" data-act="act-scan" id="actScan">开始扫描（按需）</button>
       </div>
-      <div class="hint" id="actLimitsHint">扫描说明：仅点击「开始扫描（按需）」后调用 <code class="mono">POST /api/activity/scans</code>（固定 1 fps、分块 60 秒串行、单次范围最多 24 小时、相邻检出间隔 ≤30 秒自动合并）；进度/分块/覆盖通过 <code class="mono">GET /api/activity/scans/{task_id}</code> 轮询；<code class="mono">POST /api/activity/scans/{task_id}/cancel</code> 可取消（当前分块安全停止后结束，已完成分块与已发现片段保留，再次扫描同一范围复用已覆盖分块）；已有运行中扫描任务时返回 409。扫描只写活动索引，不写入视频库。</div>
+      <div class="hint" id="actLimitsHint">扫描说明：仅点击「开始扫描（按需）」后调用 <code class="mono">POST /api/activity/scans</code>（固定 1 fps、分块 300 秒串行、单次范围最多 24 小时、相邻检出间隔 ≤30 秒自动合并）；进度/分块/覆盖通过 <code class="mono">GET /api/activity/scans/{task_id}</code> 轮询；<code class="mono">POST /api/activity/scans/{task_id}/cancel</code> 可取消（当前分块安全停止后结束，已完成分块与已发现片段保留，再次扫描同一范围复用已覆盖分块）；已有运行中扫描任务时返回 409。扫描只写活动索引，不写入视频库。</div>
       <div id="actScanStatus" class="alert hidden" role="status"></div>
       <div class="scan-panel" id="scanPanel"></div>
       <div class="api-strip"><code class="api ok">GET /api/activity/config</code><code class="api ok">POST /api/activity/scans</code><code class="api ok">GET /api/activity/scans/{task_id}</code><code class="api ok">POST .../cancel</code><code class="api ok">GET /api/activity/segments</code><code class="api ok">POST /api/activity/play</code><code class="api ok">POST /api/gb28181/channels/{id}/download</code></div>

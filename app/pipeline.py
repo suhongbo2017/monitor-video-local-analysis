@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -247,6 +247,27 @@ def normalize_gb_history_options(
         "auto_analyze": auto_analyze,
         "analysis_options": analysis_options,
     }
+
+
+def resolve_history_timeout_sec(
+    settings: Settings, start: Any, end: Any
+) -> float:
+    """计算单次 NVR 历史录像拉取/回放的等待超时（秒）。
+
+    - `MIBEENVR_HISTORY_TIMEOUT_SEC=0`（默认）：按实际请求窗口动态计算
+      `窗口时长 + MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC`，并受
+      `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC` 上限约束，避免整块被固定 45 秒截断；
+    - `MIBEENVR_HISTORY_TIMEOUT_SEC>0`：显式固定超时（兼容旧配置，仍受 max 上限约束）。
+    """
+    start_dt = parse_rfc3339(start, "开始时间")
+    end_dt = parse_rfc3339(end, "结束时间")
+    window_sec = max(0.0, (end_dt - start_dt).total_seconds())
+    cap = float(settings.mibeenvr_history_timeout_max_sec)
+    configured = int(settings.mibeenvr_history_timeout_sec)
+    if configured > 0:
+        return float(min(float(configured), cap))
+    auto = window_sec + float(settings.mibeenvr_history_timeout_margin_sec)
+    return float(min(max(auto, 1.0), cap))
 
 
 def _safe_name_part(value: Any, limit: int = 40) -> str:
@@ -647,10 +668,125 @@ class VideoPipeline:
     ) -> dict[str, Any]:
         """按通道+起止时间经 MiBeeNvr 单路回放/下载拉取原始录像到本地临时目录。
 
-        - 只走 MiBeeNvr 国标接口（playback/download + 单路 INVITE/BYE、下载）；
-        - 每个新录制片段下载成功后立即删除 MiBeeNvr 上该录像并复核（VPS 不留存）；
-        - 失败/取消/超限时清理已下载临时文件，并尽力删除本次拉取产生的 VPS 录像；
-        - 返回原始下载文件列表（不做任何转码）。
+        两阶段组合：先 `fetch_nvr_window_records`（占用单路 fetch 端口拿到新录制列表），
+        再 `download_nvr_recordings`（HTTP 下载 + 立即删除 VPS 录像 + 批量 SSH 复核）。
+        活动扫描流水线会分别调用这两个阶段，使下一块 fetch 与上一块下载/后处理重叠。
+        """
+        fetch = self.fetch_nvr_window_records(
+            channel_id,
+            start,
+            end,
+            mode=mode,
+            channel=channel,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        dest = Path(dest_dir) if dest_dir is not None else (
+            self.settings.tmp_dir / f"nvr_{uuid4().hex}"
+        )
+        download = self.download_nvr_recordings(
+            fetch["selected"],
+            dest,
+            camera_id=fetch["camera_id"],
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            max_bytes=max_bytes,
+            fail_on_vps_delete_error=fail_on_vps_delete_error,
+        )
+        if progress_cb is not None:
+            progress_cb(96, "录像拉取完成")
+        return {
+            "channel_id": fetch["channel_id"],
+            "channel_name": fetch["channel_name"],
+            "device_id": fetch["device_id"],
+            "camera_id": fetch["camera_id"],
+            "mode": fetch["mode"],
+            "start": fetch["start"],
+            "end": fetch["end"],
+            "timeout_sec": fetch["timeout_sec"],
+            "frames_seen": fetch["frames_seen"],
+            "recordings_found": fetch["recordings_found"],
+            "recordings": download["recordings"],
+            "files": download["files"],
+            "warnings": list(fetch["warnings"]) + list(download["warnings"]),
+            "dest_dir": str(dest),
+        }
+
+    def _cleanup_vps_recordings(
+        self,
+        records: list[dict[str, Any]],
+        cleanup_errors: list[str] | None = None,
+    ) -> list[str]:
+        """批量清理本次拉取产生的 VPS 录像：逐个 API 删除 + 一次 SSH 批量复核。"""
+        errors = cleanup_errors if cleanup_errors is not None else []
+        client = self.mibee
+        deferred: list[str] = []
+        for record in records:
+            rec_id = str(record.get("id") or record.get("recording_id") or "").strip()
+            if not rec_id:
+                continue
+            try:
+                result = client.delete_recording(rec_id, verify_remote_files=False)
+                deferred.extend(
+                    str(path) for path in result.get("remote_paths") or [] if path
+                )
+            except Exception as exc:
+                errors.append(
+                    f"清理 MiBeeNvr 录像 {rec_id} 失败：{self.error_text(exc)}"
+                )
+        if deferred:
+            try:
+                client.verify_remote_files_deleted(deferred)
+            except Exception as exc:
+                errors.append(
+                    "确认 MiBeeNvr 服务端录像文件删除失败："
+                    f"{self.error_text(exc)}"
+                )
+        return errors
+
+    def _cleanup_discovered_recordings(
+        self,
+        camera_id: str,
+        baseline_ids: set[str],
+        cleanup_errors: list[str],
+    ) -> None:
+        """失败/取消时清理本次 fetch 新建的 VPS 录像（基线之外的新录制 ID）。"""
+        try:
+            listing = self.mibee.list_recordings(camera_id, limit=100)
+        except Exception as exc:
+            cleanup_errors.append(
+                f"查询待清理 VPS 录像列表失败：{self.error_text(exc)}"
+            )
+            return
+        leftovers = [
+            rec
+            for rec in listing.get("recordings", [])
+            if rec.get("id")
+            and str(rec["id"]) not in baseline_ids
+            and int(rec.get("file_size") or 0) > 0
+        ]
+        if leftovers:
+            self._cleanup_vps_recordings(leftovers, cleanup_errors)
+
+    def cleanup_nvr_recordings(self, records: list[dict[str, Any]]) -> list[str]:
+        """清理指定录制（取消/中止时由活动扫描流水线调用）：返回清理错误列表。"""
+        return self._cleanup_vps_recordings(records)
+
+    def fetch_nvr_window_records(
+        self,
+        channel_id: str,
+        start: Any,
+        end: Any,
+        *,
+        mode: str = "playback",
+        channel: dict[str, Any] | None = None,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """单路 fetch 阶段：启动 MiBeeNvr 回放/下载并等待新录制落盘，返回待下载录制列表。
+
+        不下载/不删除新录制（由 `download_nvr_recordings` 在释放 fetch 锁后执行）；
+        失败/取消/超时时停止活动会话并清理本次新建的 VPS 录像，避免服务端残留 mp4。
         """
 
         def report(percent: int, message: str) -> None:
@@ -679,116 +815,108 @@ class VideoPipeline:
             channel = self.resolve_gb_channel(channel_id)
         camera_id = str(channel.get("camera_id") or f"gb-{channel_id}")
         display = str(channel.get("name") or channel_id)
-        dest = Path(dest_dir) if dest_dir is not None else (
-            self.settings.tmp_dir / f"nvr_{uuid4().hex}"
-        )
-        dest.mkdir(parents=True, exist_ok=True)
 
         cleanup_errors: list[str] = []
-        downloaded: list[Path] = []
-        record_files: list[dict[str, Any]] = []
-
-        def cleanup_downloaded() -> None:
-            for path in downloaded:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-        check_cancel()
-        report(4, f"查询拉取前已有录制列表：{display}")
-        try:
-            baseline = client.list_recordings(camera_id, limit=100)
-        except Exception as exc:
-            raise Gb28181Error(
-                f"查询 MiBeeNvr 录制列表失败：{self.error_text(exc)}"
-            ) from exc
-        baseline_ids = {
-            str(rec.get("id"))
-            for rec in baseline.get("recordings", [])
-            if rec.get("id")
-        }
-
-        check_cancel()
-        report(
-            8,
-            f"请求 NVR 录像{mode_label}：{display}（{fetch_start} ~ {fetch_end}）...",
-        )
-        try:
-            client.start_channel_fetch(channel_id, fetch_start, fetch_end, mode=fetch_mode)
-        except Exception as exc:
-            raise Gb28181Error(
-                f"启动 NVR 录像{mode_label}失败：{self.error_text(exc)}"
-            ) from exc
-
-        timeout_sec = float(self.settings.mibeenvr_history_timeout_sec)
-        poll = max(0.05, min(2.0, float(self.settings.mibeenvr_poll_interval_sec)))
-        started_at = time.monotonic()
-        deadline = started_at + timeout_sec
-        active = True
-        timed_out = False
+        baseline_ids: set[str] = set()
+        baseline_ready = False
+        active = False
+        timeout_sec = resolve_history_timeout_sec(self.settings, start_dt, end_dt)
         max_frames = 0
-        status_error: Exception | None = None
-        last_percent = -1
 
         try:
-            while True:
-                check_cancel()
-                try:
-                    status = client.get_channel_fetch_status(channel_id, mode=fetch_mode)
-                except Exception as exc:
-                    status_error = exc
-                    break
-                frames = max(0, int(status.get("frames") or 0))
-                if frames > max_frames:
-                    max_frames = frames
-                active = bool(status.get("active"))
-                if not active:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                elapsed = time.monotonic() - started_at
-                percent = 10 + int(45 * min(1.0, elapsed / max(timeout_sec, 0.001)))
-                if percent != last_percent:
-                    report(
-                        percent,
-                        f"NVR 录像{mode_label}中：{display}，已收到 {frames} 帧，"
-                        f"已等待 {int(elapsed)} 秒...",
-                    )
-                    last_percent = percent
-                time.sleep(min(poll, remaining))
-        finally:
-            if active:
-                try:
-                    client.stop_channel_fetch(channel_id, mode=fetch_mode)
-                except Exception as exc:
-                    cleanup_errors.append(f"停止拉取失败：{self.error_text(exc)}")
-                active = False
+            check_cancel()
+            report(4, f"查询拉取前已有录制列表：{display}")
+            try:
+                baseline = client.list_recordings(camera_id, limit=100)
+            except Exception as exc:
+                raise Gb28181Error(
+                    f"查询 MiBeeNvr 录制列表失败：{self.error_text(exc)}"
+                ) from exc
+            baseline_ids = {
+                str(rec.get("id"))
+                for rec in baseline.get("recordings", [])
+                if rec.get("id")
+            }
+            baseline_ready = True
 
-        try:
-            suffix = (
-                "；清理步骤异常：" + "；".join(cleanup_errors)
-                if cleanup_errors
-                else ""
+            check_cancel()
+            report(
+                8,
+                f"请求 NVR 录像{mode_label}：{display}（{fetch_start} ~ {fetch_end}）...",
             )
+            try:
+                client.start_channel_fetch(
+                    channel_id, fetch_start, fetch_end, mode=fetch_mode
+                )
+            except Exception as exc:
+                raise Gb28181Error(
+                    f"启动 NVR 录像{mode_label}失败：{self.error_text(exc)}"
+                ) from exc
+            active = True
+
+            poll = max(0.05, min(2.0, float(self.settings.mibeenvr_poll_interval_sec)))
+            started_at = time.monotonic()
+            deadline = started_at + timeout_sec
+            timed_out = False
+            status_error: Exception | None = None
+            last_percent = -1
+
+            try:
+                while True:
+                    check_cancel()
+                    try:
+                        status = client.get_channel_fetch_status(
+                            channel_id, mode=fetch_mode
+                        )
+                    except Exception as exc:
+                        status_error = exc
+                        break
+                    frames = max(0, int(status.get("frames") or 0))
+                    if frames > max_frames:
+                        max_frames = frames
+                    active = bool(status.get("active"))
+                    if not active:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    elapsed = time.monotonic() - started_at
+                    percent = 10 + int(
+                        45 * min(1.0, elapsed / max(timeout_sec, 0.001))
+                    )
+                    if percent != last_percent:
+                        report(
+                            percent,
+                            f"NVR 录像{mode_label}中：{display}，已收到 {frames} 帧，"
+                            f"已等待 {int(elapsed)} 秒...",
+                        )
+                        last_percent = percent
+                    time.sleep(min(poll, remaining))
+            finally:
+                if active:
+                    try:
+                        client.stop_channel_fetch(channel_id, mode=fetch_mode)
+                    except Exception as exc:
+                        cleanup_errors.append(
+                            f"停止拉取失败：{self.error_text(exc)}"
+                        )
+                    active = False
+
             if status_error is not None:
                 raise Gb28181Error(
                     f"查询 NVR 录像{mode_label}状态失败："
-                    f"{self.error_text(status_error)}{suffix}"
+                    f"{self.error_text(status_error)}"
                 )
             if timed_out and max_frames <= 0:
                 raise Gb28181Error(
                     f"NVR 录像{mode_label}失败：等待 {timeout_sec:g} 秒后仍为 0 帧，"
                     "已停止拉取（设备未推流，或 MiBeeNvr 因无媒体回收/BYE）"
-                    f"{suffix}"
                 )
             if max_frames <= 0:
                 raise Gb28181Error(
                     f"NVR 录像{mode_label}失败：拉取会话在产生任何媒体前已结束"
                     "（0 帧，可能设备 200 OK 后立即 BYE，或 MiBeeNvr 无媒体回收）"
-                    f"{suffix}"
                 )
             check_cancel()
             if timed_out:
@@ -819,7 +947,9 @@ class VideoPipeline:
                 if remaining <= 0:
                     break
                 elapsed_wait = wait_sec - max(0.0, remaining)
-                percent = 58 + int(12 * min(1.0, elapsed_wait / max(wait_sec, 0.001)))
+                percent = 58 + int(
+                    12 * min(1.0, elapsed_wait / max(wait_sec, 0.001))
+                )
                 if percent != last_percent:
                     report(
                         percent,
@@ -833,7 +963,7 @@ class VideoPipeline:
                 raise Gb28181Error(
                     f"NVR 录像{mode_label}已结束（观测到 {max_frames} 帧），但 "
                     f"{self.settings.mibeenvr_recording_wait_sec} 秒内未在 MiBeeNvr "
-                    f"录制列表中发现新的可下载片段{suffix}"
+                    "录制列表中发现新的可下载片段"
                 )
 
             new_records.sort(
@@ -850,10 +980,100 @@ class VideoPipeline:
                 72,
                 f"发现 {len(new_records)} 个新录制片段，准备下载（{len(selected)} 个）...",
             )
-            total = len(selected)
-            for index, record in enumerate(selected):
+            return {
+                "channel": channel,
+                "channel_id": channel_id,
+                "channel_name": display,
+                "device_id": str(channel.get("device_id") or ""),
+                "camera_id": camera_id,
+                "mode": fetch_mode,
+                "start": fetch_start,
+                "end": fetch_end,
+                "timeout_sec": timeout_sec,
+                "frames_seen": max_frames,
+                "recordings_found": len(new_records),
+                "selected": selected,
+                "warnings": cleanup_errors,
+            }
+        except BaseException as exc:
+            if active:
+                try:
+                    client.stop_channel_fetch(channel_id, mode=fetch_mode)
+                except Exception as stop_exc:
+                    cleanup_errors.append(f"停止拉取失败：{self.error_text(stop_exc)}")
+            if baseline_ready:
+                self._cleanup_discovered_recordings(
+                    camera_id, baseline_ids, cleanup_errors
+                )
+            if isinstance(exc, OperationCancelled):
+                if cleanup_errors:
+                    raise Gb28181Error(
+                        "取消拉取后清理 VPS 录像失败：" + "；".join(cleanup_errors)
+                    ) from exc
+                raise
+            if isinstance(exc, Gb28181Error) and cleanup_errors:
+                raise Gb28181Error(
+                    f"{exc}；清理步骤异常：" + "；".join(cleanup_errors)
+                ) from exc
+            raise
+
+    def download_nvr_recordings(
+        self,
+        records: list[dict[str, Any]],
+        dest_dir: str | Path,
+        *,
+        camera_id: str | None = None,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        max_bytes: int | None = None,
+        fail_on_vps_delete_error: bool = True,
+    ) -> dict[str, Any]:
+        """下载阶段（不占用单路 fetch 端口）：下载原始片段→立即 API 删除 VPS 录像→批量 SSH 复核。
+
+        任一片段下载/删除失败或取消时：清理本次全部待下载录像（含尚未下载的后续片段）、
+        批量 SSH 复核并删除本地已下载文件，保证 VPS 不留 mp4、本地不残留。
+        """
+
+        def report(percent: int, message: str) -> None:
+            if progress_cb is not None:
+                progress_cb(max(0, min(100, int(percent))), message)
+
+        def check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled("用户取消")
+
+        client = self.mibee
+        if not client.configured:
+            raise MiBeeNvrNotConfiguredError(client.missing_environment())
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        cleanup_errors: list[str] = []
+        downloaded: list[Path] = []
+        record_files: list[dict[str, Any]] = []
+        deferred_remote_paths: list[str] = []
+        delete_attempted: set[str] = set()
+        verified = False
+        timings: dict[str, Any] = {
+            "download_sec": 0.0,
+            "delete_sec": 0.0,
+            "ssh_verify_sec": 0.0,
+            "records": {},
+        }
+
+        def remove_downloaded() -> None:
+            for path in downloaded:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        total = len(records)
+        try:
+            for index, record in enumerate(records):
                 check_cancel()
                 rec_id = str(record.get("id") or "")
+                if not rec_id:
+                    continue
                 size_bytes = max(0, int(record.get("file_size") or 0))
                 base_percent = 74 + int(20 * index / max(1, total))
                 report(
@@ -862,6 +1082,7 @@ class VideoPipeline:
                 )
                 if max_bytes is not None and max_bytes > 0 and size_bytes > int(max_bytes):
                     limit_mb = max(1, int(max_bytes) // (1024 * 1024))
+                    delete_attempted.add(rec_id)
                     try:
                         client.delete_recording(rec_id)
                     except Exception as exc:
@@ -878,17 +1099,24 @@ class VideoPipeline:
                         f"（{limit_mb} MB），已拒绝下载并清理服务端录像{note}"
                     )
                 dest_file = dest / f"rec_{_safe_name_part(rec_id)}.mp4"
+                download_started = time.monotonic()
                 try:
-                    client.download_recording(
-                        rec_id, dest_file, max_bytes=max_bytes
-                    )
+                    client.download_recording(rec_id, dest_file, max_bytes=max_bytes)
                 except Exception as exc:
                     try:
                         dest_file.unlink(missing_ok=True)
                     except OSError:
                         pass
+                    delete_attempted.add(rec_id)
                     try:
-                        client.delete_recording(rec_id)
+                        del_result = client.delete_recording(
+                            rec_id, verify_remote_files=False
+                        )
+                        deferred_remote_paths.extend(
+                            str(path)
+                            for path in del_result.get("remote_paths") or []
+                            if path
+                        )
                     except Exception as del_exc:
                         cleanup_errors.append(
                             f"下载失败后删除录像 {rec_id} 失败：{self.error_text(del_exc)}"
@@ -901,6 +1129,8 @@ class VideoPipeline:
                     raise Gb28181Error(
                         f"下载录像片段 {rec_id} 失败：{self.error_text(exc)}{note}"
                     ) from exc
+                download_elapsed = time.monotonic() - download_started
+                timings["download_sec"] += download_elapsed
                 downloaded.append(dest_file)
 
                 vps_deleted = False
@@ -909,8 +1139,17 @@ class VideoPipeline:
                     base_percent + 1,
                     f"删除 MiBeeNvr 上录像 {rec_id} 并复核文件已移除...",
                 )
+                delete_started = time.monotonic()
+                delete_attempted.add(rec_id)
                 try:
-                    client.delete_recording(rec_id)
+                    delete_result = client.delete_recording(
+                        rec_id, verify_remote_files=False
+                    )
+                    deferred_remote_paths.extend(
+                        str(path)
+                        for path in delete_result.get("remote_paths") or []
+                        if path
+                    )
                     vps_deleted = True
                 except Exception as exc:
                     vps_delete_error = self.error_text(exc)
@@ -924,7 +1163,14 @@ class VideoPipeline:
                         raise Gb28181Error(
                             f"录像已下载，但删除 MiBeeNvr 服务端录像 {rec_id} 失败："
                             f"{vps_delete_error}"
-                        )
+                        ) from exc
+                delete_elapsed = time.monotonic() - delete_started
+                timings["delete_sec"] += delete_elapsed
+                timings["records"][rec_id] = {
+                    "download_sec": round(download_elapsed, 3),
+                    "delete_sec": round(delete_elapsed, 3),
+                    "size_bytes": size_bytes,
+                }
                 record_files.append(
                     {
                         "recording_id": rec_id,
@@ -938,24 +1184,64 @@ class VideoPipeline:
                     }
                 )
 
-            report(96, "录像拉取完成")
+            if deferred_remote_paths:
+                verify_started = time.monotonic()
+                verified = True
+                try:
+                    client.verify_remote_files_deleted(deferred_remote_paths)
+                except Exception as exc:
+                    verified = False
+                    message = (
+                        "确认 MiBeeNvr 服务端录像文件删除失败："
+                        f"{self.error_text(exc)}"
+                    )
+                    cleanup_errors.append(message)
+                    if fail_on_vps_delete_error:
+                        raise Gb28181Error(message) from exc
+                finally:
+                    timings["ssh_verify_sec"] += time.monotonic() - verify_started
+
             return {
-                "channel_id": channel_id,
-                "channel_name": display,
-                "device_id": str(channel.get("device_id") or ""),
                 "camera_id": camera_id,
-                "mode": fetch_mode,
-                "start": fetch_start,
-                "end": fetch_end,
-                "frames_seen": max_frames,
-                "recordings_found": len(new_records),
-                "recordings": record_files,
                 "files": list(downloaded),
+                "recordings": record_files,
                 "warnings": cleanup_errors,
                 "dest_dir": str(dest),
+                "timings": timings,
             }
-        except BaseException:
-            cleanup_downloaded()
+        except BaseException as exc:
+            remaining = [
+                record
+                for record in records
+                if str(record.get("id") or "")
+                and str(record.get("id") or "") not in delete_attempted
+            ]
+            if remaining:
+                self._cleanup_vps_recordings(remaining, cleanup_errors)
+            if deferred_remote_paths and not verified:
+                verify_started = time.monotonic()
+                try:
+                    client.verify_remote_files_deleted(deferred_remote_paths)
+                except Exception as verify_exc:
+                    cleanup_errors.append(
+                        "确认 MiBeeNvr 服务端录像文件删除失败："
+                        f"{self.error_text(verify_exc)}"
+                    )
+                finally:
+                    timings["ssh_verify_sec"] += time.monotonic() - verify_started
+            remove_downloaded()
+            if isinstance(exc, OperationCancelled):
+                if cleanup_errors:
+                    raise Gb28181Error(
+                        "取消下载后清理 VPS 录像失败：" + "；".join(cleanup_errors)
+                    ) from exc
+                raise
+            if isinstance(exc, Gb28181Error) and cleanup_errors:
+                message = str(exc)
+                if "清理异常：" not in message:
+                    raise Gb28181Error(
+                        f"{message}；清理异常：" + "；".join(cleanup_errors)
+                    ) from exc
             raise
 
     def submit_gb_capture(
@@ -1182,7 +1468,7 @@ class VideoPipeline:
                 f"{_HISTORY_FALLBACK_HINT}"
             ) from exc
 
-        timeout_sec = float(self.settings.mibeenvr_history_timeout_sec)
+        timeout_sec = resolve_history_timeout_sec(self.settings, start_dt, fetch_end_dt)
         poll = max(
             0.05,
             min(2.0, float(self.settings.mibeenvr_poll_interval_sec)),
@@ -1334,6 +1620,7 @@ class VideoPipeline:
             "fetch_start": fetch_start,
             "fetch_end": fetch_end,
             "fetch_clamped": fetch_clamped,
+            "timeout_sec": timeout_sec,
             "frames_seen": max_frames,
         }
         processed = self._process_gb_recordings(
@@ -1356,6 +1643,7 @@ class VideoPipeline:
             "fetch_start": fetch_start,
             "fetch_end": fetch_end,
             "fetch_clamped": fetch_clamped,
+            "timeout_sec": timeout_sec,
             "frames_seen": max_frames,
             "recordings_found": len(new_records),
             "videos": processed["videos"],

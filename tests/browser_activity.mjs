@@ -282,7 +282,7 @@ async function main() {
         return null;
       })()`);
       return raw || null;
-    }, 90000, "活动片段播放加载");
+    }, 180000, "活动片段播放加载");
 
     await screenshot(SCREENSHOT_PATH.replace(/\.png$/i, "") + "-player.png");
 

@@ -25,6 +25,10 @@ class RemoteFiles(Protocol):
 
     def remove(self, path: str) -> None: ...
 
+    def existing_many(self, paths: list[str]) -> list[str]: ...
+
+    def remove_many(self, paths: list[str]) -> None: ...
+
 
 def _creation_flags() -> int:
     return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
@@ -114,4 +118,42 @@ class SshRemoteFiles:
                 f"SSH 删除 VPS 录像文件失败（exit {proc.returncode}）{suffix}"
             )
         if self.exists(target):
+            raise RemoteFilesError("SSH 删除后 VPS 录像文件仍然存在")
+
+    def existing_many(self, paths: list[str]) -> list[str]:
+        """一次 SSH 调用批量检查多个录像文件是否存在（单块多片段时减少 SSH 往返）。"""
+        targets = [self.validate_path(path) for path in paths]
+        if not targets:
+            return []
+        quoted = " ".join(shlex.quote(target) for target in targets)
+        command = (
+            f"for p in {quoted}; do "
+            "if [ -e \"$p\" ]; then printf '%s\\n' \"$p\"; fi; "
+            "done; exit 0"
+        )
+        proc = self._run(command, action="校验")
+        if proc.returncode != 0:
+            detail = self._stderr(proc)
+            suffix = f"：{detail}" if detail else ""
+            raise RemoteFilesError(
+                f"SSH 校验 VPS 录像文件失败（exit {proc.returncode}）{suffix}"
+            )
+        found = set(
+            (proc.stdout or b"").decode("utf-8", errors="replace").splitlines()
+        )
+        return [target for target in targets if target in found]
+
+    def remove_many(self, paths: list[str]) -> None:
+        targets = [self.validate_path(path) for path in paths]
+        if not targets:
+            return
+        quoted = " ".join(shlex.quote(target) for target in targets)
+        proc = self._run(f"rm -f -- {quoted}", action="删除")
+        if proc.returncode != 0:
+            detail = self._stderr(proc)
+            suffix = f"：{detail}" if detail else ""
+            raise RemoteFilesError(
+                f"SSH 删除 VPS 录像文件失败（exit {proc.returncode}）{suffix}"
+            )
+        if self.existing_many(targets):
             raise RemoteFilesError("SSH 删除后 VPS 录像文件仍然存在")
