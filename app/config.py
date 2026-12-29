@@ -113,6 +113,7 @@ class Settings:
     project_root: Path
     data_dir: Path
     import_allowed_roots: tuple[Path, ...]
+    env_file: Path = PROJECT_ROOT / ".env"
 
     host: str = "127.0.0.1"
     port: int = 8000
@@ -158,6 +159,7 @@ class Settings:
     dahua_nvr_port: int = 37777
     dahua_nvr_username: str = field(default="", repr=False)
     dahua_nvr_password: str = field(default="", repr=False)
+    dahua_nvr_name: str = "大华 NVR"
     dahua_netsdk_dir: Path = PROJECT_ROOT / ".cache" / "dahua_sdk" / "sdk" / "libs"
     dahua_nvr_timeout_sec: int = 15
     dahua_download_timeout_sec: int = 600
@@ -434,7 +436,7 @@ class Settings:
     def legacy_dahua_nvr(self) -> DahuaNvrConfig:
         return DahuaNvrConfig(
             id=DEFAULT_DAHUA_NVR_ID,
-            name="大华 NVR",
+            name=self.dahua_nvr_name or "大华 NVR",
             host=self.dahua_nvr_host,
             port=self.dahua_nvr_port,
             username=self.dahua_nvr_username,
@@ -494,7 +496,7 @@ class Settings:
         if dotenv_path.is_file():
             file_values = {
                 str(k): str(v)
-                for k, v in dotenv_values(dotenv_path).items()
+                for k, v in dotenv_values(dotenv_path, interpolate=False).items()
                 if v is not None
             }
         env: dict[str, str] = {**file_values, **os.environ}
@@ -561,12 +563,13 @@ class Settings:
         legacy_host = text_allow_empty("DAHUA_NVR_HOST")
         legacy_username = text_allow_empty("DAHUA_NVR_USERNAME")
         legacy_password = text_allow_empty("DAHUA_NVR_PASSWORD")
+        legacy_name = text("DAHUA_NVR_NAME", "大华 NVR")
         dahua_nvrs: list[DahuaNvrConfig] = []
         if any((legacy_host, legacy_username, legacy_password, legacy_channel_map)):
             dahua_nvrs.append(
                 DahuaNvrConfig(
                     id=DEFAULT_DAHUA_NVR_ID,
-                    name="大华 NVR",
+                    name=legacy_name,
                     host=legacy_host,
                     port=legacy_port,
                     username=legacy_username,
@@ -627,6 +630,7 @@ class Settings:
             project_root=root,
             data_dir=data_dir,
             import_allowed_roots=tuple(import_roots),
+            env_file=dotenv_path.resolve(),
             host=text("APP_HOST", "127.0.0.1"),
             port=_env_int(merged, "APP_PORT", 8000),
             frame_fps=_env_float(merged, "FRAME_FPS", 1.0),
@@ -683,6 +687,7 @@ class Settings:
             dahua_nvr_port=_env_int(merged, "DAHUA_NVR_PORT", 37777),
             dahua_nvr_username=text_allow_empty("DAHUA_NVR_USERNAME"),
             dahua_nvr_password=text_allow_empty("DAHUA_NVR_PASSWORD"),
+            dahua_nvr_name=legacy_name,
             dahua_netsdk_dir=_resolve_path(
                 root,
                 text_allow_empty("DAHUA_NETSDK_DIR") or ".cache/dahua_sdk/sdk/libs",

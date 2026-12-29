@@ -61,6 +61,9 @@ class TaskManager:
         except Exception:
             pass
 
+    def update_secrets(self, secrets: Sequence[str]) -> None:
+        self._secrets = tuple(s for s in secrets if s)
+
     def shutdown(self, *, wait: bool = False) -> None:
         if self._shutdown:
             return

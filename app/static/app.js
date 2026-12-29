@@ -23,6 +23,7 @@
     dahua: { title: "大华直连", sub: "局域网 NVR NetSDK 直连：查询录像并快速下载 .dav 转封装分析，绕过 VPS/SSH 与 GB28181 实时回放", apis: ["GET /api/dahua/status", "GET /api/dahua/channels", "GET /api/dahua/records", "POST /api/dahua/download"] },
     nvr: { title: "NVR 已保存录像", sub: "查询设备侧录像索引并拉取（回放/下载）分析，单次最多 120 秒", apis: ["GET /api/gb28181/channels/{id}/records", "POST /api/gb28181/channels/{id}/records/fetch"] },
     activity: { title: "活动回放", sub: "按需扫描有人活动的时间段（1 fps · ≤24h · 相邻 ≤30s 已合并）· 原始 MP4 页内播放 / 任意时间段下载（不进入视频库）", apis: ["GET /api/activity/segments", "POST /api/activity/scans", "POST /api/activity/play", "POST /api/gb28181/channels/{id}/download"] },
+    config: { title: "配置", sub: "大华 NVR 连接配置：页面保存自动写入项目根目录 .env 并热加载生效（密码不回显）", apis: ["GET /api/dahua/config", "PUT /api/dahua/config"] },
     tasks: { title: "任务中心", sub: "进行中任务与历史任务（自动轮询：空闲 5s / 活跃 2s）", apis: ["GET /api/tasks", "GET /api/tasks/{task_id}"] },
   };
 
@@ -71,6 +72,7 @@
     },
     gb: { records: null },
     dahua: { status: null, nvrId: "", channels: [], records: [], query: null, loading: false, channelsLoading: false, channelsLoadedFor: "" },
+    configEditor: { loading: false, loaded: false, error: "", data: null, rows: [] },
     nvr: { records: [], query: null, loading: false },
     act: {
       range: "lastHour", customStart: "", customEnd: "",
@@ -380,12 +382,14 @@
       initDahuaDefaults();
       ensureDahuaChannels();
     }
+    if (view === "config") loadDahuaConfigEditor();
     if (view === "activity") updateDownloadEstimate();
   }
 
   function renderActiveView() {
     renderTopStatus();
     if (state.view === "overview") { renderOverview(); return; }
+    if (state.view === "config") { renderDahuaConfigEditor(); return; }
     renderLibrary();
     if (state.view === "results") renderResults();
     if (state.view === "gb") renderGbStatus((state.config && state.config.gb28181) || {});
@@ -2365,6 +2369,196 @@
     }
   }
 
+  // ---------------- 配置（大华 NVR → .env） ----------------
+
+  function setConfigResult(html, kind) {
+    const box = $("configResult");
+    if (!box) return;
+    if (!html) { box.className = "alert hidden"; box.innerHTML = ""; return; }
+    box.className = "alert " + (kind === "ok" ? "ok" : kind === "err" ? "err" : "info");
+    box.innerHTML = html;
+  }
+  function setDahuaConfigRows(data) {
+    state.configEditor.data = data || null;
+    const nvrs = Array.isArray(data && data.nvrs) ? data.nvrs : [];
+    state.configEditor.rows = nvrs.map((n) => ({
+      existing: true,
+      legacy: Boolean(n.legacy),
+      nvr_id: n.nvr_id || "",
+      name: n.name || "",
+      host: n.host || "",
+      port: n.port || 37777,
+      username: n.username || "",
+      password: "",
+      password_set: Boolean(n.password_set),
+      channel_map: n.channel_map || "",
+      tz_offset: n.tz_offset || "+08:00",
+      stream_type: n.stream_type || "main",
+      configured: Boolean(n.configured),
+      ready: Boolean(n.ready),
+      missing: Array.isArray(n.missing) ? n.missing : [],
+      message: n.message || "",
+    }));
+  }
+  function syncDahuaConfigRowsFromDom() {
+    const cards = $$("#configNvrList .config-nvr-card");
+    if (!cards.length) return;
+    cards.forEach((card) => {
+      const index = Number(card.dataset.index);
+      const row = state.configEditor.rows[index];
+      if (!row) return;
+      const val = (field) => {
+        const el = card.querySelector(`[data-cfg-field="${field}"]`);
+        return el ? String(el.value || "") : "";
+      };
+      row.nvr_id = val("nvr_id").trim();
+      row.name = val("name").trim();
+      row.host = val("host").trim();
+      row.port = val("port").trim();
+      row.username = val("username").trim();
+      row.password = val("password");
+      row.channel_map = val("channel_map").trim();
+      row.tz_offset = val("tz_offset").trim();
+      row.stream_type = val("stream_type") || "main";
+    });
+  }
+  function renderDahuaConfigEditor() {
+    const list = $("configNvrList");
+    const banner = $("configBanner");
+    const pill = $("configStatusPill");
+    if (!list) return;
+    const ce = state.configEditor;
+    if (pill) {
+      if (ce.loading) { pill.className = "pill info"; pill.textContent = "读取中"; }
+      else if (ce.error) { pill.className = "pill err"; pill.textContent = "读取失败"; }
+      else {
+        const ready = ce.rows.filter((r) => r.existing && r.ready).length;
+        const configured = ce.rows.filter((r) => r.existing && r.configured).length;
+        pill.className = "pill " + (ready ? "ok" : (configured ? "warn" : "muted"));
+        pill.textContent = `${ready} 就绪 / ${ce.rows.length} 台`;
+      }
+    }
+    if ($("configEnvHint")) {
+      $("configEnvHint").textContent = ce.data && ce.data.env_file ? `→ ${ce.data.env_file}` : "";
+    }
+    if (banner) {
+      if (ce.loading && !ce.rows.length) {
+        banner.className = "alert info";
+        banner.textContent = "正在读取大华 NVR 配置…";
+      } else if (ce.error) {
+        banner.className = "alert err";
+        banner.textContent = `读取大华 NVR 配置失败：${ce.error}`;
+      } else {
+        const envFile = (ce.data && ce.data.env_file) || ".env";
+        banner.className = "alert info";
+        banner.textContent = ce.rows.length
+          ? `共 ${ce.rows.length} 台录像机配置，保存在 ${envFile}。修改后点击「保存并应用」：自动写入 .env 并立即热加载生效。`
+          : `尚未配置大华 NVR。点击右上角「新增录像机」添加；保存后自动写入 ${envFile} 并立即生效。`;
+      }
+    }
+    if (!ce.rows.length) {
+      list.innerHTML = ce.loading ? "" : `<div class="hint">尚未配置大华 NVR。点击右上角「新增录像机」添加。</div>`;
+      return;
+    }
+    list.innerHTML = ce.rows.map((row, index) => {
+      const statusCls = row.existing ? (row.ready ? "ok" : row.configured ? "warn" : "muted") : "info";
+      const statusText = row.existing ? (row.ready ? "就绪" : row.configured ? "已配置/未就绪" : "未配置") : "新增";
+      const idReadonly = row.existing ? " readonly" : "";
+      const pwPlaceholder = row.existing
+        ? (row.password_set ? "已设置，留空保持原密码" : "请输入密码")
+        : "请输入密码";
+      const name = row.existing
+        ? `${row.name || row.nvr_id}（${row.nvr_id}）`
+        : "新增大华 NVR";
+      const note = row.message ? `<div class="hint" style="margin-top:6px">${esc(row.message)}</div>` : "";
+      return `<div class="card config-nvr-card" data-index="${index}">
+        <div class="card-head">
+          <h3>${esc(name)} <span class="pill ${statusCls}">${statusText}</span>${row.legacy ? ' <span class="pill muted">旧单台配置 default</span>' : ""}</h3>
+          <button class="btn btn-sm btn-danger" type="button" data-act="config-remove" data-index="${index}">移除</button>
+        </div>
+        <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+          <label class="field"><span class="lbl">NVR ID（小写字母/数字）</span><input data-cfg-field="nvr_id" value="${esc(row.nvr_id)}" placeholder="如 nvr1"${idReadonly} autocomplete="off"></label>
+          <label class="field"><span class="lbl">显示名称</span><input data-cfg-field="name" value="${esc(row.name)}" placeholder="如 一号厂房录像机" autocomplete="off"></label>
+          <label class="field"><span class="lbl">主机（IP/主机名）</span><input data-cfg-field="host" value="${esc(row.host)}" placeholder="192.168.1.50" autocomplete="off"></label>
+          <label class="field"><span class="lbl">端口</span><input data-cfg-field="port" type="number" min="1" max="65535" value="${esc(row.port)}"></label>
+          <label class="field"><span class="lbl">用户名</span><input data-cfg-field="username" value="${esc(row.username)}" placeholder="admin" autocomplete="off"></label>
+          <label class="field"><span class="lbl">密码（不回显）</span><input data-cfg-field="password" type="password" value="${esc(row.password || "")}" placeholder="${esc(pwPlaceholder)}" autocomplete="new-password"></label>
+          <label class="field"><span class="lbl">通道映射（可选）</span><input data-cfg-field="channel_map" value="${esc(row.channel_map)}" placeholder="GB通道ID=0,GB通道ID2=1" autocomplete="off"></label>
+          <label class="field"><span class="lbl">时区</span><input data-cfg-field="tz_offset" value="${esc(row.tz_offset)}" placeholder="+08:00" autocomplete="off"></label>
+          <label class="field"><span class="lbl">码流</span><select data-cfg-field="stream_type"><option value="main"${row.stream_type === "sub" ? "" : " selected"}>主码流（main）</option><option value="sub"${row.stream_type === "sub" ? " selected" : ""}>辅码流（sub）</option></select></label>
+        </div>${note}
+      </div>`;
+    }).join("");
+  }
+  async function loadDahuaConfigEditor() {
+    if (state.configEditor.loading) return;
+    state.configEditor.loading = true;
+    state.configEditor.error = "";
+    renderDahuaConfigEditor();
+    try {
+      const data = await api("/api/dahua/config");
+      setDahuaConfigRows(data);
+      state.configEditor.loaded = true;
+    } catch (err) {
+      state.configEditor.error = err.message || "未知错误";
+    } finally {
+      state.configEditor.loading = false;
+      renderDahuaConfigEditor();
+    }
+  }
+  async function saveDahuaConfig() {
+    syncDahuaConfigRowsFromDom();
+    const entries = state.configEditor.rows.filter((row) => {
+      if (row.existing) {
+        if (row.legacy && !row.host && !row.username && !row.password_set && !row.channel_map && !row.password) return false;
+        return true;
+      }
+      return Boolean(row.nvr_id || row.host || row.username || row.password || row.channel_map);
+    }).map((row) => ({
+      nvr_id: row.nvr_id,
+      name: row.name,
+      host: row.host,
+      port: Number(row.port),
+      username: row.username,
+      password: row.password || "",
+      channel_map: row.channel_map,
+      tz_offset: row.tz_offset || "+08:00",
+      stream_type: row.stream_type || "main",
+    }));
+    const btn = document.querySelector('[data-act="config-save"]');
+    if (btn) btn.disabled = true;
+    setConfigResult("正在保存并写入 .env…", "info");
+    try {
+      const data = await api("/api/dahua/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nvrs: entries }),
+      });
+      setDahuaConfigRows(data);
+      state.configEditor.loaded = true;
+      state.configEditor.error = "";
+      try {
+        const status = await api("/api/dahua/status");
+        state.dahua.status = status;
+        if (state.config) state.config.dahua = status;
+        state.dahua.nvrId = "";
+        state.dahua.channels = [];
+        state.dahua.channelsLoadedFor = "";
+        state.dahua.records = [];
+        state.dahua.query = null;
+        renderDahuaNvrs();
+      } catch (_) { /* 状态刷新失败不影响已保存结果 */ }
+      renderDahuaConfigEditor();
+      setConfigResult(`已保存并写入 <code>${esc(data.env_file || ".env")}</code>，已热加载生效：共 ${esc((data.nvrs || []).length)} 台录像机。`, "ok");
+      toast("大华 NVR 配置已保存并生效", "ok");
+    } catch (err) {
+      setConfigResult(`保存失败：${esc(err.message)}`, "err");
+      toast("保存大华 NVR 配置失败：" + err.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // ---------------- NVR 已保存录像 ----------------
 
   function toLocalInputValue(date) {
@@ -3794,6 +3988,34 @@
       case "storage-refresh":
         await loadStorage();
         toast("已刷新存储占用（GET /api/storage）", "ok");
+        break;
+      case "config-reload":
+        state.configEditor.loaded = false;
+        await loadDahuaConfigEditor();
+        setConfigResult("", "");
+        toast("已重新读取大华 NVR 配置", "ok");
+        break;
+      case "config-add":
+        syncDahuaConfigRowsFromDom();
+        if (state.configEditor.rows.length >= 32) { toast("最多支持 32 台大华 NVR", "err"); break; }
+        state.configEditor.rows.push({
+          existing: false, legacy: false, nvr_id: "", name: "", host: "", port: 37777,
+          username: "", password: "", password_set: false, channel_map: "",
+          tz_offset: "+08:00", stream_type: "main", configured: false, ready: false, missing: [], message: "",
+        });
+        renderDahuaConfigEditor();
+        break;
+      case "config-remove": {
+        syncDahuaConfigRowsFromDom();
+        const idx = Number(el.dataset.index);
+        if (Number.isInteger(idx) && idx >= 0 && idx < state.configEditor.rows.length) {
+          state.configEditor.rows.splice(idx, 1);
+          renderDahuaConfigEditor();
+        }
+        break;
+      }
+      case "config-save":
+        await saveDahuaConfig();
         break;
       case "health-refresh":
         await loadHealth();

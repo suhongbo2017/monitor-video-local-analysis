@@ -1143,6 +1143,7 @@ class DahuaNetSdkPool:
 
     def __init__(self, settings: Settings, *, sdk: DahuaSdkLibrary | None = None):
         self.settings = settings
+        self._sdk = sdk
         self._clients: dict[str, DahuaNetSdkClient] = {}
         for config in settings.dahua_nvr_list:
             self._clients[config.id] = DahuaNetSdkClient(
@@ -1153,8 +1154,20 @@ class DahuaNetSdkPool:
     def from_client(cls, client: DahuaNetSdkClient) -> "DahuaNetSdkPool":
         pool = cls.__new__(cls)
         pool.settings = client.settings
+        pool._sdk = client._injected_sdk
         pool._clients = {client.nvr_id: client}
         return pool
+
+    def reconfigure(self, settings: Settings) -> None:
+        """热加载新的 NVR 配置（保留注入的测试 SDK；真实 SDK 由各客户端按需加载）。"""
+        new_clients = {
+            config.id: DahuaNetSdkClient(
+                settings, sdk=self._sdk, nvr=config
+            )
+            for config in settings.dahua_nvr_list
+        }
+        self.settings = settings
+        self._clients = new_clients
 
     @property
     def clients(self) -> list[DahuaNetSdkClient]:

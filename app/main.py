@@ -22,6 +22,11 @@ from starlette.concurrency import run_in_threadpool
 from . import __version__
 from .activity import ActivityConflictError, ActivityService, ResourceNotFoundError
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
+from .dahua_config_store import (
+    build_dahua_config_payload,
+    env_file_display,
+    save_dahua_config,
+)
 from .dahua_netsdk import (
     DahuaNetSdkClient,
     DahuaNetSdkError,
@@ -47,6 +52,7 @@ from .schemas import (
     ActivityPlayRequest,
     ActivityScanRequest,
     AnalyzeRequest,
+    DahuaConfigUpdateRequest,
     DahuaDownloadRequest,
     GbCaptureRequest,
     GbHistoryFetchRequest,
@@ -322,6 +328,32 @@ def create_app(
 
     def dahua_status() -> dict[str, Any]:
         return dahua_client.status()
+
+    def apply_dahua_settings(new_settings: Settings) -> None:
+        nonlocal settings
+        settings = new_settings
+        dahua_client.reconfigure(settings)
+        pipeline.settings = settings
+        pipeline._secrets = tuple(
+            secret
+            for secret in (settings.mibeenvr_password, *settings.dahua_nvr_secrets)
+            if secret
+        )
+        activity.settings = settings
+        task_manager.update_secrets(
+            [
+                secret
+                for secret in (settings.mibeenvr_password, *settings.dahua_nvr_secrets)
+                if secret
+            ]
+        )
+        stats_secrets[:] = [
+            secret
+            for secret in (settings.mibeenvr_password, *settings.dahua_nvr_secrets)
+            if secret
+        ]
+        app.state.settings = settings
+        app.state.dahua_client = dahua_client
 
     def dahua_http_error(exc: BaseException) -> HTTPException | None:
         message = redact_text(str(exc), secrets=stats_secrets, limit=500)
@@ -1108,6 +1140,32 @@ def create_app(
     @app.get("/api/dahua/status")
     def dahua_status_route() -> dict[str, Any]:
         return dahua_status()
+
+    @app.get("/api/dahua/config")
+    def dahua_config_get() -> dict[str, Any]:
+        return build_dahua_config_payload(settings, dahua_client.status())
+
+    @app.put("/api/dahua/config")
+    def dahua_config_save(req: DahuaConfigUpdateRequest) -> dict[str, Any]:
+        try:
+            new_settings = save_dahua_config(
+                settings, [item.model_dump() for item in req.nvrs]
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(str(exc), secrets=stats_secrets, limit=400),
+            ) from exc
+        except OSError as exc:
+            logger.error("save dahua config to .env failed: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail=f"写入 .env 失败（{env_file_display(settings)}）：{type(exc).__name__}",
+            ) from exc
+        apply_dahua_settings(new_settings)
+        payload = build_dahua_config_payload(settings, dahua_client.status())
+        payload["saved"] = True
+        return payload
 
     @app.get("/api/dahua/channels")
     def dahua_channels(nvr_id: str = Query("")) -> dict[str, Any]:

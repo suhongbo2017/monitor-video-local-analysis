@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AnalyzeRequest(BaseModel):
@@ -55,6 +55,22 @@ class ActivityPlayRequest(BaseModel):
 class NvrDownloadRequest(BaseModel):
     start: str = ""
     end: str = ""
+
+
+class DahuaNvrConfigInput(BaseModel):
+    nvr_id: str
+    name: str = ""
+    host: str = ""
+    port: int = 37777
+    username: str = ""
+    password: str = Field(default="", repr=False)
+    channel_map: str = ""
+    tz_offset: str = "+08:00"
+    stream_type: str = "main"
+
+
+class DahuaConfigUpdateRequest(BaseModel):
+    nvrs: list[DahuaNvrConfigInput] = Field(default_factory=list)
 
 
 class DahuaDownloadRequest(AnalyzeRequest):
