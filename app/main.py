@@ -501,7 +501,12 @@ def create_app(
         index_path = STATIC_DIR / "index.html"
         if not index_path.is_file():
             raise HTTPException(status_code=404, detail="Web 页面文件不存在")
-        html = index_path.read_text(encoding="utf-8").replace("__ASSET_VERSION__", _static_asset_version())
+        hidden_views = json.dumps(list(settings.ui_hidden_views), ensure_ascii=False)
+        html = (
+            index_path.read_text(encoding="utf-8")
+            .replace("__ASSET_VERSION__", _static_asset_version())
+            .replace("__UI_HIDDEN_VIEWS_JSON__", hidden_views)
+        )
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
     @app.get("/favicon.ico", include_in_schema=False)
@@ -556,6 +561,7 @@ def create_app(
     def public_config() -> dict[str, Any]:
         return {
             "version": __version__,
+            "ui": {"hidden_views": list(settings.ui_hidden_views)},
             "defaults": {
                 "frame_fps": settings.frame_fps,
                 "frame_interval_seconds": round(1.0 / settings.frame_fps, 4),

@@ -54,6 +54,7 @@ _ENV_KEYS = (
     "MIBEENVR_HISTORY_TIMEOUT_MAX_SEC",
     "MIBEENVR_HISTORY_MAX_FETCH_SEC",
     "ACTIVITY_CHUNK_SEC",
+    "UI_HIDDEN_VIEWS",
     "MIBEENVR_TUNNEL_ENABLED",
     "MIBEENVR_TUNNEL_HOST",
     "MIBEENVR_TUNNEL_USER",
@@ -80,6 +81,9 @@ _ENV_KEYS = (
 def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in _ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if key.startswith("DAHUA_NVR_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 def build_settings(tmp_path: Path, **extra: Any) -> Settings:

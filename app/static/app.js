@@ -8,6 +8,13 @@
   const AUTO_REFRESH_IDLE_MS = 5000;
   const AUTO_REFRESH_ACTIVE_MS = 2000;
   const DL_EST_BYTES_PER_SEC = 250000; /* 按 2 Mbps 估算原始 MP4 */
+  const UI_HIDDEN_VIEWS = new Set(
+    Array.isArray(window.__UI_HIDDEN_VIEWS__) ? window.__UI_HIDDEN_VIEWS__ : []
+  );
+  function isViewHidden(view) { return UI_HIDDEN_VIEWS.has(view); }
+  function hasLegacyViewsVisible() {
+    return !isViewHidden("gb") || !isViewHidden("nvr") || !isViewHidden("activity");
+  }
 
   const NVR_FALLBACK_TEXT =
     "拉取失败时的手动兜底：在 MiBeeNvr 管理界面或客户端导出该时段录像文件，" +
@@ -20,7 +27,7 @@
     library: { title: "视频库", sub: "卡片网格 + 详情抽屉：搜索/来源/状态/排序、查看结果、分析、导出、重命名与删除", apis: ["GET /api/videos", "PATCH /api/videos/{id}", "DELETE /api/videos/{id}"] },
     results: { title: "检测结果", sub: "分析摘要 + 前端筛选/分页 + 时间轴式逐帧结果 + 帧详情抽屉", apis: ["GET /api/videos/{id}/results", "GET /api/videos/{id}/export"] },
     gb: { title: "国标取流录制", sub: "单路 INVITE / 定时录制 / 手动 BYE / 录制片段下载导入", apis: ["POST /api/gb28181/channels/{id}/capture", "GET /api/gb28181/channels"] },
-    dahua: { title: "大华直连", sub: "局域网 NVR NetSDK 直连：查询录像并快速下载 .dav 转封装分析，绕过 VPS/SSH 与 GB28181 实时回放", apis: ["GET /api/dahua/status", "GET /api/dahua/channels", "GET /api/dahua/records", "POST /api/dahua/download"] },
+    dahua: { title: "大华直连", sub: "局域网 NVR NetSDK 直连：浏览通道、按时间查询录像并快速下载转封装分析", apis: ["GET /api/dahua/status", "GET /api/dahua/channels", "GET /api/dahua/records", "POST /api/dahua/download"] },
     nvr: { title: "NVR 已保存录像", sub: "查询设备侧录像索引并拉取（回放/下载）分析，单次最多 120 秒", apis: ["GET /api/gb28181/channels/{id}/records", "POST /api/gb28181/channels/{id}/records/fetch"] },
     activity: { title: "活动回放", sub: "按需扫描有人活动的时间段（1 fps · ≤24h · 相邻 ≤30s 已合并）· 原始 MP4 页内播放 / 任意时间段下载（不进入视频库）", apis: ["GET /api/activity/segments", "POST /api/activity/scans", "POST /api/activity/play", "POST /api/gb28181/channels/{id}/download"] },
     config: { title: "配置", sub: "大华 NVR 连接配置：页面保存自动写入项目根目录 .env 并热加载生效（密码不回显）", apis: ["GET /api/dahua/config", "PUT /api/dahua/config"] },
@@ -359,8 +366,56 @@
 
   // ---------------- 导航 / 顶部状态 ----------------
 
+  function applyUiVisibility() {
+    $$("[data-go]").forEach((el) => {
+      if (isViewHidden(el.dataset.go)) el.classList.add("hidden");
+    });
+    $$(".view").forEach((el) => {
+      const view = el.id.replace(/^view-/, "");
+      if (isViewHidden(view)) el.classList.add("hidden");
+    });
+    $$("#taskTypeFilter option[data-view]").forEach((opt) => {
+      if (isViewHidden(opt.dataset.view)) {
+        opt.hidden = true;
+        opt.disabled = true;
+      }
+    });
+    if (state.taskTypeFilter) {
+      const selected = document.querySelector(`#taskTypeFilter option[value="${CSS.escape(state.taskTypeFilter)}"]`);
+      if (!selected || selected.disabled) state.taskTypeFilter = "";
+    }
+    const legacy = hasLegacyViewsVisible();
+    if ($("topNoticeTraffic")) {
+      $("topNoticeTraffic").textContent = legacy
+        ? "流量走大华局域网 SDK / VPS 国标平台，不走乐橙"
+        : "流量只走大华局域网 SDK + 本地分析，不走乐橙";
+      $("topNoticeTraffic").title = legacy
+        ? "局域网 NVR 走大华 NetSDK 直连；其余走自建 VPS 国标平台；均不调用乐橙云"
+        : "本地视频分析 + 大华 NetSDK 局域网直连，不调用乐橙云";
+    }
+    if ($("policy1Title") && $("policy1Desc")) {
+      $("policy1Title").textContent = legacy
+        ? "局域网 NVR 优先大华 NetSDK 直连，其余走 VPS 国标平台，不调用乐橙云"
+        : "本地视频分析 + 大华 NetSDK 局域网直连，不调用乐橙云";
+      $("policy1Desc").textContent = legacy
+        ? "局域网录像机通过官方 dhnetsdk.dll 直接查询/快速下载回放（绕过 VPS/SSH 与实时回放）；其他取流/录制/回放仍走自建 VPS 国标平台（MiBeeNvr），不产生乐橙云流量。"
+        : "局域网录像机通过官方 dhnetsdk.dll 直接查询/快速下载回放（无需 VPS/SSH），下载 DAV 无损转封装 MP4 后进入本地人形检测流水线。";
+    }
+    if ($("policy3Title") && $("policy3Desc")) {
+      $("policy3Title").textContent = "用完即删";
+      $("policy3Desc").textContent = legacy
+        ? "活动回放播放临时文件用完即删；下载临时文件位于 data/downloads/，完整下载后立即删除（TTL 600 秒兜底）；VPS 本次拉取录像立即删除并复核。"
+        : "大华直连下载临时文件位于 data/，转封装与任务结束后自动清理；本地分析成功后立即删除源视频，仅保留检测结果、缩略图、抽帧与标注图。";
+    }
+    if ($("taskHint")) {
+      $("taskHint").textContent = legacy
+        ? "活动扫描可在「活动回放」中取消（POST /api/activity/scans/{task_id}/cancel，保留已完成分块与已发现片段）；任务中心展示 activity_scan / activity_playback / nvr_download / gb28181_* 等类型及 queued / running / succeeded / failed / cancelled 状态。"
+        : "任务中心展示 analysis / dahua_download 等类型及 queued / running / succeeded / failed / cancelled 状态。";
+    }
+  }
+
   function go(view) {
-    if (!VIEW_META[view]) view = "overview";
+    if (!VIEW_META[view] || isViewHidden(view)) view = "overview";
     if (state.view === "activity" && view !== "activity") {
       closePlayback(true);
     }
@@ -596,15 +651,20 @@
     const dahua = h.dahua || {};
     const st = h.storage || {};
     const line = (label, value, ok) => `<div class="health-line"><span>${esc(label)}</span><b><span class="pill ${ok === true ? "ok" : ok === false ? "err" : "muted"}">${esc(value)}</span></b></div>`;
-    box.innerHTML = [
+    const lines = [
       line("服务状态 / 版本", `${h.status || "-"} · v${h.version || "-"}`, h.status === "ok"),
       line("数据库", h.database && h.database.ok ? "正常" : "异常", Boolean(h.database && h.database.ok)),
       line("ffmpeg", ff.available ? (ff.version || "可用") : (ff.error || "不可用"), Boolean(ff.available)),
       line("人形模型", model.exists ? `${model.name || "模型"} 已就绪` : (model.auto_download ? "首次分析时下载" : "模型缺失"), Boolean(model.exists)),
-      line("国标接口", gb.configured ? `已配置 · ${gb.base_url || ""}` : "未配置", Boolean(gb.configured)),
+    ];
+    if (!isViewHidden("gb")) {
+      lines.push(line("国标接口", gb.configured ? `已配置 · ${gb.base_url || ""}` : "未配置", Boolean(gb.configured)));
+    }
+    lines.push(
       line("大华局域网直连", dahua.ready ? `已就绪 · ${dahua.host || ""}:${dahua.port || ""}` : (dahua.configured ? "已配置凭据但缺少 SDK" : "未配置"), Boolean(dahua.ready)),
       line("存储占用", `${fmtSize(st.used_bytes)} / ${fmtSize(st.limit_bytes)} · ${Number(st.usage_percent || 0).toFixed(1)}% · 文件 ${st.video_files ?? 0}`, !st.over_limit),
-    ].join("");
+    );
+    box.innerHTML = lines.join("");
   }
 
   function analyzedList() {
@@ -3982,7 +4042,7 @@
     switch (act) {
       case "refresh":
         await Promise.all([loadHealth(), loadVideos(), loadTasks(), loadStorage()]);
-        if (state.config && state.config.gb28181 && state.config.gb28181.configured) loadGbChannels();
+        if (!isViewHidden("gb") && state.config && state.config.gb28181 && state.config.gb28181.configured) loadGbChannels();
         toast("已刷新健康状态、存储、视频与任务", "ok");
         break;
       case "storage-refresh":
@@ -4288,6 +4348,7 @@
   }
 
   async function init() {
+    applyUiVisibility();
     bindEvents();
     initNvrHistoryDefaults();
     initDahuaDefaults();
@@ -4301,7 +4362,7 @@
     await loadHealth();
     await Promise.all([loadVideos(), loadTasks()]);
     await loadStorage();
-    if (state.config && state.config.gb28181 && state.config.gb28181.configured) {
+    if (!isViewHidden("gb") && state.config && state.config.gb28181 && state.config.gb28181.configured) {
       await loadGbChannels();
     } else {
       renderChannelOptions();
@@ -4311,7 +4372,7 @@
       const params = new URLSearchParams(window.location.search);
       const hash = window.location.hash ? window.location.hash.replace(/^#/, "") : "";
       const candidate = (hash || params.get("view") || "overview").replace(/[^a-z]/g, "");
-      if (VIEW_META[candidate]) initial = candidate;
+      if (VIEW_META[candidate] && !isViewHidden(candidate)) initial = candidate;
     } catch (err) { /* ignore */ }
     go(initial);
     updateDownloadEstimate();

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>监控视频分析 · 视频运营中台</title>
 <link rel="stylesheet" href="/static/app.css?v=__ASSET_VERSION__">
+<script>window.__UI_HIDDEN_VIEWS__ = __UI_HIDDEN_VIEWS_JSON__;</script>
 <script src="/static/app.js?v=__ASSET_VERSION__" defer></script>
 </head>
 <body>
@@ -27,7 +28,7 @@
       <button class="tab" type="button" data-go="tasks">任务 <span class="dot" id="navTaskDot" style="display:none"></span></button>
     </nav>
     <div class="top-right">
-      <span class="notice" title="局域网 NVR 走大华 NetSDK 直连；其余走自建 VPS 国标平台；均不调用乐橙云">流量走大华局域网 SDK / VPS 国标平台，不走乐橙</span>
+      <span class="notice" id="topNoticeTraffic" title="局域网 NVR 走大华 NetSDK 直连；不调用乐橙云">流量走大华局域网 SDK，不走乐橙</span>
       <span class="notice store" title="分析成功后立即删除本地源视频；本地视频总量上限 1GB">服务端不存录像 · 本地存储 ≤1GB · 用完即删</span>
       <span class="health-dot" id="topStorageMini" title="GET /api/health · GET /api/storage">正在检查服务…</span>
       <button class="btn btn-ghost btn-sm" type="button" data-act="refresh" title="刷新健康状态、存储、视频与任务">刷新</button>
@@ -53,6 +54,10 @@
             <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></span>
             <span class="grow"><strong>导入本地视频并检测</strong><span class="d">上传文件或受控路径导入 + 分析参数设置</span><code class="api">POST /api/videos/upload</code> <code class="api">POST /api/videos/import-local</code></span>
           </button>
+          <button class="quick-item" type="button" data-go="dahua">
+            <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-13"/><path d="M9 10.5h6m-6 3h4"/></svg></span>
+            <span class="grow"><strong>大华 NVR 局域网直连</strong><span class="d">NetSDK 直连查询录像、快速下载 DAV 并无损转封装 MP4 进入人形检测</span><code class="api ok">GET /api/dahua/channels</code> <code class="api ok">POST /api/dahua/download</code></span>
+          </button>
           <button class="quick-item" type="button" data-go="gb">
             <span class="qi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2.2"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4m8.4 0a6 6 0 0 1 0 8.4"/></svg></span>
             <span class="grow"><strong>国标单路取流 / 录制</strong><span class="d">INVITE → 定时录制 → BYE → 片段下载导入</span><code class="api">POST /api/gb28181/channels/{id}/capture</code></span>
@@ -71,9 +76,9 @@
         <div class="card-head"><h3>本地视频存储与全局策略</h3><span class="row"><code class="api">GET /api/storage</code><button class="btn btn-sm btn-ghost" type="button" data-act="storage-refresh">刷新存储</button></span></div>
         <div id="overviewStorage"></div>
         <div class="policy-list">
-          <div class="policy-item"><span class="pdot">1</span><div><strong>局域网 NVR 优先大华 NetSDK 直连，其余走 VPS 国标平台，不调用乐橙云</strong>局域网录像机通过官方 dhnetsdk.dll 直接查询/快速下载回放（绕过 VPS/SSH 与实时回放）；其他取流/录制/回放仍走自建 VPS 国标平台（MiBeeNvr），不产生乐橙云流量。</div></div>
+          <div class="policy-item"><span class="pdot">1</span><div><strong id="policy1Title">本地视频分析 + 大华 NetSDK 局域网直连，不调用乐橙云</strong><span id="policy1Desc">局域网录像机通过官方 dhnetsdk.dll 直接查询/快速下载回放（无需 VPS/SSH），下载 DAV 无损转封装 MP4 后进入本地人形检测流水线。</span></div></div>
           <div class="policy-item"><span class="pdot">2</span><div><strong>服务端不存录像 · 本地存储 ≤1GB</strong>仅本机临时保存源视频，data/videos 总量上限 1 GB；分析成功后立即删除源视频（保留检测结果、缩略图、抽帧与标注图）。</div></div>
-          <div class="policy-item"><span class="pdot">3</span><div><strong>用完即删</strong>活动回放播放临时文件用完即删；下载临时文件位于 data/downloads/，完整下载后立即删除（TTL 600 秒兜底）；VPS 本次拉取录像立即删除并复核。</div></div>
+          <div class="policy-item"><span class="pdot">3</span><div><strong id="policy3Title">用完即删</strong><span id="policy3Desc">大华直连下载临时文件位于 data/，转封装与任务结束后自动清理；本地分析成功后立即删除源视频，仅保留检测结果、缩略图、抽帧与标注图。</span></div></div>
         </div>
       </div>
     </div>
@@ -450,19 +455,19 @@
           <select id="taskTypeFilter">
             <option value="">全部类型</option>
             <option value="analysis">analysis · 视频分析</option>
-            <option value="gb28181_capture">gb28181_capture · 国标录制</option>
-            <option value="gb28181_import">gb28181_import · 录像导入</option>
-            <option value="gb28181_history">gb28181_history · NVR 历史拉取</option>
+            <option value="gb28181_capture" data-view="gb">gb28181_capture · 国标录制</option>
+            <option value="gb28181_import" data-view="gb">gb28181_import · 录像导入</option>
+            <option value="gb28181_history" data-view="nvr">gb28181_history · NVR 历史拉取</option>
             <option value="dahua_download">dahua_download · 大华 NetSDK 直连下载</option>
-            <option value="activity_scan">activity_scan · 人形活动扫描</option>
-            <option value="activity_playback">activity_playback · 活动片段播放拉取</option>
-            <option value="nvr_download">nvr_download · NVR 时间段下载</option>
+            <option value="activity_scan" data-view="activity">activity_scan · 人形活动扫描</option>
+            <option value="activity_playback" data-view="activity">activity_playback · 活动片段播放拉取</option>
+            <option value="nvr_download" data-view="nvr">nvr_download · NVR 时间段下载</option>
           </select>
         </label>
       </div>
       <div class="tasks" id="taskHistory"></div>
     </div>
-    <div class="hint">活动扫描可在「活动回放」中取消（<span class="mono">POST /api/activity/scans/{task_id}/cancel</span>，保留已完成分块与已发现片段）；任务中心展示 activity_scan / activity_playback / nvr_download / gb28181_* 等类型及 queued / running / succeeded / failed / cancelled 状态。</div>
+    <div class="hint" id="taskHint">任务中心展示 analysis / dahua_download 等类型及 queued / running / succeeded / failed / cancelled 状态。</div>
   </section>
 </main>
 

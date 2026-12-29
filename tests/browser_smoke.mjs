@@ -314,7 +314,8 @@ async function main() {
           if (!(document.getElementById("actDlCheck")?.innerText || "").includes("不进入视频库")) return null;
           if (results < 1) return null;
           const gbConfigured = !document.getElementById("gbBanner").innerText.includes("未配置");
-          if (gbConfigured && channels < 2) return null;
+          const hidden = Array.isArray(window.__UI_HIDDEN_VIEWS__) ? window.__UI_HIDDEN_VIEWS__ : [];
+          if (!hidden.includes("gb") && gbConfigured && channels < 2) return null;
           return true;
         })()`);
         return raw === true;
@@ -324,7 +325,8 @@ async function main() {
         const normalize = (t) => (t || "").replace(/\\s+/g, " ").trim();
         return {
           title: document.title,
-          tabs: Array.from(document.querySelectorAll("#mainTabs .tab")).map((b) => normalize(b.textContent)),
+          hiddenViews: Array.isArray(window.__UI_HIDDEN_VIEWS__) ? window.__UI_HIDDEN_VIEWS__ : [],
+          tabs: Array.from(document.querySelectorAll("#mainTabs .tab")).filter((b) => !b.classList.contains("hidden")).map((b) => normalize(b.textContent)),
           notices: normalize(document.querySelector(".top-right")?.innerText),
           overviewStorage: normalize(document.getElementById("overviewStorage")?.innerText),
           overviewHealth: normalize(document.getElementById("overviewHealth")?.innerText),
@@ -336,11 +338,23 @@ async function main() {
           dlCheck: normalize(document.getElementById("actDlCheck")?.innerText),
           resultOptions: document.getElementById("resultVideoSelect")?.options.length || 0,
           hasPlayer: Boolean(document.querySelector("video#actPlayer[controls][preload='metadata'][playsinline]")),
-          taskTypes: Array.from(document.getElementById("taskTypeFilter")?.options || []).map((o) => o.value),
+          taskTypes: Array.from(document.getElementById("taskTypeFilter")?.options || []).filter((o) => !o.hidden).map((o) => o.value),
         };
       })()`);
-      assert(initial.tabs.length === 10, `模块标签数量应为 10，实际 ${initial.tabs.length}`);
-      assert(initial.notices.includes("流量走大华局域网 SDK / VPS 国标平台，不走乐橙"), "全局流量提示缺失");
+      const hiddenViews = initial.hiddenViews || [];
+      const legacyVisible = !hiddenViews.includes("gb") && !hiddenViews.includes("nvr") && !hiddenViews.includes("activity");
+      const expectedTabs = legacyVisible ? 10 : 7;
+      const visibleViews = legacyVisible
+        ? ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "config", "tasks"]
+        : ["overview", "import", "library", "results", "dahua", "config", "tasks"];
+      assert(initial.tabs.length === expectedTabs, `可见模块标签数量应为 ${expectedTabs}，实际 ${initial.tabs.length}`);
+      if (!legacyVisible) {
+        assert(!initial.tabs.includes("国标录制") && !initial.tabs.includes("NVR 录像") && !initial.tabs.includes("活动回放"), `隐藏模块仍出现在顶部：${JSON.stringify(initial.tabs)}`);
+        assert(initial.notices.includes("流量只走大华局域网 SDK + 本地分析，不走乐橙"), "收敛后的全局流量提示缺失");
+        assert(!initial.overviewHealth.includes("国标接口"), "隐藏国标后概览仍展示国标接口");
+      } else {
+        assert(initial.tabs.includes("配置") && initial.tabs.includes("大华直连"), `恢复模式标签不完整：${JSON.stringify(initial.tabs)}`);
+      }
       assert(initial.notices.includes("服务端不存录像 · 本地存储 ≤1GB · 用完即删"), "全局存储提示缺失");
       assert(initial.overviewStorage.includes("已用") && initial.overviewStorage.includes("剩余") && initial.overviewStorage.includes("源视频文件"), `概览存储卡不完整：${initial.overviewStorage}`);
       assert(initial.overviewHealth.includes("服务状态") && initial.overviewHealth.includes("数据库"), `概览健康状态不完整：${initial.overviewHealth}`);
@@ -351,14 +365,19 @@ async function main() {
       assert(initial.dlInfo.includes("不进入视频库") && initial.dlInfo.includes("10 分钟") && initial.dlInfo.includes("200 MB"), `下载限制/策略提示缺失：${initial.dlInfo}`);
       assert(initial.dlCheck.includes("不进入视频库") && initial.dlCheck.includes("TTL 600 秒"), `下载校验策略提示缺失：${initial.dlCheck}`);
       assert(initial.hasPlayer, "缺少 <video controls preload=metadata playsinline> 播放器");
-      assert(initial.taskTypes.includes("activity_scan") && initial.taskTypes.includes("nvr_download") && initial.taskTypes.includes("activity_playback") && initial.taskTypes.includes("dahua_download"), "任务类型筛选缺少活动/大华任务类型");
+      assert(initial.taskTypes.includes("dahua_download"), "任务类型筛选缺少大华任务类型");
+      if (legacyVisible) {
+        assert(initial.taskTypes.includes("activity_scan") && initial.taskTypes.includes("nvr_download") && initial.taskTypes.includes("activity_playback"), "任务类型筛选缺少活动/NVR 任务类型");
+      } else {
+        assert(!initial.taskTypes.includes("activity_scan") && !initial.taskTypes.includes("nvr_download") && !initial.taskTypes.includes("activity_playback"), "隐藏模块的任务类型仍出现在筛选框");
+      }
 
       // 宽屏（1920）所有模块标签必须完整可见（含“配置”），不能被顶部导航裁切
       await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
       const wideTabs = await evaluate(`(() => {
         const nav = document.getElementById("mainTabs");
         const nr = nav.getBoundingClientRect();
-        return Array.from(nav.querySelectorAll(".tab")).map((el) => {
+        return Array.from(nav.querySelectorAll(".tab")).filter((el) => !el.classList.contains("hidden")).map((el) => {
           const r = el.getBoundingClientRect();
           return { text: el.textContent.replace(/\\s+/g, " ").trim(), visible: r.left >= nr.left - 1 && r.right <= nr.right + 1 && r.width > 0 };
         });
@@ -367,14 +386,30 @@ async function main() {
       assert(wideTabs.every((t) => t.visible), `宽屏模块标签被裁切：${JSON.stringify(wideTabs)}`);
       await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1400, deviceScaleFactor: 1, mobile: false });
 
-      // 1) 10 模块切换（每模块截图前仅验证 active）
-      for (const view of ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "config", "tasks"]) {
+      // 1) 可见模块切换（每模块截图前仅验证 active）
+      for (const view of visibleViews) {
         await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);
         const active = await waitFor(async () => {
           const raw = await evaluate(`(() => ({ active: document.querySelector(".view.active")?.id, title: document.getElementById("pageTitle")?.textContent }))()`);
           return raw && raw.active === `view-${view}` ? raw : null;
         }, 5000, `切换到 ${view}`);
         assert(active.active === `view-${view}`, `模块 ${view} 未激活`);
+      }
+      if (!legacyVisible) {
+        const guard = await evaluate(`(() => {
+          const tab = document.querySelector('.tab[data-go="nvr"]');
+          tab.click();
+          return {
+            active: document.querySelector(".view.active")?.id,
+            tabHidden: tab.classList.contains("hidden"),
+            sectionHidden: document.getElementById("view-nvr").classList.contains("hidden"),
+            quickHidden: Array.from(document.querySelectorAll('.quick-item')).filter((el) => ["gb", "nvr", "activity"].includes(el.dataset.go)).every((el) => el.classList.contains("hidden")),
+            visibleQuick: Array.from(document.querySelectorAll('.quick-item')).filter((el) => !el.classList.contains("hidden")).map((el) => el.dataset.go),
+          };
+        })()`);
+        assert(guard.active === "view-overview", `隐藏模块入口未被拦截：${JSON.stringify(guard)}`);
+        assert(guard.tabHidden && guard.sectionHidden && guard.quickHidden, `隐藏模块残留可见入口：${JSON.stringify(guard)}`);
+        assert(guard.visibleQuick.includes("import") && guard.visibleQuick.includes("dahua"), `收敛后快捷工作流缺少导入/大华入口：${JSON.stringify(guard)}`);
       }
 
       // 2) 视频库：菜单视口、重命名（校验 + XSS）、抽屉重命名、删除取消/确认
@@ -654,9 +689,11 @@ async function main() {
       await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
       await waitFor(async () => (await evaluate(`document.getElementById("frameDrawer").classList.contains("hidden")`)) === true, 3000, "Esc 关闭帧抽屉");
 
-      // 3.5) NVR 录像：隧道/MiBeeNvr 不可用错误提示、查询列表、拉取任务页面流程
+      // 3.5) NVR 录像：仅恢复显示时验证页面流程
       let nvrFlow = null;
-      if (REAL_NVR) {
+      if (!legacyVisible) {
+        nvrFlow = { mode: "hidden", hiddenViews };
+      } else if (REAL_NVR) {
         await evaluate(`document.querySelector('.tab[data-go="nvr"]').click();`);
         await waitFor(async () => (await evaluate(`document.getElementById("nvrChannel")?.options.length || 0`)) >= 2, 10000, "NVR 真实通道列表");
         const realRecords = await apiJson("/api/gb28181/channels/34020000001310000001/records?start=" +
@@ -796,9 +833,10 @@ async function main() {
       // 4) 任务中心筛选存在且切换不报错
       await evaluate(`document.querySelector('.tab[data-go="tasks"]').click();`);
       await sleep(250);
-      await evaluate(`(() => { const s = document.getElementById("taskTypeFilter"); s.value = "nvr_download"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      const filterValue = legacyVisible ? "nvr_download" : "dahua_download";
+      await evaluate(`(() => { const s = document.getElementById("taskTypeFilter"); s.value = "${filterValue}"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
       await sleep(150);
-      assert((await evaluate(`document.getElementById("taskTypeFilter").value`)) === "nvr_download", "任务类型筛选未生效");
+      assert((await evaluate(`document.getElementById("taskTypeFilter").value`)) === filterValue, "任务类型筛选未生效");
       await evaluate(`(() => { const s = document.getElementById("taskTypeFilter"); s.value = ""; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
 
       // 5) 自动轮询（无整页刷新、无重叠请求）
@@ -810,11 +848,11 @@ async function main() {
       assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
       assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
 
-      // 6) 移动端 390px：10 模块无页面横向溢出；视频卡片菜单完整可见
+      // 6) 移动端 390px：可见模块无页面横向溢出；视频卡片菜单完整可见
       await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
       await sleep(300);
       const mobileOverflows = {};
-      for (const view of ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "config", "tasks"]) {
+      for (const view of visibleViews) {
         await evaluate(`document.querySelector('.tab[data-go="${view}"]').click();`);
         await sleep(220);
         mobileOverflows[view] = await evaluate(`document.documentElement.scrollWidth - window.innerWidth`);

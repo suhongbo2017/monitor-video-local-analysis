@@ -83,10 +83,11 @@ FastAPI (app/main.py)
 | `app/redact.py` | URL / Bearer / Authorization 头 / 密钥替换与 stderr 尾部提取 |
 | `app/security.py` | 上传文件名净化、扩展名白名单、本地导入根目录约束、`/media` 路径解析与目录穿越/符号链接越界防护 |
 | `app/timeutil.py` | `utc_now()` 统一 UTC ISO 时间 |
-| `app/static/` | 方案 B「现代视频运营中台」单页（无构建链、无外部 CDN）：顶部 10 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / 大华直连 / NVR 录像 / 活动回放 / 配置 / 任务）、全局状态条、视频卡片网格 + 详情抽屉（搜索/筛选/排序/重命名/删除真实接口）、检测结果筛选/分页/帧详情抽屉、大华直连状态/录像机选择/通道/录像查询与快速下载、活动回放扫描（数据源 auto/mibeenvr/dahua + 大华录像机选择）/24h 时间线+按天列表/真实 `<video>` 播放与下载兜底/任意时间段下载确认、配置页（大华 NVR 新增/编辑/移除、密码不回显、保存写入 `.env` 并热加载）、任务中心自动轮询；`__ASSET_VERSION__` 缓存破坏 |
+| `app/static/` | 方案 B「现代视频运营中台」单页（无构建链、无外部 CDN）：默认顶部 7 模块（概览 / 导入检测 / 视频库 / 检测结果 / 大华直连 / 配置 / 任务；`UI_HIDDEN_VIEWS` 可恢复国标录制/NVR 录像/活动回放）、全局状态条、视频卡片网格 + 详情抽屉（搜索/筛选/排序/重命名/删除真实接口）、检测结果筛选/分页/帧详情抽屉、大华直连状态/录像机选择/通道/录像查询与快速下载、配置页（大华 NVR 新增/编辑/移除、密码不回显、保存写入 `.env` 并热加载）、任务中心自动轮询；`__ASSET_VERSION__` 缓存破坏 |
 | `scripts/download_model.py` | 独立下载/校验 YOLO11n ONNX 模型 |
-| `scripts/install_dahua_sdk.py` | 解压官方 Win64 NetSDK 包（仅 `libs/` 与 `Demos/PlayBackAndDownloadDemo/`）到 `.cache/dahua_sdk/sdk/`，校验 DLL；支持 `--zip`/`--url`/`--force` |
-| `tests/` | pytest：配置、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、大华 NetSDK ctypes 封装（struct 大小/时间/通道映射/fake DLL 查询下载/真实 DLL 加载与登录失败/错误脱敏）、大华直连接口/多 NVR/活动扫描直连、配置页写 `.env` 与热加载、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke（10 模块） |
+| `scripts/install_dahua_sdk.py` | 解压官方 Win64 NetSDK 包（仅 `libs/` 与 `Demos/PlayBackAndDownloadDemo/`）到 `.cache/dahua_sdk/sdk/`，校验 DLL；支持 `--zip`（zip/7z）/`--url`/`--force` |
+| `install.cmd` / `scripts/install.ps1` / `scripts/check_env.py` | 一键安装：venv、依赖、`.env` 初始化、YOLO 模型、自动发现/安装大华 SDK、启动服务和打开浏览器；`-Check` 诊断环境；不覆盖已有 `.env`、不写入凭据 |
+| `tests/` | pytest：配置与模块可见性（默认隐藏 gb/nvr/activity、恢复/校验、`auto` 隧道）、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、大华 NetSDK ctypes 封装（struct 大小/时间/通道映射/fake DLL 查询下载/真实 DLL 加载与登录失败/错误脱敏）、大华直连接口/多 NVR/活动扫描直连、配置页写 `.env` 与热加载、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke（默认 7 模块，可恢复 10 模块） |
 
 ## 3. 数据表（SQLite `data/app.db`）
 

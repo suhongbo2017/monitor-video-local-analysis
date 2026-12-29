@@ -1,9 +1,11 @@
-# 监控视频分析（本地视频 + GB28181 国标 + 大华 NetSDK 局域网直连）v2.1
+# 监控视频分析（本地视频 + 大华 NetSDK 局域网直连）v2.1
 
-本地化的视频人形检测应用：支持**本地视频上传/导入**、**GB28181 国标取流/录制**、**NVR 已保存录像查询/拉取**（对接 VPS 上的 MiBeeNvr API），以及**局域网大华 NetSDK 直连快速读取回放/下载**（`dhnetsdk.dll`，绕过 VPS/SSH 与 GB28181 实时回放）；使用 `ffmpeg + 本地 YOLO11n ONNX 模型（CPU）` 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
+本地化的视频人形检测应用：支持**本地视频上传/导入**与**大华 NetSDK 局域网直连快速读取回放/下载**（`dhnetsdk.dll`，绕过 VPS/SSH 与 GB28181 实时回放）；使用 `ffmpeg + 本地 YOLO11n ONNX 模型（CPU）` 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
 
-- 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：顶部 10 模块标签（概览 / 导入检测 / 视频库 / 检测结果 / 国标录制 / **大华直连** / NVR 录像 / 活动回放 / **配置** / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义；「配置」页管理大华 NVR 并自动写入 `.env`。
-- **大华 NetSDK 局域网直连（v2.1，快速回放/下载）**：录像机在局域网且提供大华 NetSDK（默认 37777）时，配置 `DAHUA_NVR_HOST/PORT/USERNAME/PASSWORD` 与官方 `dhnetsdk.dll` 后，经 **`CLIENT_QueryRecordFile`** 查询录像文件、**`CLIENT_DownloadByTimeEx`** 按时间直连下载 `.dav`（不经过 VPS/SSH、不触发设备实时 GB28181 回放），再由 ffmpeg `dhav` 解复用器**无损转封装 MP4**（`-c:v copy`，不转码）进入既有 YOLO 人形检测流水线；活动扫描在配置了通道映射时也优先走该直连通道（可显式 `source=mibeenvr` 回退）。官方示例见安装包 `Demos/PlayBackAndDownloadDemo`，本机安装脚本 `scripts/install_dahua_sdk.py`。
+- **一键安装**：双击 `install.cmd` 自动创建虚拟环境、安装依赖、初始化 `.env`、下载模型、可选安装大华 SDK、启动 8000 服务并打开浏览器；完成后在「配置」页填写大华 NVR 即可使用。
+- 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：默认顶部 7 模块（概览 / 导入检测 / 视频库 / 检测结果 / 大华直连 / 配置 / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义；「配置」页管理大华 NVR 并自动写入 `.env`。
+- **默认收敛**：国标录制、NVR 录像、活动回放默认隐藏（`UI_HIDDEN_VIEWS=gb,nvr,activity`），启动不依赖 VPS/SSH；后端接口与数据保留，清空该配置即可恢复全部 10 个模块（详见第 3 节）。
+- **大华 NetSDK 局域网直连**：录像机在局域网且提供大华 NetSDK（默认 37777）时，配置大华 NVR（页面「配置」或 `.env` 的 `DAHUA_NVR_*`）并安装官方 `dhnetsdk.dll` 后，经 **`CLIENT_QueryRecordFile`** 查询录像文件、**`CLIENT_DownloadByTimeEx`** 按时间直连下载 `.dav`（不经过 VPS/SSH、不触发设备实时 GB28181 回放），再由 ffmpeg `dhav` 解复用器**无损转封装 MP4**（`-c:v copy`，不转码）进入既有 YOLO 人形检测流水线；支持多台 NVR 独立通道映射。官方示例见安装包 `Demos/PlayBackAndDownloadDemo`，安装脚本 `scripts/install_dahua_sdk.py`。
 - **视频重命名 / 删除**（item 59）：`PATCH /api/videos/{id}` 仅修改展示名称 `original_name`；`DELETE /api/videos/{id}` 删除视频归属源文件（若仍在）、缩略图、抽帧/标注图、检测结果与任务记录并同步存储统计；分析中/进行中任务或 Windows 文件被占用返回 409（占用时整体回滚、不产生半删除状态；短暂占用自动退避重试）；前端对 200/204/400/404/409/500 与网络不可达均给出中文可读提示，并在删除/重命名后刷新列表与 `/api/storage` 统计。
 - GB28181 默认**只单路 INVITE**，录完立即 **BYE**，不自动 INVITE、不自动拉流；录制开关只在本次录制期间临时开启，结束后（含异常路径）恢复原值并校验。
 - **VPS 不保存录像**：每次从 MiBeeNvr 下载并登记录像到本地后，立即调用 MiBeeNvr 删除录像 API（`DELETE /api/recordings/{id}`）并复核录像记录 404；再通过 SSH 复核 VPS 上录像文件确实不存在（必要/API 不可用时用 SSH `rm -f` 兜底删除并再次复核）。删除失败明确写入任务 `errors` 与日志，不静默成功。
@@ -31,7 +33,44 @@
 
 ---
 
-## 2. 安装与启动（PowerShell，Windows）
+## 2. 安装与启动（Windows）
+
+### 一键安装（推荐）
+
+双击项目根目录的 **`install.cmd`**（或在终端执行 `.\install.cmd`）。它会自动完成：
+
+1. 创建/复用 `.venv`（优先 `py -3.11`，支持 Python 3.10–3.12 x64）
+2. 安装 `requirements.txt` 依赖（`-Dev` 安装测试依赖，`-PipIndex` 可指定镜像）
+3. `.env` 不存在时从 `.env.example` 创建（不覆盖已有配置、不写入凭据）
+4. 检查并下载 YOLO11n 模型
+5. 自动发现 `Downloads` 中的官方大华 SDK 包（或 `-SdkZip` 指定）并安装到 `.cache/dahua_sdk/sdk`；未找到时给提示并继续
+6. 启动 8000 常驻服务并自动打开 <http://127.0.0.1:8000/>
+
+完成后只需在页面「**配置**」页新增/编辑大华 NVR 并保存（自动写入 `.env` 并热加载），然后在「**大华直连**」查询/下载录像。
+
+常用参数：
+
+```powershell
+.\install.cmd -Check                 # 只做环境诊断（Python/依赖/ffmpeg/模型/SDK/配置）
+.\install.cmd -SdkZip D:\downloads\General_NetSDK_*_Win64_*.zip
+.\install.cmd -PipIndex https://pypi.tuna.tsinghua.edu.cn/simple
+.\install.cmd -Dev -Autostart        # 测试依赖 + 登录自启动
+.\install.cmd -SkipModel -SkipSdk -NoBrowser   # 跳过模型/SDK/浏览器
+```
+
+之后单独启动/停止服务仍可用 `.\start.cmd`、`.\start.cmd -Status`、`.\start.cmd -Stop`。
+
+### 恢复隐藏的旧模块（可选）
+
+默认隐藏「国标录制 / NVR 录像 / 活动回放」，因此默认安装与启动**不需要 VPS、SSH 或 MiBeeNvr 凭据**。如以后需要恢复：
+
+1. 在 `.env` 中设置 `UI_HIDDEN_VIEWS=`（留空，表示全部显示）。
+2. 如需要国标功能，再配置 `MIBEENVR_*` 凭据；`MIBEENVR_TUNNEL_ENABLED=auto` 会在旧模块可见时自动启动 SSH 隧道。
+3. 执行 `.\start.cmd -Stop` 后重新 `.\start.cmd`（或 `.\install.cmd`），页面恢复全部 10 个模块。
+
+后端接口与历史数据始终保留，清空 `UI_HIDDEN_VIEWS` 只是恢复前端入口。
+
+### 手动安装（高级/排错）
 
 在项目根目录执行：
 
@@ -80,7 +119,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCount
 - Swagger 接口文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/api/health>
 
-### 常驻运行（推荐；避免服务随终端/Orca 会话退出）
+### 常驻运行（避免服务随终端/Orca 会话退出）
 
 直接在前台运行 `python -m app` 会在终端/终端所属会话结束时被一起回收，导致浏览器出现 `Failed to fetch`（8000 无监听）。推荐使用仓库根目录的 `start.cmd`（调用 `scripts/start.ps1` + `scripts/server_daemon.py`）：
 
@@ -152,7 +191,10 @@ project-root/
 │   ├── redact.py        # URL / Bearer / Authorization / 密钥脱敏
 │   ├── schemas.py       # 请求体模型
 │   └── static/          # index.html / app.css / app.js（无 CDN）
+├── install.cmd          # 一键安装入口：venv/依赖/.env/模型/SDK/启动/打开浏览器（调用 scripts/install.ps1）
 ├── start.cmd            # 常驻启动/查看/停止/登录自启动入口（调用 scripts/start.ps1）
+├── scripts/install.ps1  # 一键安装脚本（幂等；支持 -Check/-Dev/-Force/-SdkZip/-PipIndex/-Autostart/-NoStart/-NoBrowser）
+├── scripts/check_env.py # 安装环境诊断（Python/依赖/ffmpeg/模型/SDK/配置）
 ├── scripts/start.ps1    # 端口/健康检查 + WMI 脱离会话启动守护 + 状态/停止/自启动
 ├── scripts/server_daemon.py # 常驻守护进程（单实例、日志、异常重启、停止标记）
 ├── scripts/download_model.py
@@ -185,6 +227,7 @@ project-root/
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | 服务监听地址与端口（仅本机使用，默认不对外暴露） |
+| `UI_HIDDEN_VIEWS` | `gb,nvr,activity` | 隐藏的前端模块（逗号分隔）；默认隐藏国标录制、NVR 录像、活动回放。留空 `UI_HIDDEN_VIEWS=` 恢复全部 10 个模块，修改后重启服务 |
 | `DATA_DIR` | `data` | 数据根目录（相对项目根或绝对路径） |
 | `IMPORT_ALLOWED_ROOTS` | `data/imports` | 允许本地路径导入的根目录，多个用系统路径分隔符（Windows `;`）。**不要把整个磁盘配进来** |
 | `FRAME_FPS` | `1.0` | 默认抽帧帧率（0.05–10 fps） |
@@ -229,7 +272,7 @@ project-root/
 | `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC` | `1800` | 动态/固定超时的合理上限（秒，1–3600），避免异常会话无限等待 |
 | `MIBEENVR_HISTORY_MAX_FETCH_SEC` | `120` | NVR 已保存录像单次拉取最大时长（1–3600 秒）；超出时从所选开始时间截断，避免 VPS 长流 |
 | `ACTIVITY_CHUNK_SEC` | `300` | 活动扫描分块时长（秒，2–600）；每块串行经 MiBeeNvr 单路回放拉取；默认 300 秒（可配置），仍受单次扫描≤24 小时约束 |
-| `MIBEENVR_TUNNEL_ENABLED` | `true` | 应用启动时自动确保 SSH 隧道；设为 `false` 关闭自动隧道，改用手工 ssh |
+| `MIBEENVR_TUNNEL_ENABLED` | `auto` | `auto`（默认）仅在 `gb/nvr/activity` 任一模块可见时自动启动 SSH 隧道；`true/false` 强制开启/关闭 |
 | `MIBEENVR_TUNNEL_HOST` | `47.116.199.150` | 隧道目标 VPS 主机（只接受主机名/IP） |
 | `MIBEENVR_TUNNEL_USER` | `root` | SSH 用户名；沿用本机现有 SSH 密钥/配置，不保存密码 |
 | `MIBEENVR_TUNNEL_LOCAL_PORT` | `19090` | 本机监听端口（固定绑定 `127.0.0.1`，不暴露非回环地址） |
@@ -833,11 +876,16 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
   - 真实官方 `dhnetsdk.dll` 可正常加载（`DahuaSdkLibrary` 初始化成功）；对 `127.0.0.1:1` 登录快速失败并返回可读中文错误码（无崩溃、无密码泄露）。
   - 官方示例包附带的真实 DAV 样本 `sample.dav`（69,079 字节，4 秒 640×480 H.264/A-law）：`ffmpeg -i` 识别为 `dhav` 解复用；`remux_dav_to_mp4` 无损转封装 MP4 耗时 **0.091 秒**（输出 31,224 字节、4.0 秒、640×480、无音频）；再经真实 YOLO11n 模型（CPU）分析：**4 帧、4 帧全部处理成功、平均推理 39.54 ms/帧、总耗时 344.1 ms、检出 0 人形**（该样本画面无人物，非检测失败）。用同一 DAV 样本模拟直连任务可走通 `dahua_download → remux → 登记 source=dahua_netsdk → 结果查询`。
   - 官方 SDK 局域网设备广播搜索在本机 LAN 未发现大华 NVR（`CLIENT_StartSearchDevices` 0 设备）；后续在用户配置真实局域网 NVR 后实测：登录成功读取 64 个通道及 NVR 中定义的通道名称（如 `成品仓2`、`3F仓库` 等，`ChannelTitle` 返回 514ms），`GET /api/dahua/records` 对映射通道查到 3 段录像；**真实 `CLIENT_DownloadByTimeEx` 下载速度尚未实测**（见第 7 节）；不要把测试替身或本地复制样本的耗时当作真实 LAN 速度。
-- **自动化测试**：`pytest -q` → **122 passed, 3 skipped**（约 72 秒；2 个 skipped 为 Windows 当前权限无法创建符号链接，1 个为需设置环境变量的真实浏览器活动回归包装；`tests/test_frontend_browser.py` 的 headless Chrome smoke 在重启后的 8000 新代码上通过，10 模块、0 console/page/资源错误）。新增 `tests/test_dahua_netsdk.py`（9 项，含通道名 JSON 解析与 `CLIENT_QueryChannelName` 回退）、`tests/test_dahua_api.py`（5 项）、`tests/test_dahua_activity.py`（2 项）、`tests/test_dahua_multi_nvr.py`（4 项）、`tests/test_dahua_config_api.py`（3 项，共 23 项），覆盖官方结构体/时间换算/通道映射/通道名称/错误码/真实 DLL 加载/fake SDK 查询与下载回调/停止清理/大小上限/接口 503-502-400/直连下载与分析/活动扫描 auto 直连与缓存复用/未配置与无映射/多台 NVR 配置与独立路由/按 NVR 通道映射/任务 `nvr_id` 记录/配置页 `.env` 写入与热加载/密码保留与脱敏/非法配置 400。
+- **自动化测试**：`pytest -q` → **124 passed, 3 skipped**（约 80 秒；2 个 skipped 为 Windows 当前权限无法创建符号链接，1 个为需设置环境变量的真实浏览器活动回归包装；`tests/test_frontend_browser.py` 的 headless Chrome smoke 在重启后的 8000 新代码上通过，默认 7 模块（含隐藏模块入口拦截断言）、0 console/page/资源错误）。新增 `tests/test_dahua_netsdk.py`（9 项，含通道名 JSON 解析与 `CLIENT_QueryChannelName` 回退）、`tests/test_dahua_api.py`（5 项）、`tests/test_dahua_activity.py`（2 项）、`tests/test_dahua_multi_nvr.py`（4 项）、`tests/test_dahua_config_api.py`（3 项）、`tests/test_ui_convergence.py`（2 项，共 25 项），覆盖官方结构体/时间换算/通道映射/通道名称/错误码/真实 DLL 加载/fake SDK 查询与下载回调/停止清理/大小上限/接口 503-502-400/直连下载与分析/活动扫描 auto 直连与缓存复用/未配置与无映射/多台 NVR 配置与独立路由/按 NVR 通道映射/任务 `nvr_id` 记录/配置页 `.env` 写入与热加载/密码保留与脱敏/非法配置 400。
 - **Web/API**：`/api/health`、`/api/config`、`/api/dahua/status` 均返回大华直连状态（含 `nvrs[]` 聚合列表）且不含凭据；未配置时「大华直连」页面显示红色“未配置大华 NVR 直连”。用户配置真实 NVR 后 `dahua.configured=true / ready=true`；`/api/dahua/channels` 返回 64 个通道且通道 `name` 为 NVR 定义名称（映射通道同时带 `channel_id`）；多台配置时页面「NVR 录像机」下拉框切换，通道/查询/下载请求自动携带 `nvr_id`；浏览器 smoke（10 模块、0 console/page/资源错误）通过。顶部导航改为双层排版（品牌/状态 + 全宽模块栏），1920 宽屏下含「配置」在内的 10 个模块标签全部可见；「配置」页单卡多列排版，密码框样式/只读态/通道映射宽列已统一。
 - **配置页面验证**：隔离 8012 服务（临时 env_file、无真实凭据）实测真实浏览器打开「配置」标签、新增录像机并点击「保存并应用」：页面写入临时 `.env` 的 `DAHUA_NVR_TESTNVR_*` 8 个键、接口返回 `saved=true` 并热加载（无需重启），密码输入框/页面 DOM 不回显密码；`tests/test_dahua_config_api.py` 另外验证保留 `.env` 注释/无关项、旧单台与索引键写入/删除、密码含 `# " ${HOME}` 引号转义并留空保持、热加载新 NVR 可立即读取通道列表、非法配置 400 不改 `.env`、重复解析 `.env` 结果一致。
 - **多台 NVR 验证**：用隔离 8011 服务（真实 `.env` 的 NVR 复制一份为第二台测试项 `id=second`、名称“二号测试录像机”、独立临时 data，不改 `.env`）实测浏览器：「大华直连」NVR 下拉显示 2 台，切换 `second` 后通过 `?nvr_id=second` 重新登录并读取 64 个通道（684.7ms，`成品仓2` 等名称正确）；「活动回放」的「大华录像机」下拉显示 2 项；真实 8000 服务保持单台 `default` 兼容（`nvrs` 1 项、64 通道名称正常）。**未在两台不同物理 NVR 上同时联调**；可在页面「配置」新增第二台（保存自动写 `.env` 并热加载），或按 5.4.1 在 `.env` 添加 `DAHUA_NVR_<ID>_*` 后重启。
 - **活动扫描流程改动**：`POST /api/activity/scans` 支持 `source=auto|mibeenvr|dahua`、`nvr_id` 与 `dahua_channel`；`auto` 在所选 `nvr_id` 的大华凭据+SDK 就绪且其独立通道映射可解析时优先直连，否则保持原 MiBeeNvr 流程。直连模式按块 `query → download → remux → 1fps 检测`，不经过 VPS 生成/删除录像与 SSH 复核；页面提供「大华录像机（直连用）」下拉选择。
+
+### 6.11 页面收敛与一键安装（2026-12-29）
+
+- **收敛验证**：默认 `UI_HIDDEN_VIEWS=gb,nvr,activity`；真实 8000 服务 `/api/config.ui.hidden_views=["gb","nvr","activity"]`、首页注入一致、默认 7 个可见模块；浏览器 smoke 通过（7 标签、隐藏模块入口点击回退概览、任务类型筛选隐藏旧类型、概览无国标健康行、顶部流量提示收敛），`tests/test_ui_convergence.py` 覆盖默认隐藏/恢复/非法值/`auto` 隧道判断/HTML 注入。隔离服务验证 `UI_HIDDEN_VIEWS=` 空值时恢复 10 模块注入与 SSH 隧道启用（未运行真实 NVR 流程）。
+- **安装验证**：`install.cmd -Check`（真实浏览器/依赖/模型/SDK 诊断）通过；`install.cmd -SkipModel -SkipSdk -NoBrowser` 实测复用 `.venv`、安装依赖、保留 `.env`、调用 `start.ps1` 并复用运行中的 8000 服务成功；默认双击流程会继续启动服务并 `Start-Process http://127.0.0.1:8000/`。SDK 安装脚本新增 `.7z` 支持（7z/7zz/Windows tar 自动回退）。未在干净机器上验证从零创建 `.venv` 的完整网络安装（当前机器复用现有 `.venv`）。
 
 ## 7. 已知限制与风险
 

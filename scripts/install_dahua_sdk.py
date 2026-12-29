@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -115,6 +117,76 @@ def _extract_members(zf: zipfile.ZipFile, dest: Path, *, force: bool) -> list[st
     return extracted
 
 
+def _copy_sdk_tree(root: Path, dest: Path, *, force: bool) -> list[str]:
+    """从已解压目录复制 libs 与官方 Demo（路径安全、大小上限）。"""
+    root = root.resolve()
+    total = 0
+    extracted: list[str] = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            parts = path.resolve().relative_to(root).parts
+        except ValueError:
+            continue
+        if "libs" in parts:
+            idx = parts.index("libs")
+            rel = Path(*parts[idx:])
+        elif "Demos" in parts and "PlayBackAndDownloadDemo" in parts:
+            idx = parts.index("Demos")
+            rel = Path(*parts[idx:])
+        else:
+            continue
+        target = (dest / rel).resolve()
+        try:
+            target.relative_to(dest.resolve())
+        except ValueError:
+            continue
+        if target.exists() and not force:
+            continue
+        size = path.stat().st_size
+        total += size
+        if total > MAX_TOTAL_BYTES:
+            raise SystemExit("SDK 解压体积超过 1 GB 上限，已中止")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        extracted.append(str(rel).replace("\\", "/"))
+    return extracted
+
+
+def _extract_7z(archive: Path, dest: Path, *, force: bool) -> list[str]:
+    """尝试使用 7z/7zz 或 bsdtar（Windows tar）解压 .7z 官方包。"""
+    with tempfile.TemporaryDirectory(prefix="dahua_sdk_7z_") as tmp_name:
+        tmp = Path(tmp_name)
+        commands = (
+            ["7z", "x", "-y", f"-o{tmp}", str(archive)],
+            ["7zz", "x", "-y", f"-o{tmp}", str(archive)],
+            ["tar", "-xf", str(archive), "-C", str(tmp)],
+        )
+        last_error = ""
+        for command in commands:
+            if shutil.which(command[0]) is None:
+                continue
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+            except Exception as exc:
+                last_error = f"{command[0]}: {type(exc).__name__}"
+                continue
+            if result.returncode == 0:
+                return _copy_sdk_tree(tmp, dest, force=force)
+            last_error = f"{command[0]}: {result.stderr.strip()[:200]}"
+        raise SystemExit(
+            "无法解压 .7z 官方 SDK 包（需要 7-Zip 或支持 7z 的 tar）："
+            + (last_error or "未找到可用解压工具")
+            + "。也可先用 7-Zip 解压后重新打包为 zip 再安装。"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="安装大华官方 NetSDK（Windows x64）")
     parser.add_argument("--zip", default=os.environ.get("DAHUA_SDK_ZIP", ""), help="官方 SDK zip 文件路径")
@@ -148,17 +220,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"SDK 压缩包不存在：{zip_path}", file=sys.stderr)
             return 2
         print(f"SDK 包：{zip_path}（{zip_path.stat().st_size} 字节，SHA-256 {_sha256(zip_path)}）")
-        try:
-            zf = zipfile.ZipFile(zip_path)
-        except zipfile.BadZipFile:
-            print(
-                "该文件不是 zip。官方包可能是 .7z：请先用 7-Zip/WinRAR 解压，"
-                "把 libs/ 目录放到目标位置，或重新打包为 zip 后用 --zip 安装。",
-                file=sys.stderr,
-            )
-            return 2
-        with zf:
-            extracted = _extract_members(zf, dest, force=args.force)
+        if zip_path.suffix.lower() == ".7z":
+            extracted = _extract_7z(zip_path, dest, force=args.force)
+        else:
+            try:
+                zf = zipfile.ZipFile(zip_path)
+            except zipfile.BadZipFile:
+                print(
+                    "该文件不是 zip。官方包可能是 .7z：请用 7-Zip/WinRAR 解压后重新打包为 zip，"
+                    "或安装 7-Zip 后直接传 --zip xxx.7z。",
+                    file=sys.stderr,
+                )
+                return 2
+            with zf:
+                extracted = _extract_members(zf, dest, force=args.force)
         libs_dir = dest / "libs"
         missing = [name for name in REQUIRED_FILES if not (libs_dir / name).is_file()]
         if missing:

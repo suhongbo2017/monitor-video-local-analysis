@@ -19,6 +19,20 @@ DEFAULT_MODEL_SHA256 = (
 )
 ALLOWED_MODEL_INPUT_SIZES = frozenset({320, 416, 512, 640})
 _SAFE_SSH_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+UI_VIEW_KEYS = (
+    "overview",
+    "import",
+    "library",
+    "results",
+    "gb",
+    "dahua",
+    "nvr",
+    "activity",
+    "config",
+    "tasks",
+)
+DEFAULT_UI_HIDDEN_VIEWS = ("gb", "nvr", "activity")
+_GB_DEPENDENT_VIEWS = ("gb", "nvr", "activity")
 
 
 class ConfigError(ValueError):
@@ -43,6 +57,46 @@ def _env_float(env: Mapping[str, str], key: str, default: float) -> float:
         return float(str(raw).strip())
     except ValueError as exc:
         raise ConfigError(f"环境变量 {key} 必须是数字，当前值无法解析") from exc
+
+
+def parse_ui_hidden_views(raw: Any) -> tuple[str, ...]:
+    """解析 UI_HIDDEN_VIEWS（逗号/空白分隔；None 使用默认隐藏三项；空字符串表示全部显示）。"""
+    if raw is None:
+        return DEFAULT_UI_HIDDEN_VIEWS
+    text = str(raw).strip()
+    if not text:
+        return ()
+    tokens = [token.strip().lower() for token in re.split(r"[,;\s]+", text) if token.strip()]
+    invalid = [
+        token
+        for token in tokens
+        if token not in UI_VIEW_KEYS or token == "overview"
+    ]
+    if invalid:
+        raise ConfigError(
+            "环境变量 UI_HIDDEN_VIEWS 包含不支持的模块："
+            + ", ".join(invalid)
+            + f"（可选：{', '.join(key for key in UI_VIEW_KEYS if key != 'overview')}；概览不可隐藏）"
+        )
+    return tuple(dict.fromkeys(tokens))
+
+
+def _env_tunnel_enabled(
+    env: Mapping[str, str], hidden_views: tuple[str, ...]
+) -> bool:
+    raw = env.get("MIBEENVR_TUNNEL_ENABLED")
+    if raw is None:
+        return any(view not in hidden_views for view in _GB_DEPENDENT_VIEWS)
+    text = str(raw).strip().lower()
+    if text in {"", "auto"}:
+        return any(view not in hidden_views for view in _GB_DEPENDENT_VIEWS)
+    if text in {"1", "true", "yes", "on", "y"}:
+        return True
+    if text in {"0", "false", "no", "off", "n"}:
+        return False
+    raise ConfigError(
+        "环境变量 MIBEENVR_TUNNEL_ENABLED 必须是 true / false / auto"
+    )
 
 
 def _env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
@@ -185,8 +239,10 @@ class Settings:
     # 临时播放/下载文件过期清理线程的运行间隔（秒）
     cleanup_interval_sec: int = 30
 
-    # MiBeeNvr SSH 隧道：默认自动建立/复用 127.0.0.1:<port> -> VPS 127.0.0.1:<port>
-    mibeenvr_tunnel_enabled: bool = True
+    # MiBeeNvr SSH 隧道：默认按 UI 可见性自动决定（auto）；可显式 true/false
+    mibeenvr_tunnel_enabled: bool = False
+    # 隐藏的前端模块（默认隐藏国标录制 / NVR 录像 / 活动回放；清空可全部恢复）
+    ui_hidden_views: tuple[str, ...] = DEFAULT_UI_HIDDEN_VIEWS
     mibeenvr_tunnel_host: str = "47.116.199.150"
     mibeenvr_tunnel_user: str = "root"
     mibeenvr_tunnel_local_port: int = 19090
@@ -564,6 +620,7 @@ class Settings:
         legacy_username = text_allow_empty("DAHUA_NVR_USERNAME")
         legacy_password = text_allow_empty("DAHUA_NVR_PASSWORD")
         legacy_name = text("DAHUA_NVR_NAME", "大华 NVR")
+        ui_hidden_views = parse_ui_hidden_views(merged.get("UI_HIDDEN_VIEWS"))
         dahua_nvrs: list[DahuaNvrConfig] = []
         if any((legacy_host, legacy_username, legacy_password, legacy_channel_map)):
             dahua_nvrs.append(
@@ -710,9 +767,8 @@ class Settings:
             download_max_mb=_env_int(merged, "DOWNLOAD_MAX_MB", 200),
             download_ttl_sec=_env_int(merged, "DOWNLOAD_TTL_SEC", 600),
             cleanup_interval_sec=_env_int(merged, "CLEANUP_INTERVAL_SEC", 30),
-            mibeenvr_tunnel_enabled=_env_bool(
-                merged, "MIBEENVR_TUNNEL_ENABLED", True
-            ),
+            mibeenvr_tunnel_enabled=_env_tunnel_enabled(merged, ui_hidden_views),
+            ui_hidden_views=ui_hidden_views,
             mibeenvr_tunnel_host=text(
                 "MIBEENVR_TUNNEL_HOST", "47.116.199.150"
             ),
