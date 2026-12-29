@@ -64,6 +64,50 @@ def _resolve_path(root: Path, value: str | Path) -> Path:
     return path.resolve()
 
 
+DEFAULT_DAHUA_NVR_ID = "default"
+_DAHUA_NVR_INDEXED_RE = re.compile(
+    r"^DAHUA_NVR_([A-Z0-9]+)_(HOST|PORT|USERNAME|PASSWORD|NAME|CHANNEL_MAP|TZ_OFFSET|STREAM_TYPE)$"
+)
+_DAHUA_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_DAHUA_TZ_RE = re.compile(r"^([+-])(\d{2}):(\d{2})$")
+
+
+@dataclass(frozen=True)
+class DahuaNvrConfig:
+    id: str
+    name: str
+    host: str = ""
+    port: int = 37777
+    username: str = field(default="", repr=False)
+    password: str = field(default="", repr=False)
+    channel_map: str = ""
+    tz_offset: str = "+08:00"
+    stream_type: str = "main"
+    env_id: str = ""
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.host and self.username and self.password)
+
+    @property
+    def env_prefix(self) -> str:
+        return f"DAHUA_NVR_{self.env_id}_" if self.env_id else "DAHUA_NVR_"
+
+    def missing_environment(self) -> list[str]:
+        missing: list[str] = []
+        if not self.host:
+            missing.append(f"{self.env_prefix}HOST")
+        if not self.username:
+            missing.append(f"{self.env_prefix}USERNAME")
+        if not self.password:
+            missing.append(f"{self.env_prefix}PASSWORD")
+        return missing
+
+    @property
+    def channel_map_env(self) -> str:
+        return f"{self.env_prefix}CHANNEL_MAP"
+
+
 @dataclass(frozen=True)
 class Settings:
     project_root: Path
@@ -122,6 +166,9 @@ class Settings:
     dahua_nvr_tz_offset: str = "+08:00"
     dahua_nvr_stream_type: str = "main"
     dahua_nvr_channel_map: str = ""
+    # 多台 NVR：DAHUA_NVR_<ID>_HOST/PORT/USERNAME/PASSWORD/NAME/CHANNEL_MAP/TZ_OFFSET/STREAM_TYPE；
+    # 未配置索引项时由旧 DAHUA_NVR_* 合成 id=default 的兼容配置。
+    dahua_nvrs: tuple[DahuaNvrConfig, ...] = field(default_factory=tuple, repr=False)
 
     # 人形活动索引扫描（固定 1fps 采样；分块时长；单次扫描最大窗口≤24 小时）
     activity_chunk_sec: int = 300
@@ -235,9 +282,7 @@ class Settings:
             raise ConfigError("MIBEENVR_TUNNEL_SSH_BINARY 不能为空")
         host = self.dahua_nvr_host.strip()
         if host and (
-            not re.fullmatch(r"[A-Za-z0-9._:-]+", host)
-            or "://" in host
-            or "@" in host
+            not _DAHUA_HOST_RE.fullmatch(host) or "://" in host or "@" in host
         ):
             raise ConfigError(
                 "DAHUA_NVR_HOST 只能是 IP 或主机名（不能包含协议、用户名、路径或空白）"
@@ -260,6 +305,33 @@ class Settings:
             raise ConfigError("DAHUA_NVR_TZ_OFFSET 超出有效范围（-14:00 ~ +14:00）")
         if self.dahua_nvr_stream_type not in {"main", "sub"}:
             raise ConfigError("DAHUA_NVR_STREAM_TYPE 仅支持 main 或 sub")
+        seen_nvr_ids: set[str] = set()
+        for nvr in self.dahua_nvrs:
+            if not re.fullmatch(r"[a-z0-9]+", nvr.id):
+                raise ConfigError("大华 NVR ID 只能包含字母和数字")
+            if nvr.id == DEFAULT_DAHUA_NVR_ID and nvr.env_id:
+                raise ConfigError("DAHUA_NVR_<ID> 中的 ID 不能使用保留名 DEFAULT")
+            if nvr.id in seen_nvr_ids:
+                raise ConfigError(f"大华 NVR 配置 ID 重复：{nvr.id}")
+            seen_nvr_ids.add(nvr.id)
+            nvr_host = nvr.host.strip()
+            if nvr_host and (
+                not _DAHUA_HOST_RE.fullmatch(nvr_host)
+                or "://" in nvr_host
+                or "@" in nvr_host
+            ):
+                raise ConfigError(
+                    f"{nvr.env_prefix}HOST 只能是 IP 或主机名（不能包含协议、用户名、路径或空白）"
+                )
+            if not (1 <= nvr.port <= 65535):
+                raise ConfigError(f"{nvr.env_prefix}PORT 必须在 1 到 65535 之间")
+            tz_match = _DAHUA_TZ_RE.fullmatch(nvr.tz_offset)
+            if not tz_match:
+                raise ConfigError(f"{nvr.env_prefix}TZ_OFFSET 格式必须为 +08:00 或 -05:00")
+            if int(tz_match.group(2)) > 14 or int(tz_match.group(3)) > 59:
+                raise ConfigError(f"{nvr.env_prefix}TZ_OFFSET 超出有效范围（-14:00 ~ +14:00）")
+            if nvr.stream_type not in {"main", "sub"}:
+                raise ConfigError(f"{nvr.env_prefix}STREAM_TYPE 仅支持 main 或 sub")
         remote_dir = self.mibeenvr_remote_storage_dir.strip().rstrip("/") or "/"
         if (
             not remote_dir.startswith("/")
@@ -359,6 +431,37 @@ class Settings:
     def dahua_download_max_bytes(self) -> int:
         return int(self.dahua_download_max_mb) * 1024 * 1024
 
+    def legacy_dahua_nvr(self) -> DahuaNvrConfig:
+        return DahuaNvrConfig(
+            id=DEFAULT_DAHUA_NVR_ID,
+            name="大华 NVR",
+            host=self.dahua_nvr_host,
+            port=self.dahua_nvr_port,
+            username=self.dahua_nvr_username,
+            password=self.dahua_nvr_password,
+            channel_map=self.dahua_nvr_channel_map,
+            tz_offset=self.dahua_nvr_tz_offset,
+            stream_type=self.dahua_nvr_stream_type,
+            env_id="",
+        )
+
+    @property
+    def dahua_nvr_list(self) -> tuple[DahuaNvrConfig, ...]:
+        if self.dahua_nvrs:
+            return self.dahua_nvrs
+        return (self.legacy_dahua_nvr(),)
+
+    @property
+    def dahua_nvr_secrets(self) -> tuple[str, ...]:
+        values: list[str] = []
+        for secret in (
+            self.dahua_nvr_password,
+            *(nvr.password for nvr in self.dahua_nvr_list),
+        ):
+            if secret and secret not in values:
+                values.append(secret)
+        return tuple(values)
+
     def ensure_dirs(self) -> None:
         for path in (
             self.data_dir,
@@ -450,6 +553,66 @@ class Settings:
         else:
             model_path = _resolve_path(root, str(model_path_raw))
 
+        upper_env = {str(key).upper(): str(value) for key, value in merged.items()}
+        legacy_port = _env_int(merged, "DAHUA_NVR_PORT", 37777)
+        legacy_tz = text("DAHUA_NVR_TZ_OFFSET", "+08:00")
+        legacy_stream = text("DAHUA_NVR_STREAM_TYPE", "main").lower()
+        legacy_channel_map = text_allow_empty("DAHUA_NVR_CHANNEL_MAP")
+        legacy_host = text_allow_empty("DAHUA_NVR_HOST")
+        legacy_username = text_allow_empty("DAHUA_NVR_USERNAME")
+        legacy_password = text_allow_empty("DAHUA_NVR_PASSWORD")
+        dahua_nvrs: list[DahuaNvrConfig] = []
+        if any((legacy_host, legacy_username, legacy_password, legacy_channel_map)):
+            dahua_nvrs.append(
+                DahuaNvrConfig(
+                    id=DEFAULT_DAHUA_NVR_ID,
+                    name="大华 NVR",
+                    host=legacy_host,
+                    port=legacy_port,
+                    username=legacy_username,
+                    password=legacy_password,
+                    channel_map=legacy_channel_map,
+                    tz_offset=legacy_tz,
+                    stream_type=legacy_stream,
+                    env_id="",
+                )
+            )
+        indexed_ids: dict[str, str] = {}
+        for upper_key in upper_env:
+            match = _DAHUA_NVR_INDEXED_RE.fullmatch(upper_key)
+            if not match:
+                continue
+            raw_id = match.group(1).upper()
+            normalized_id = raw_id.lower()
+            if normalized_id == DEFAULT_DAHUA_NVR_ID:
+                raise ConfigError("DAHUA_NVR_<ID> 中的 ID 不能使用保留名 DEFAULT")
+            indexed_ids[normalized_id] = raw_id
+        for normalized_id in sorted(indexed_ids):
+            raw_id = indexed_ids[normalized_id]
+            prefix = f"DAHUA_NVR_{raw_id}_"
+
+            def idx_text(field: str, default: str = "") -> str:
+                value = upper_env.get(prefix + field)
+                if value is None:
+                    return default
+                value = str(value).strip()
+                return value if value else default
+
+            dahua_nvrs.append(
+                DahuaNvrConfig(
+                    id=normalized_id,
+                    name=idx_text("NAME", f"大华 NVR {raw_id}"),
+                    host=idx_text("HOST"),
+                    port=_env_int(upper_env, prefix + "PORT", legacy_port),
+                    username=idx_text("USERNAME"),
+                    password=idx_text("PASSWORD"),
+                    channel_map=idx_text("CHANNEL_MAP"),
+                    tz_offset=idx_text("TZ_OFFSET", legacy_tz),
+                    stream_type=idx_text("STREAM_TYPE", legacy_stream).lower(),
+                    env_id=raw_id,
+                )
+            )
+
         model_url = text("MODEL_URL", DEFAULT_MODEL_URL)
         if "MODEL_SHA256" in overrides:
             model_sha256 = str(overrides["MODEL_SHA256"] or "").strip().lower()
@@ -530,9 +693,10 @@ class Settings:
             ),
             dahua_download_max_sec=_env_int(merged, "DAHUA_DOWNLOAD_MAX_SEC", 1800),
             dahua_download_max_mb=_env_int(merged, "DAHUA_DOWNLOAD_MAX_MB", 1024),
-            dahua_nvr_tz_offset=text("DAHUA_NVR_TZ_OFFSET", "+08:00"),
-            dahua_nvr_stream_type=text("DAHUA_NVR_STREAM_TYPE", "main").lower(),
-            dahua_nvr_channel_map=text_allow_empty("DAHUA_NVR_CHANNEL_MAP"),
+            dahua_nvr_tz_offset=legacy_tz,
+            dahua_nvr_stream_type=legacy_stream,
+            dahua_nvr_channel_map=legacy_channel_map,
+            dahua_nvrs=tuple(dahua_nvrs),
             activity_chunk_sec=_env_int(merged, "ACTIVITY_CHUNK_SEC", 300),
             activity_scan_max_hours=_env_int(merged, "ACTIVITY_SCAN_MAX_HOURS", 24),
             playback_max_sec=_env_int(merged, "PLAYBACK_MAX_SEC", 600),

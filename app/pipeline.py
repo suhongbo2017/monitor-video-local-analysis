@@ -20,6 +20,7 @@ from .dahua_netsdk import (
     OFFICIAL_SDK_REFERENCE,
     DahuaDownloadCancelled,
     DahuaNetSdkClient,
+    DahuaNetSdkPool,
     DahuaNotConfiguredError,
     DahuaSdkUnavailableError,
     format_utc as format_dahua_utc,
@@ -268,11 +269,17 @@ def normalize_dahua_download_options(
     *,
     channel: int,
     channel_id: str | None,
+    tz_offset: str | None = None,
+    default_stream_type: str | None = None,
 ) -> dict[str, Any]:
     """校验大华 NetSDK 直连下载参数（channel 已由 client.resolve_channel 解析）。"""
     data = dict(payload or {})
-    start_dt = parse_dahua_time(data.get("start"), settings, "开始时间")
-    end_dt = parse_dahua_time(data.get("end"), settings, "结束时间")
+    start_dt = parse_dahua_time(
+        data.get("start"), settings, "开始时间", tz_offset=tz_offset
+    )
+    end_dt = parse_dahua_time(
+        data.get("end"), settings, "结束时间", tz_offset=tz_offset
+    )
     if end_dt <= start_dt:
         raise ValueError("结束时间必须晚于开始时间")
     span = (end_dt - start_dt).total_seconds()
@@ -283,7 +290,10 @@ def normalize_dahua_download_options(
             "请缩小时间范围或调大 DAHUA_DOWNLOAD_MAX_SEC"
         )
     stream_type = str(
-        data.get("stream_type") or settings.dahua_nvr_stream_type or "main"
+        data.get("stream_type")
+        or default_stream_type
+        or settings.dahua_nvr_stream_type
+        or "main"
     ).strip().lower()
     if stream_type not in {"main", "sub"}:
         raise ValueError("stream_type 仅支持 main 或 sub")
@@ -308,16 +318,25 @@ def normalize_dahua_query_options(
     *,
     channel: int,
     channel_id: str | None,
+    tz_offset: str | None = None,
+    default_stream_type: str | None = None,
 ) -> dict[str, Any]:
     data = dict(payload or {})
-    start_dt = parse_dahua_time(data.get("start"), settings, "开始时间")
-    end_dt = parse_dahua_time(data.get("end"), settings, "结束时间")
+    start_dt = parse_dahua_time(
+        data.get("start"), settings, "开始时间", tz_offset=tz_offset
+    )
+    end_dt = parse_dahua_time(
+        data.get("end"), settings, "结束时间", tz_offset=tz_offset
+    )
     if end_dt <= start_dt:
         raise ValueError("结束时间必须晚于开始时间")
     if end_dt - start_dt > timedelta(days=31):
         raise ValueError("查询时间范围不能超过 31 天")
     stream_type = str(
-        data.get("stream_type") or settings.dahua_nvr_stream_type or "main"
+        data.get("stream_type")
+        or default_stream_type
+        or settings.dahua_nvr_stream_type
+        or "main"
     ).strip().lower()
     if stream_type not in {"main", "sub"}:
         raise ValueError("stream_type 仅支持 main 或 sub")
@@ -378,13 +397,18 @@ class VideoPipeline:
         detector_factory: Callable[[dict[str, Any]], Any] | None = None,
         importer: VideoImporter | None = None,
         storage: VideoStorage | None = None,
-        dahua_client: DahuaNetSdkClient | None = None,
+        dahua_client: DahuaNetSdkClient | DahuaNetSdkPool | None = None,
     ):
         self.settings = settings
         self.db = db
         self.tasks = task_manager
         self.mibee = mibee_client
-        self.dahua = dahua_client or DahuaNetSdkClient(settings)
+        if dahua_client is None:
+            self.dahua: DahuaNetSdkPool = DahuaNetSdkPool(settings)
+        elif isinstance(dahua_client, DahuaNetSdkPool):
+            self.dahua = dahua_client
+        else:
+            self.dahua = DahuaNetSdkPool.from_client(dahua_client)
         self.detector_manager = detector_manager or DetectorManager(settings)
         self.detector_factory = detector_factory
         self.storage = storage or VideoStorage(settings, db)
@@ -395,7 +419,10 @@ class VideoPipeline:
         self.dahua_lock = threading.RLock()
         self._secrets = tuple(
             secret
-            for secret in (settings.mibeenvr_password, settings.dahua_nvr_password)
+            for secret in (
+                settings.mibeenvr_password,
+                *settings.dahua_nvr_secrets,
+            )
             if secret
         )
 
@@ -2289,25 +2316,33 @@ class VideoPipeline:
     # ---------------- 大华 NetSDK 局域网直连 ----------------
 
     def submit_dahua_download(self, payload: dict[str, Any] | None) -> dict[str, Any]:
-        if not self.dahua.configured:
-            raise DahuaNotConfiguredError(self.dahua.missing_environment)
-        if not self.dahua.sdk_available:
-            status = self.dahua.status()
+        data = dict(payload or {})
+        client = self.dahua.select_client(data.get("nvr_id"))
+        if not client.configured:
+            raise DahuaNotConfiguredError(client.missing_environment)
+        if not client.sdk_available:
+            status = client.status()
             raise DahuaSdkUnavailableError(
                 status.get("message")
                 or "未找到大华 NetSDK（dhnetsdk.dll），请按 README 安装官方 SDK"
             )
-        data = dict(payload or {})
-        channel, channel_id = self.dahua.resolve_channel(data)
+        channel, channel_id = client.resolve_channel(data)
         if channel_id is None:
             try:
-                mapping = self.dahua.channel_map
+                mapping = client.channel_map
             except ValueError:
                 mapping = {}
             channel_id = next((cid for cid, idx in mapping.items() if idx == channel), None)
         normalized = normalize_dahua_download_options(
-            self.settings, data, channel=channel, channel_id=channel_id
+            self.settings,
+            data,
+            channel=channel,
+            channel_id=channel_id,
+            tz_offset=client.tz_offset,
+            default_stream_type=client.stream_type,
         )
+        normalized["nvr_id"] = client.nvr_id
+        normalized["nvr_name"] = client.name
         task_id = uuid4().hex
         self.db.create_task(
             task_id=task_id,
@@ -2376,6 +2411,8 @@ class VideoPipeline:
         channel = _to_int(params.get("channel"), "channel")
         channel_id = params.get("channel_id")
         stream_type = str(params.get("stream_type") or "main").lower()
+        nvr_id = str(params.get("nvr_id") or "").strip() or None
+        client = self.dahua.select_client(nvr_id)
         auto_analyze = bool(params.get("auto_analyze", True))
         analysis_options = params.get("analysis_options") or {}
         start_dt = parse_rfc3339(params.get("start"), "开始时间")
@@ -2390,14 +2427,14 @@ class VideoPipeline:
         try:
             report(
                 3,
-                f"大华 NetSDK 直连下载：通道 {channel}（{format_dahua_utc(start_dt)} ~ "
+                f"大华 NetSDK 直连下载（{client.name}）：通道 {channel}（{format_dahua_utc(start_dt)} ~ "
                 f"{format_dahua_utc(end_dt)}，{stream_type} 码流）...",
             )
 
             def download_progress(percent: int, message: str) -> None:
                 report(5 + int(max(0, min(100, int(percent))) * 0.55), message)
 
-            download = self.dahua.download_by_time(
+            download = client.download_by_time(
                 channel,
                 start_dt,
                 end_dt,
@@ -2436,6 +2473,8 @@ class VideoPipeline:
             )
             source_ref = {
                 "kind": "dahua_netsdk",
+                "nvr_id": client.nvr_id,
+                "nvr_name": client.name,
                 "channel": channel,
                 "channel_id": channel_id,
                 "start": format_dahua_utc(start_dt),
@@ -2458,6 +2497,8 @@ class VideoPipeline:
 
             entry: dict[str, Any] = {
                 "video_id": video_id,
+                "nvr_id": client.nvr_id,
+                "nvr_name": client.name,
                 "channel": channel,
                 "channel_id": channel_id,
                 "start": format_dahua_utc(start_dt),

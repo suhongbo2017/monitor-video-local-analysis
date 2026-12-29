@@ -42,6 +42,7 @@ class ActivityScanRequest(BaseModel):
     start: str = ""
     end: str = ""
     source: str = "auto"
+    nvr_id: str = ""
     dahua_channel: int | None = None
 
 
@@ -57,6 +58,7 @@ class NvrDownloadRequest(BaseModel):
 
 
 class DahuaDownloadRequest(AnalyzeRequest):
+    nvr_id: str = ""
     channel: int | None = None
     channel_id: str = ""
     start: str = ""

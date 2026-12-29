@@ -237,6 +237,9 @@ def normalize_activity_scan(
     source = str(data.get("source") or "auto").strip().lower()
     if source not in {"auto", "mibeenvr", "dahua"}:
         raise ValueError("source 仅支持 auto / mibeenvr / dahua")
+    nvr_id = str(data.get("nvr_id") or "").strip().lower()
+    if nvr_id and not re.fullmatch(r"[a-z0-9]+", nvr_id):
+        raise ValueError("nvr_id 只能包含字母和数字（对应 DAHUA_NVR_<ID>_* 的 ID）")
     raw_dahua_channel = data.get("dahua_channel")
     dahua_channel: int | None = None
     if raw_dahua_channel is not None and str(raw_dahua_channel).strip() != "":
@@ -256,6 +259,7 @@ def normalize_activity_scan(
         "iou_threshold": settings.iou_threshold,
         "input_size": settings.model_input_size,
         "source": source,
+        "nvr_id": nvr_id,
         "dahua_channel": dahua_channel,
     }
 
@@ -512,15 +516,18 @@ class ActivityService:
         if not self.mibee.configured:
             raise MiBeeNvrNotConfiguredError(self.mibee.missing_environment())
 
-    def _resolve_scan_source(self, opts: dict[str, Any]) -> tuple[str, int | None]:
+    def _resolve_scan_source(
+        self, opts: dict[str, Any]
+    ) -> tuple[str, int | None, str | None]:
         """解析活动扫描数据源：auto 在配置了大华直连且通道可映射时优先直连，否则回退国标。"""
         requested = str(opts.get("source") or "auto").lower()
         channel_id = str(opts.get("channel_id") or "")
         dahua = self.pipeline.dahua
         if requested in {"auto", "dahua"} and dahua.configured and dahua.sdk_available:
             try:
-                channel, _ = dahua.resolve_channel(
+                nvr_id, channel, _ = dahua.resolve_channel(
                     {
+                        "nvr_id": opts.get("nvr_id"),
                         "channel": opts.get("dahua_channel"),
                         "channel_id": channel_id,
                     }
@@ -529,7 +536,7 @@ class ActivityService:
                 if requested == "dahua":
                     raise
             else:
-                return "dahua", channel
+                return "dahua", channel, nvr_id
         if requested == "dahua":
             if not dahua.configured:
                 raise DahuaNotConfiguredError(dahua.missing_environment)
@@ -540,11 +547,11 @@ class ActivityService:
                     or "未找到大华 NetSDK（dhnetsdk.dll），请按 README 安装官方 SDK"
                 )
             raise ValueError(
-                "无法映射到大华 NVR 通道：请配置 DAHUA_NVR_CHANNEL_MAP（通道 ID=NVR 通道号）"
-                "或显式传 dahua_channel（0 起始）"
+                "无法映射到大华 NVR 通道：请配置 DAHUA_NVR_<ID>_CHANNEL_MAP / "
+                "DAHUA_NVR_CHANNEL_MAP（通道 ID=NVR 通道号）或显式传 dahua_channel（0 起始）"
             )
         self._require_configured()
-        return "mibeenvr", None
+        return "mibeenvr", None, None
 
     def _safe_data_path(self, rel_path: str) -> Path | None:
         try:
@@ -645,10 +652,12 @@ class ActivityService:
 
     def submit_scan(self, payload: dict[str, Any] | None) -> dict[str, Any]:
         opts = normalize_activity_scan(self.settings, payload)
-        source, dahua_channel = self._resolve_scan_source(opts)
+        source, dahua_channel, nvr_id = self._resolve_scan_source(opts)
         opts["source"] = source
         if dahua_channel is not None:
             opts["dahua_channel"] = dahua_channel
+        if nvr_id:
+            opts["nvr_id"] = nvr_id
         with self._submit_lock:
             active = self._active_scan_task()
             if active is not None:
@@ -894,6 +903,7 @@ class ActivityService:
         return {
             "channel_id": channel_id,
             "source": "dahua_netsdk" if source == "dahua" else source,
+            "nvr_id": params.get("nvr_id") or None,
             "channel_name": str((channel or {}).get("name") or ""),
             "camera_id": str(
                 (channel or {}).get("camera_id") or f"gb-{channel_id}"
@@ -945,11 +955,13 @@ class ActivityService:
 
         channel_id = validate_identifier(params.get("channel_id"), "通道 ID")
         channel_num = int(params.get("dahua_channel"))
+        nvr_id = str(params.get("nvr_id") or "").strip().lower() or None
+        nvr_client = self.pipeline.dahua.select_client(nvr_id)
         total_chunks = len(chunks)
         channel = {
             "id": channel_id,
-            "name": f"大华 NVR 通道 {channel_num}",
-            "camera_id": f"dahua-{channel_num}",
+            "name": f"{nvr_client.name} 通道 {channel_num}",
+            "camera_id": f"dahua-{nvr_client.nvr_id}-{channel_num}",
         }
         detector = None
         model_name = MODEL_DISPLAY_NAME
@@ -1011,6 +1023,7 @@ class ActivityService:
                 "window_end": window_end,
                 "status": "running",
                 "source": "dahua_netsdk",
+                "nvr_id": nvr_client.nvr_id,
                 "recordings": 0,
                 "recordings_found": 0,
                 "fetch_sec": 0.0,
@@ -1029,7 +1042,8 @@ class ActivityService:
                         channel_num,
                         chunk_start_dt,
                         chunk_end_dt,
-                        stream_type="main",
+                        stream_type=nvr_client.stream_type,
+                        nvr_id=nvr_client.nvr_id,
                     )
                     records = list(query.get("records") or [])
                     recordings_found = len(records)
@@ -1068,11 +1082,12 @@ class ActivityService:
                         chunk_start_dt,
                         chunk_end_dt,
                         temp_dir / "chunk.dav",
-                        stream_type="main",
+                        stream_type=nvr_client.stream_type,
                         progress_cb=download_progress,
                         cancel_event=cancel_event,
                         timeout_sec=self.settings.dahua_download_timeout_sec,
                         max_bytes=self.settings.dahua_download_max_bytes,
+                        nvr_id=nvr_client.nvr_id,
                     )
                 timing["download_sec"] = round(time.monotonic() - download_started, 3)
                 timing["download_end"] = round(time.monotonic() - scan_started, 3)

@@ -25,6 +25,7 @@ from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .dahua_netsdk import (
     DahuaNetSdkClient,
     DahuaNetSdkError,
+    DahuaNetSdkPool,
     DahuaNotConfiguredError,
     DahuaSdkUnavailableError,
 )
@@ -202,18 +203,21 @@ def create_app(
     detector_manager: DetectorManager | None = None,
     detector_factory: Any = None,
     mibee_client: MiBeeNvrClient | None = None,
-    dahua_client: DahuaNetSdkClient | None = None,
+    dahua_client: DahuaNetSdkClient | DahuaNetSdkPool | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.ensure_dirs()
     db = Database(settings.db_path)
     db.initialize()
     mibee_client = mibee_client or MiBeeNvrClient(settings)
-    dahua_client = dahua_client or DahuaNetSdkClient(settings)
+    if dahua_client is None:
+        dahua_client = DahuaNetSdkPool(settings)
+    elif not isinstance(dahua_client, DahuaNetSdkPool):
+        dahua_client = DahuaNetSdkPool.from_client(dahua_client)
     detector_manager = detector_manager or DetectorManager(settings)
     stats_secrets = [
         secret
-        for secret in (settings.mibeenvr_password, settings.dahua_nvr_password)
+        for secret in (settings.mibeenvr_password, *settings.dahua_nvr_secrets)
         if secret
     ]
     task_manager = TaskManager(
@@ -1106,9 +1110,9 @@ def create_app(
         return dahua_status()
 
     @app.get("/api/dahua/channels")
-    def dahua_channels() -> dict[str, Any]:
+    def dahua_channels(nvr_id: str = Query("")) -> dict[str, Any]:
         try:
-            data = dahua_client.list_channels()
+            data = dahua_client.list_channels(nvr_id or None)
         except (DahuaNotConfiguredError, DahuaSdkUnavailableError, DahuaNetSdkError, ValueError) as exc:
             raise_dahua_error(exc)
         return {"configured": True, **data}
@@ -1117,11 +1121,13 @@ def create_app(
     def dahua_records(
         channel: int | None = Query(None, ge=0, le=1023),
         channel_id: str = Query(""),
+        nvr_id: str = Query(""),
         start: str = Query(""),
         end: str = Query(""),
         stream_type: str = Query(""),
     ) -> dict[str, Any]:
         payload = {
+            "nvr_id": nvr_id,
             "channel": channel,
             "channel_id": channel_id,
             "start": start,
@@ -1129,14 +1135,19 @@ def create_app(
             "stream_type": stream_type,
         }
         try:
-            channel_num, mapped_id = dahua_client.resolve_channel(payload)
+            client = dahua_client.select_client(nvr_id or None)
+            if not client.configured:
+                raise DahuaNotConfiguredError(client.missing_environment)
+            channel_num, mapped_id = client.resolve_channel(payload)
             opts = normalize_dahua_query_options(
                 settings,
                 payload,
                 channel=channel_num,
                 channel_id=mapped_id,
+                tz_offset=client.tz_offset,
+                default_stream_type=client.stream_type,
             )
-            data = dahua_client.query_records(
+            data = client.query_records(
                 opts["channel"],
                 opts["start_dt"],
                 opts["end_dt"],
@@ -1144,6 +1155,8 @@ def create_app(
             )
             data = {
                 **data,
+                "nvr_id": client.nvr_id,
+                "nvr_name": client.name,
                 "channel_id": opts["channel_id"],
                 "start": opts["start"],
                 "end": opts["end"],

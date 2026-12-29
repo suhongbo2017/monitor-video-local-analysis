@@ -70,7 +70,7 @@
       summaryCollapsed: false, drawerFrameIndex: null, autoSelected: false,
     },
     gb: { records: null },
-    dahua: { status: null, channels: [], records: [], query: null, loading: false, channelsLoading: false, channelsLoadedFor: "" },
+    dahua: { status: null, nvrId: "", channels: [], records: [], query: null, loading: false, channelsLoading: false, channelsLoadedFor: "" },
     nvr: { records: [], query: null, loading: false },
     act: {
       range: "lastHour", customStart: "", customEnd: "",
@@ -521,6 +521,7 @@
     }
     renderGbStatus(config.gb28181 || {});
     if (config.dahua) state.dahua.status = config.dahua;
+    renderDahuaNvrs();
     initDahuaDefaults();
     if (state.view === "dahua") renderDahuaState();
     if (!state.act.customStart || !state.act.customEnd) initActivityRanges();
@@ -1962,14 +1963,80 @@
   function dahuaStatus() {
     return state.dahua.status || (state.config && state.config.dahua) || {};
   }
+  function dahuaNvrList() {
+    const st = dahuaStatus();
+    if (Array.isArray(st.nvrs) && st.nvrs.length) return st.nvrs;
+    if (st.nvr_id || st.host) {
+      return [Object.assign({ nvr_id: st.nvr_id || "default", nvr_name: st.nvr_name || "大华 NVR" }, st)];
+    }
+    return [];
+  }
+  function dahuaNvrStatus(nvrId) {
+    const list = dahuaNvrList();
+    const id = String(nvrId || "").trim().toLowerCase();
+    return list.find((n) => String(n.nvr_id || "").toLowerCase() === id) || list[0] || {};
+  }
+  function currentDahuaNvrId() {
+    const sel = $("dahuaNvr");
+    if (sel && sel.value) return sel.value;
+    return state.dahua.nvrId || "";
+  }
+  function dahuaNvrLabel(n) {
+    const name = n.nvr_name || n.name || n.nvr_id || "大华 NVR";
+    const addr = `${n.host || "-"}:${n.port || 37777}`;
+    if (n.ready) return `${name}（${addr}）`;
+    if (n.configured) return `${name}（${addr} · 缺 NetSDK/配置错误）`;
+    return `${name}（${addr} · 未配置）`;
+  }
   function dahuaLimits() {
     const st = dahuaStatus();
+    const cur = dahuaNvrStatus(currentDahuaNvrId());
+    const use = cur && cur.host ? cur : st;
     return {
-      maxSec: Number(st.download_max_sec || 1800),
-      maxMb: Number(st.download_max_mb || 1024),
-      timeoutSec: Number(st.download_timeout_sec || 600),
-      tzOffset: st.tz_offset || "+08:00",
+      maxSec: Number(use.download_max_sec || st.download_max_sec || 1800),
+      maxMb: Number(use.download_max_mb || st.download_max_mb || 1024),
+      timeoutSec: Number(use.download_timeout_sec || st.download_timeout_sec || 600),
+      tzOffset: use.tz_offset || st.tz_offset || "+08:00",
     };
+  }
+  function renderActivityNvrPicker() {
+    const sel = $("actDahuaNvr");
+    if (!sel) return;
+    const list = dahuaNvrList();
+    const prev = sel.value;
+    if (!list.length) {
+      sel.innerHTML = `<option value="">未配置大华 NVR</option>`;
+    } else {
+      sel.innerHTML = list.map((n) => `<option value="${esc(n.nvr_id)}">${esc(dahuaNvrLabel(n))}</option>`).join("");
+      if (prev && list.some((n) => String(n.nvr_id) === prev)) sel.value = prev;
+      else {
+        const ready = list.find((n) => n.ready);
+        sel.value = ready ? ready.nvr_id : list[0].nvr_id;
+      }
+    }
+    const wrap = $("actDahuaNvrWrap");
+    const source = $("actSource") ? $("actSource").value : "auto";
+    if (wrap) wrap.style.display = source === "mibeenvr" ? "none" : "";
+  }
+  function renderDahuaNvrs() {
+    const sel = $("dahuaNvr");
+    const list = dahuaNvrList();
+    if (sel) {
+      const prev = sel.value || state.dahua.nvrId;
+      if (!list.length) {
+        sel.innerHTML = `<option value="">未配置大华 NVR</option>`;
+        state.dahua.nvrId = "";
+      } else {
+        sel.innerHTML = list.map((n) => `<option value="${esc(n.nvr_id)}">${esc(dahuaNvrLabel(n))}</option>`).join("");
+        if (prev && list.some((n) => String(n.nvr_id) === prev)) sel.value = prev;
+        else {
+          const ready = list.find((n) => n.ready);
+          sel.value = ready ? ready.nvr_id : list[0].nvr_id;
+        }
+        state.dahua.nvrId = sel.value;
+      }
+    }
+    renderActivityNvrPicker();
   }
   function setDahuaResult(html, kind) {
     const box = $("dahuaResult");
@@ -1990,8 +2057,11 @@
   }
   function initDahuaDefaults() {
     if (!$("dahuaStart") || !$("dahuaStart").value || !$("dahuaEnd") || !$("dahuaEnd").value) resetDahuaRange();
-    const st = dahuaStatus();
-    if ($("dahuaStream") && st.stream_type) $("dahuaStream").value = st.stream_type === "sub" ? "sub" : "main";
+    const aggregate = dahuaStatus();
+    const cur = dahuaNvrStatus(currentDahuaNvrId());
+    const st = cur && cur.host ? cur : aggregate;
+    const streamType = st.stream_type || aggregate.stream_type;
+    if ($("dahuaStream") && streamType) $("dahuaStream").value = streamType === "sub" ? "sub" : "main";
   }
   function dahuaIsoFromInput(id, label) {
     const raw = $(id) ? $(id).value : "";
@@ -2001,28 +2071,44 @@
     return date.toISOString();
   }
   function renderDahuaState() {
+    renderDahuaNvrs();
     const st = dahuaStatus();
+    const list = dahuaNvrList();
+    const cur = dahuaNvrStatus(currentDahuaNvrId());
+    const readyList = list.filter((n) => n.ready);
+    const configuredAny = list.some((n) => n.configured) || Boolean(st.configured);
+    const readyAny = readyList.length > 0 || (!list.length && st.ready);
     const pill = $("dahuaSdkPill");
     if (pill) {
-      const cls = st.ready ? "ok" : (st.configured ? "err" : "warn");
+      const cls = readyAny ? "ok" : (configuredAny ? "err" : "warn");
       pill.className = "pill " + cls;
-      pill.textContent = st.ready ? "直连已就绪" : (st.configured ? "缺少 NetSDK" : "未配置直连");
+      pill.textContent = readyAny ? "直连已就绪" : (configuredAny ? "缺少 NetSDK" : "未配置直连");
     }
     const banner = $("dahuaBanner");
     if (banner) {
-      if (!st.ready) {
-        if (st.configured) {
+      if (!list.length && !st.configured) {
+        const missing = (st.missing || ["DAHUA_NVR_HOST", "DAHUA_NVR_USERNAME", "DAHUA_NVR_PASSWORD"]).join(" / ");
+        banner.className = "alert err";
+        banner.innerHTML = `未配置大华 NVR 直连：<strong>${esc(missing)}</strong>。请在项目根目录 <code>.env</code> 设置 NVR 地址、账号与密码，并安装官方大华 NetSDK（<code>dhnetsdk.dll</code>）后重启服务；未配置不影响原有本地视频与 VPS 国标功能。`;
+      } else if (!cur.ready) {
+        if (cur.configured || configuredAny) {
           banner.className = "alert err";
-          banner.innerHTML = `大华直连未就绪：${esc(st.message || "未找到大华 NetSDK（dhnetsdk.dll）")}。请按 README 安装官方 General_NetSDK_*_Win64 的 libs 目录到 <code>${esc(st.sdk_dir || ".cache/dahua_sdk/sdk/libs")}</code>，或修正 <code>DAHUA_NVR_HOST / DAHUA_NVR_USERNAME / DAHUA_NVR_PASSWORD</code> 后重启服务。`;
+          const prefix = list.length > 1 ? `当前录像机 ${esc(dahuaNvrLabel(cur))} 未就绪：` : "大华直连未就绪：";
+          banner.innerHTML = `${prefix}${esc(cur.message || st.message || "未找到大华 NetSDK（dhnetsdk.dll）")}。请按 README 安装官方 General_NetSDK_*_Win64 的 libs 目录到 <code>${esc(cur.sdk_dir || st.sdk_dir || ".cache/dahua_sdk/sdk/libs")}</code>，或修正对应 <code>DAHUA_NVR_&lt;ID&gt;_HOST / _USERNAME / _PASSWORD</code> 后重启服务。`;
         } else {
-          const missing = (st.missing || ["DAHUA_NVR_HOST", "DAHUA_NVR_USERNAME", "DAHUA_NVR_PASSWORD"]).join(" / ");
+          const missing = (cur.missing || st.missing || ["DAHUA_NVR_HOST", "DAHUA_NVR_USERNAME", "DAHUA_NVR_PASSWORD"]).join(" / ");
           banner.className = "alert err";
           banner.innerHTML = `未配置大华 NVR 直连：<strong>${esc(missing)}</strong>。请在项目根目录 <code>.env</code> 设置 NVR 地址、账号与密码，并安装官方大华 NetSDK（<code>dhnetsdk.dll</code>）后重启服务；未配置不影响原有本地视频与 VPS 国标功能。`;
         }
       } else {
         banner.className = "alert ok";
-        const maps = Object.keys(st.channel_map || {}).length;
-        banner.innerHTML = `大华直连已就绪：<strong>${esc(st.host || "-")}:${esc(st.port || "-")}</strong> · 时区 ${esc(st.tz_offset || "+08:00")} · 单次上限 ${esc(dahuaLimits().maxSec)} 秒 / ${esc(dahuaLimits().maxMb)} MB · 已映射通道 ${maps} 个。直连查询/下载不经过 VPS/SSH 与 GB28181 实时回放。`;
+        const maps = Object.keys(cur.channel_map || {}).length;
+        if (list.length > 1) {
+          const readyNames = readyList.map((n) => `${n.nvr_name || n.nvr_id}（${n.host || "-"}:${n.port || 37777}）`).join("、");
+          banner.innerHTML = `大华直连已就绪：共 <strong>${readyList.length}/${list.length}</strong> 台录像机（${esc(readyNames)}）· 当前 <strong>${esc(cur.nvr_name || cur.nvr_id)}（${esc(cur.host || "-")}:${esc(cur.port || 37777)}）</strong> · 时区 ${esc(cur.tz_offset || "+08:00")} · 已映射通道 ${maps} 个。直连查询/下载不经过 VPS/SSH 与 GB28181 实时回放。`;
+        } else {
+          banner.innerHTML = `大华直连已就绪：<strong>${esc(cur.host || "-")}:${esc(cur.port || "-")}</strong> · 时区 ${esc(cur.tz_offset || "+08:00")} · 单次上限 ${esc(dahuaLimits().maxSec)} 秒 / ${esc(dahuaLimits().maxMb)} MB · 已映射通道 ${maps} 个。直连查询/下载不经过 VPS/SSH 与 GB28181 实时回放。`;
+        }
       }
     }
     const lim = dahuaLimits();
@@ -2067,7 +2153,8 @@
       return;
     }
     if ($("dahuaRecordsCount")) {
-      $("dahuaRecordsCount").textContent = `共 ${records.length} 段 · ${q.label || ("通道 " + q.channel)} · ${fmtIso(q.start)} ~ ${fmtIso(q.end)}`;
+      const nvrPrefix = q.nvrName ? `${q.nvrName} / ` : "";
+      $("dahuaRecordsCount").textContent = `共 ${records.length} 段 · ${nvrPrefix}${q.label || ("通道 " + q.channel)} · ${fmtIso(q.start)} ~ ${fmtIso(q.end)}`;
     }
     if (!records.length) {
       body.innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;padding:18px">该时间范围内未查询到 NVR 录像文件（可尝试调整时间或码流类型）。</td></tr>`;
@@ -2088,6 +2175,7 @@
       const status = await api("/api/dahua/status");
       state.dahua.status = status;
       if (state.config) state.config.dahua = status;
+      renderDahuaNvrs();
       renderDahuaState();
       return status;
     } catch (err) {
@@ -2101,40 +2189,58 @@
   }
   async function loadDahuaChannels() {
     const status = state.dahua.status || await loadDahuaStatus();
-    if (!status || !status.ready) {
+    const nvrId = currentDahuaNvrId();
+    const cur = dahuaNvrStatus(nvrId);
+    if (!cur || !cur.ready) {
+      const message = cur && cur.message ? cur.message
+        : ((status && status.message) || "大华 NVR 直连未就绪，请先配置凭据并安装 NetSDK");
       renderDahuaState();
-      setDahuaResult(esc((status && status.message) || "大华 NVR 直连未就绪，请先配置凭据并安装 NetSDK"), "err");
+      setDahuaResult(esc(message), "err");
       return;
     }
-    if (state.dahua.channelsLoading) return;
+    if (state.dahua.channelsLoading && state.dahua.channelsLoadingFor === nvrId) return;
     state.dahua.channelsLoading = true;
+    state.dahua.channelsLoadingFor = nvrId;
     const button = $("dahuaLoadChannels");
-    const originalText = button ? button.textContent : "";
+    const originalText = "连接 NVR / 刷新通道";
     if (button) { button.disabled = true; button.textContent = "连接中…"; }
     try {
-      const data = await api("/api/dahua/channels");
+      const queryStr = nvrId ? `?nvr_id=${encodeURIComponent(nvrId)}` : "";
+      const data = await api("/api/dahua/channels" + queryStr);
+      if (nvrId && currentDahuaNvrId() !== nvrId) return;
+      state.dahua.nvrId = data.nvr_id || nvrId;
       state.dahua.channels = Array.isArray(data.channels) ? data.channels : [];
-      state.dahua.channelsLoadedFor = `${data.host || status.host}:${data.port || status.port}`;
+      state.dahua.channelsLoadedFor = `${state.dahua.nvrId}:${data.host || cur.host}:${data.port || cur.port}`;
       renderDahuaChannels();
-      setDahuaResult(`已连接大华 NVR：共 ${esc(data.channel_count ?? state.dahua.channels.length)} 个通道（耗时 ${esc(fmtNum(data.elapsed_ms, 1))} ms）。选择通道与时间段后点击「查询直连录像」。`, "ok");
+      setDahuaResult(`已连接大华 NVR「${esc(data.nvr_name || data.nvr_id || cur.nvr_name || nvrId)}」：共 ${esc(data.channel_count ?? state.dahua.channels.length)} 个通道（耗时 ${esc(fmtNum(data.elapsed_ms, 1))} ms）。选择通道与时间段后点击「查询直连录像」。`, "ok");
     } catch (err) {
       setDahuaResult(`连接大华 NVR 失败：${esc(err.message)}`, "err");
       toast("连接大华 NVR 失败：" + err.message, "err");
     } finally {
-      state.dahua.channelsLoading = false;
-      if (button) { button.disabled = false; button.textContent = originalText; }
+      if (state.dahua.channelsLoadingFor === nvrId) {
+        state.dahua.channelsLoading = false;
+        state.dahua.channelsLoadingFor = "";
+        if (button) { button.disabled = false; button.textContent = originalText; }
+      }
     }
   }
   async function ensureDahuaChannels() {
     const status = state.dahua.status || await loadDahuaStatus();
-    if (!status || !status.ready) { renderDahuaState(); return; }
-    const key = `${status.host}:${status.port}`;
+    const nvrId = currentDahuaNvrId();
+    const cur = dahuaNvrStatus(nvrId);
+    if (!cur || !cur.ready) { renderDahuaState(); return; }
+    const key = `${nvrId}:${cur.host}:${cur.port}`;
     if ((state.dahua.channels || []).length && state.dahua.channelsLoadedFor === key) return;
     await loadDahuaChannels();
   }
   async function queryDahuaRecords() {
-    let channel, startIso, endIso, streamType;
+    let channel, startIso, endIso, streamType, nvrId, nvrName;
     try {
+      nvrId = currentDahuaNvrId();
+      const cur = dahuaNvrStatus(nvrId);
+      if (!cur || !cur.ready) throw new Error("请先选择就绪的大华 NVR 并连接通道");
+      nvrId = cur.nvr_id || nvrId;
+      nvrName = cur.nvr_name || cur.name || nvrId;
       const rawChannel = $("dahuaChannel") ? $("dahuaChannel").value : "";
       if (rawChannel === "") throw new Error("请先连接 NVR 并选择通道");
       channel = Number(rawChannel);
@@ -2157,13 +2263,13 @@
     state.dahua.records = [];
     state.dahua.query = null;
     renderDahuaRecords();
-    setDahuaResult(`正在通过大华 NetSDK 查询 NVR 录像：通道 ${esc(channel)}，${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}…`, "info");
+    setDahuaResult(`正在通过大华 NetSDK 查询 NVR 录像：${esc(nvrName)} / 通道 ${esc(channel)}，${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}…`, "info");
     try {
-      const data = await api(`/api/dahua/records?channel=${encodeURIComponent(channel)}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}&stream_type=${encodeURIComponent(streamType)}`);
+      const data = await api(`/api/dahua/records?nvr_id=${encodeURIComponent(nvrId)}&channel=${encodeURIComponent(channel)}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}&stream_type=${encodeURIComponent(streamType)}`);
       state.dahua.records = Array.isArray(data.records) ? data.records : [];
       const sel = $("dahuaChannel");
       const label = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : `通道 ${channel}`;
-      state.dahua.query = { channel: data.channel ?? channel, label, start: data.start, end: data.end, streamType: data.stream_type || streamType };
+      state.dahua.query = { nvrId: data.nvr_id || nvrId, nvrName: data.nvr_name || nvrName, channel: data.channel ?? channel, label, start: data.start, end: data.end, streamType: data.stream_type || streamType };
       state.dahua.loading = false;
       renderDahuaRecords();
       const limit = dahuaLimits().maxSec;
@@ -2211,6 +2317,7 @@
       startIso = new Date(startMs).toISOString();
       endIso = new Date(endMs).toISOString();
       const payload = Object.assign({}, options, {
+        nvr_id: q.nvrId || "",
         channel,
         start: startIso,
         end: endIso,
@@ -2218,16 +2325,16 @@
         auto_analyze: $("dahuaAutoAnalyze") ? $("dahuaAutoAnalyze").checked : true,
       });
       if (button) button.disabled = true;
-      setDahuaResult(`正在提交大华直连下载任务：通道 ${esc(channel)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}）${clamped ? `，已按单次上限截取前 ${esc(maxSec)} 秒` : ""}…`, "info");
+      setDahuaResult(`正在提交大华直连下载任务：${esc(q.nvrName || q.nvrId || "大华 NVR")} / 通道 ${esc(channel)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}）${clamped ? `，已按单次上限截取前 ${esc(maxSec)} 秒` : ""}…`, "info");
       const data = await api("/api/dahua/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       toast("大华直连下载任务已提交", "ok");
-      setDahuaResult(`已提交大华直连下载任务：通道 ${esc(channel)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}）。后台将直接读取 NVR 回放并转封装分析，进度见任务中心。`, "info");
+      setDahuaResult(`已提交大华直连下载任务：${esc(q.nvrName || q.nvrId || "大华 NVR")} / 通道 ${esc(channel)}（${esc(fmtIso(startIso))} ~ ${esc(fmtIso(endIso))}）。后台将直接读取 NVR 回放并转封装分析，进度见任务中心。`, "info");
       loadTasks();
-      watchTask(data.task_id, `大华直连下载：通道 ${channel}`, (task) => {
+      watchTask(data.task_id, `大华直连下载：${q.nvrName || q.nvrId || "大华 NVR"} / 通道 ${channel}`, (task) => {
         loadVideos(); loadTasks(); loadHealth();
         if (task.status === "succeeded") {
           const r = task.result || {};
@@ -2679,6 +2786,20 @@
       renderScanPanel();
       return;
     }
+    const scanSource = $("actSource") ? $("actSource").value : "auto";
+    let actNvrId = "";
+    if (scanSource !== "mibeenvr") {
+      const nvrSel = $("actDahuaNvr");
+      actNvrId = nvrSel ? (nvrSel.value || "") : "";
+      if (scanSource === "dahua" && !actNvrId) {
+        a.scanStatus = "failed";
+        a.scanError = "未选择大华录像机：请在 .env 配置 DAHUA_NVR_<ID>_HOST/_USERNAME/_PASSWORD 并重启服务";
+        updateScanStatus(a.scanError, "err");
+        toast(a.scanError, "err");
+        renderScanPanel();
+        return;
+      }
+    }
     if (a.download.status === "running") { toast("下载任务进行中（全局串行锁），请等待完成后再扫描", "err"); return; }
     await closePlayback(true);
     a.scanSeq += 1;
@@ -2698,10 +2819,11 @@
     renderScanPanel();
     renderActivitySegments();
     try {
-      const scanSource = $("actSource") ? $("actSource").value : "auto";
+      const scanPayload = { channel_id: channel.channelId, start: range.startIso, end: range.endIso, source: scanSource };
+      if (scanSource !== "mibeenvr" && actNvrId) scanPayload.nvr_id = actNvrId;
       const data = await api("/api/activity/scans", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel_id: channel.channelId, start: range.startIso, end: range.endIso, source: scanSource }),
+        body: JSON.stringify(scanPayload),
       });
       if (seq !== a.scanSeq) return;
       a.scanTaskId = data.task_id;
@@ -3818,6 +3940,20 @@
         break;
       case "gbChannel":
         loadGbRecords();
+        break;
+      case "dahuaNvr":
+        state.dahua.nvrId = t.value;
+        state.dahua.channels = [];
+        state.dahua.channelsLoadedFor = "";
+        state.dahua.records = [];
+        state.dahua.query = null;
+        initDahuaDefaults();
+        renderDahuaState();
+        ensureDahuaChannels();
+        break;
+      case "actSource":
+      case "actDahuaNvr":
+        renderActivityNvrPicker();
         break;
       case "actChannel":
         if (state.act.playback.status !== "idle" || state.act.playback.playbackId) closePlayback(true);

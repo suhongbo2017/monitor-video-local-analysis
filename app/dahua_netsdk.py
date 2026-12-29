@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from .config import Settings
+from .config import DEFAULT_DAHUA_NVR_ID, DahuaNvrConfig, Settings
 
 logger = logging.getLogger("monitor_video.dahua")
 
@@ -267,7 +267,13 @@ def parse_tz_offset(value: str) -> timezone:
     return timezone(delta)
 
 
-def parse_dahua_time(value: Any, settings: Settings, label: str = "时间") -> datetime:
+def parse_dahua_time(
+    value: Any,
+    settings: Settings,
+    label: str = "时间",
+    *,
+    tz_offset: str | None = None,
+) -> datetime:
     """解析请求时间；无时区按 NVR 本地时区解释，返回 UTC datetime。"""
     text = str(value or "").strip()
     if not text:
@@ -280,7 +286,9 @@ def parse_dahua_time(value: Any, settings: Settings, label: str = "时间") -> d
             f"{label}格式非法：应为 RFC3339（如 2026-12-29T03:00:00Z）或 YYYY-MM-DD HH:MM:SS"
         ) from exc
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=parse_tz_offset(settings.dahua_nvr_tz_offset))
+        parsed = parsed.replace(
+            tzinfo=parse_tz_offset(tz_offset or settings.dahua_nvr_tz_offset)
+        )
     return parsed.astimezone(timezone.utc)
 
 
@@ -371,7 +379,9 @@ def parse_channel_titles_json(raw: bytes) -> list[str]:
     return titles
 
 
-def parse_channel_map(raw: str | None) -> dict[str, int]:
+def parse_channel_map(
+    raw: str | None, *, env_name: str = "DAHUA_NVR_CHANNEL_MAP"
+) -> dict[str, int]:
     """解析 DAHUA_NVR_CHANNEL_MAP：`gb_id=0,gb_id2=1`。"""
     text = str(raw or "").strip()
     result: dict[str, int] = {}
@@ -384,20 +394,23 @@ def parse_channel_map(raw: str | None) -> dict[str, int]:
         match = _CHANNEL_MAP_ITEM_RE.fullmatch(token)
         if not match:
             raise ValueError(
-                f"DAHUA_NVR_CHANNEL_MAP 第 {index + 1} 项格式非法：应为 通道ID=非负整数"
+                f"{env_name} 第 {index + 1} 项格式非法：应为 通道ID=非负整数"
             )
         channel_id, channel_text = match.groups()
         channel = int(channel_text)
         if channel < 0 or channel > 1023:
-            raise ValueError("DAHUA_NVR_CHANNEL_MAP 中通道号必须在 0 到 1023 之间")
+            raise ValueError(f"{env_name} 中通道号必须在 0 到 1023 之间")
         if channel_id in result:
-            raise ValueError(f"DAHUA_NVR_CHANNEL_MAP 中通道 ID 重复：{channel_id}")
+            raise ValueError(f"{env_name} 中通道 ID 重复：{channel_id}")
         result[channel_id] = channel
     return result
 
 
 def resolve_channel_selection(
-    payload: Mapping[str, Any], channel_map: Mapping[str, int]
+    payload: Mapping[str, Any],
+    channel_map: Mapping[str, int],
+    *,
+    env_name: str = "DAHUA_NVR_CHANNEL_MAP",
 ) -> tuple[int, str | None]:
     """从请求中的 channel / channel_id 解析 SDK 通道号（0 起始）。"""
     raw_channel = payload.get("channel")
@@ -414,12 +427,12 @@ def resolve_channel_selection(
         mapped = channel_map.get(raw_channel_id)
         if mapped is None:
             raise ValueError(
-                f"通道 ID {raw_channel_id} 未在 DAHUA_NVR_CHANNEL_MAP 中映射到 NVR 通道号；"
+                f"通道 ID {raw_channel_id} 未在 {env_name} 中映射到 NVR 通道号；"
                 "请直接传 channel（0 起始）或配置映射"
             )
         if channel is not None and channel != mapped:
             raise ValueError(
-                f"channel={channel} 与 DAHUA_NVR_CHANNEL_MAP 中 {raw_channel_id}={mapped} 不一致"
+                f"channel={channel} 与 {env_name} 中 {raw_channel_id}={mapped} 不一致"
             )
         channel = mapped
     if channel is None:
@@ -599,25 +612,53 @@ class DahuaNetSdkClient:
         settings: Settings,
         *,
         sdk: DahuaSdkLibrary | None = None,
+        nvr: DahuaNvrConfig | None = None,
     ):
         self.settings = settings
+        self.nvr = nvr or settings.dahua_nvr_list[0]
         self._injected_sdk = sdk
         self._channel_map_cache: dict[str, int] | None = None
         self._channel_map_error: str | None = None
         try:
-            self._channel_map_cache = parse_channel_map(settings.dahua_nvr_channel_map)
+            self._channel_map_cache = parse_channel_map(
+                self.nvr.channel_map, env_name=self.nvr.channel_map_env
+            )
         except ValueError as exc:
             self._channel_map_error = str(exc)
 
     # ---------- 状态 ----------
 
     @property
+    def nvr_id(self) -> str:
+        return self.nvr.id
+
+    @property
+    def name(self) -> str:
+        return self.nvr.name
+
+    @property
+    def host(self) -> str:
+        return self.nvr.host
+
+    @property
+    def port(self) -> int:
+        return self.nvr.port
+
+    @property
+    def tz_offset(self) -> str:
+        return self.nvr.tz_offset
+
+    @property
+    def stream_type(self) -> str:
+        return self.nvr.stream_type
+
+    @property
     def missing_environment(self) -> list[str]:
-        return self.settings.missing_dahua_env()
+        return self.nvr.missing_environment()
 
     @property
     def configured(self) -> bool:
-        return self.settings.dahua_nvr_configured
+        return self.nvr.configured
 
     @property
     def sdk_dir(self) -> Path:
@@ -637,14 +678,16 @@ class DahuaNetSdkClient:
             raise ValueError(self._channel_map_error)
         if self._channel_map_cache is None:
             self._channel_map_cache = parse_channel_map(
-                self.settings.dahua_nvr_channel_map
+                self.nvr.channel_map, env_name=self.nvr.channel_map_env
             )
         return dict(self._channel_map_cache)
 
     def resolve_channel(self, payload: Mapping[str, Any]) -> tuple[int, str | None]:
         if self._channel_map_error:
             raise ValueError(self._channel_map_error)
-        return resolve_channel_selection(payload, self.channel_map)
+        return resolve_channel_selection(
+            payload, self.channel_map, env_name=self.nvr.channel_map_env
+        )
 
     def _display_sdk_dir(self) -> str:
         try:
@@ -678,20 +721,23 @@ class DahuaNetSdkClient:
         except ValueError:
             channel_map = {}
         return {
+            "nvr_id": self.nvr.id,
+            "nvr_name": self.nvr.name,
             "configured": configured,
             "ready": ready,
             "missing": missing,
             "sdk_available": sdk_available,
             "sdk_dir": self._display_sdk_dir(),
-            "host": self.settings.dahua_nvr_host,
-            "port": self.settings.dahua_nvr_port,
+            "host": self.nvr.host,
+            "port": self.nvr.port,
             "timeout_sec": self.settings.dahua_nvr_timeout_sec,
             "download_timeout_sec": self.settings.dahua_download_timeout_sec,
             "download_max_sec": self.settings.dahua_download_max_sec,
             "download_max_mb": self.settings.dahua_download_max_mb,
-            "tz_offset": self.settings.dahua_nvr_tz_offset,
-            "stream_type": self.settings.dahua_nvr_stream_type,
+            "tz_offset": self.nvr.tz_offset,
+            "stream_type": self.nvr.stream_type,
             "channel_map": channel_map,
+            "channel_map_env": self.nvr.channel_map_env,
             "sdk_reference": OFFICIAL_SDK_REFERENCE,
             "message": message,
         }
@@ -717,10 +763,10 @@ class DahuaNetSdkClient:
         device_info = NET_DEVICEINFO_Ex()
         error = ctypes.c_int(0)
         login_id = sdk.dll.CLIENT_LoginEx2(
-            _ansi_bytes(self.settings.dahua_nvr_host),
-            int(self.settings.dahua_nvr_port),
-            _ansi_bytes(self.settings.dahua_nvr_username),
-            _ansi_bytes(self.settings.dahua_nvr_password),
+            _ansi_bytes(self.nvr.host),
+            int(self.nvr.port),
+            _ansi_bytes(self.nvr.username),
+            _ansi_bytes(self.nvr.password),
             0,  # EM_LOGIN_SPAC_CAP_TYPE.TCP
             None,
             ctypes.pointer(device_info),
@@ -731,7 +777,7 @@ class DahuaNetSdkClient:
             # 旧自定义结构体输出 nError 在部分版本下可能不可靠。
             code = sdk.last_error() or int(error.value)
             raise DahuaApiError(
-                f"登录大华 NVR 失败（{self.settings.dahua_nvr_host}:{self.settings.dahua_nvr_port}）："
+                f"登录大华 NVR 失败（{self.nvr.host}:{self.nvr.port}）："
                 f"{friendly_sdk_error(code)}",
                 code=code,
             )
@@ -837,8 +883,10 @@ class DahuaNetSdkClient:
                     }
                 )
             return {
-                "host": self.settings.dahua_nvr_host,
-                "port": self.settings.dahua_nvr_port,
+                "nvr_id": self.nvr.id,
+                "nvr_name": self.nvr.name,
+                "host": self.nvr.host,
+                "port": self.nvr.port,
                 "channel_count": count,
                 "device_type": int(info.nDVRType),
                 "disk_count": int(info.nDiskNum),
@@ -884,12 +932,12 @@ class DahuaNetSdkClient:
     ) -> dict[str, Any]:
         if channel < 0:
             raise ValueError("channel 不能为负数")
-        stream = (stream_type or self.settings.dahua_nvr_stream_type or "main").lower()
+        stream = (stream_type or self.nvr.stream_type or "main").lower()
         if stream not in STREAM_TYPE_VALUES:
             raise ValueError("stream_type 仅支持 main 或 sub")
         started = time.perf_counter()
-        start_nt = to_net_time(start, self.settings.dahua_nvr_tz_offset)
-        end_nt = to_net_time(end, self.settings.dahua_nvr_tz_offset)
+        start_nt = to_net_time(start, self.nvr.tz_offset)
+        end_nt = to_net_time(end, self.nvr.tz_offset)
         with self._session() as (sdk, login_id, _info):
             self._set_stream_type(sdk, login_id, stream)
             records = (NET_RECORDFILE_INFO * _MAX_RECORDS)()
@@ -912,6 +960,8 @@ class DahuaNetSdkClient:
                 code = sdk.last_error()
                 if (int(code) & 0xFFFFFFFF) == 0x80000018:
                     return {
+                        "nvr_id": self.nvr.id,
+                        "nvr_name": self.nvr.name,
                         "channel": int(channel),
                         "stream_type": stream,
                         "records": [],
@@ -925,12 +975,14 @@ class DahuaNetSdkClient:
             result: list[dict[str, Any]] = []
             for index in range(total):
                 item = self._record_to_dict(
-                    records[index], self.settings.dahua_nvr_tz_offset
+                    records[index], self.nvr.tz_offset
                 )
                 if item is not None:
                     result.append(item)
             result.sort(key=lambda rec: (rec["start_time"], rec["name"]))
             return {
+                "nvr_id": self.nvr.id,
+                "nvr_name": self.nvr.name,
                 "channel": int(channel),
                 "stream_type": stream,
                 "records": result,
@@ -965,13 +1017,13 @@ class DahuaNetSdkClient:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             dest.unlink()
-        stream = (stream_type or self.settings.dahua_nvr_stream_type or "main").lower()
+        stream = (stream_type or self.nvr.stream_type or "main").lower()
         if stream not in STREAM_TYPE_VALUES:
             raise ValueError("stream_type 仅支持 main 或 sub")
         timeout = int(timeout_sec or self.settings.dahua_download_timeout_sec)
         size_limit = int(max_bytes or self.settings.dahua_download_max_bytes)
-        start_nt = to_net_time(start, self.settings.dahua_nvr_tz_offset)
-        end_nt = to_net_time(end, self.settings.dahua_nvr_tz_offset)
+        start_nt = to_net_time(start, self.nvr.tz_offset)
+        end_nt = to_net_time(end, self.nvr.tz_offset)
         ctx = _DownloadContext()
         callback_key = _register_callback(ctx)
         handle = 0
@@ -1084,3 +1136,183 @@ class DahuaNetSdkClient:
             "stream_type": stream,
             "stopped": stopped,
         }
+
+
+class DahuaNetSdkPool:
+    """多台大华 NVR：共享 SDK，按 nvr_id 路由到各自客户端/通道映射。单台时全部旧接口免 nvr_id 兼容。"""
+
+    def __init__(self, settings: Settings, *, sdk: DahuaSdkLibrary | None = None):
+        self.settings = settings
+        self._clients: dict[str, DahuaNetSdkClient] = {}
+        for config in settings.dahua_nvr_list:
+            self._clients[config.id] = DahuaNetSdkClient(
+                settings, sdk=sdk, nvr=config
+            )
+
+    @classmethod
+    def from_client(cls, client: DahuaNetSdkClient) -> "DahuaNetSdkPool":
+        pool = cls.__new__(cls)
+        pool.settings = client.settings
+        pool._clients = {client.nvr_id: client}
+        return pool
+
+    @property
+    def clients(self) -> list[DahuaNetSdkClient]:
+        return list(self._clients.values())
+
+    @property
+    def nvr_ids(self) -> list[str]:
+        return list(self._clients.keys())
+
+    @property
+    def configured(self) -> bool:
+        return any(client.configured for client in self._clients.values())
+
+    @property
+    def sdk_available(self) -> bool:
+        if not self._clients:
+            return False
+        first = next(iter(self._clients.values()))
+        return first.sdk_available
+
+    @property
+    def missing_environment(self) -> list[str]:
+        if len(self._clients) == 1:
+            return next(iter(self._clients.values())).missing_environment
+        missing: list[str] = []
+        for client in self._clients.values():
+            for key in client.missing_environment:
+                if key not in missing:
+                    missing.append(key)
+        return missing
+
+    def select_client(self, nvr_id: str | None = None) -> DahuaNetSdkClient:
+        key = str(nvr_id or "").strip().lower()
+        if not key:
+            if len(self._clients) == 1:
+                return next(iter(self._clients.values()))
+            raise ValueError(
+                "已配置多台大华 NVR，请传入 nvr_id（可选："
+                + ", ".join(self._clients.keys())
+                + "）"
+            )
+        client = self._clients.get(key)
+        if client is None:
+            raise ValueError(
+                f"未找到大华 NVR：{nvr_id}；可选："
+                + (", ".join(self._clients.keys()) or "无")
+            )
+        return client
+
+    def resolve_channel(
+        self, payload: Mapping[str, Any]
+    ) -> tuple[str, int, str | None]:
+        client = self.select_client(payload.get("nvr_id"))
+        channel, channel_id = client.resolve_channel(payload)
+        return client.nvr_id, channel, channel_id
+
+    def resolve_target(
+        self, payload: Mapping[str, Any]
+    ) -> tuple[DahuaNetSdkClient, int, str | None]:
+        client = self.select_client(payload.get("nvr_id"))
+        if not client.configured:
+            raise DahuaNotConfiguredError(client.missing_environment)
+        if not client.sdk_available:
+            status = client.status()
+            raise DahuaSdkUnavailableError(
+                status.get("message")
+                or "未找到大华 NetSDK（dhnetsdk.dll），请按 README 安装官方 SDK"
+            )
+        channel, channel_id = client.resolve_channel(payload)
+        return client, channel, channel_id
+
+    def status(self, nvr_id: str | None = None) -> dict[str, Any]:
+        if str(nvr_id or "").strip():
+            return self.select_client(nvr_id).status()
+        statuses = [client.status() for client in self._clients.values()]
+        if not statuses:
+            return {
+                "configured": False,
+                "ready": False,
+                "missing": ["DAHUA_NVR_HOST", "DAHUA_NVR_USERNAME", "DAHUA_NVR_PASSWORD"],
+                "sdk_available": False,
+                "nvrs": [],
+                "nvr_count": 0,
+                "default_nvr_id": None,
+                "message": "未配置大华 NVR 直连（DAHUA_NVR_HOST / DAHUA_NVR_USERNAME / DAHUA_NVR_PASSWORD）：请在项目根目录 .env 中设置后重启服务；未配置时不影响原 NVR/本地功能",
+            }
+        if len(statuses) == 1:
+            main = dict(statuses[0])
+            main["nvrs"] = statuses
+            main["nvr_count"] = 1
+            main["default_nvr_id"] = statuses[0]["nvr_id"]
+            return main
+        primary = next(
+            (
+                item
+                for item in statuses
+                if item.get("nvr_id") == DEFAULT_DAHUA_NVR_ID
+            ),
+            statuses[0],
+        )
+        main = dict(primary)
+        main["configured"] = any(item["configured"] for item in statuses)
+        main["ready"] = any(item["ready"] for item in statuses)
+        main["sdk_available"] = all(item["sdk_available"] for item in statuses)
+        main["missing"] = [] if main["configured"] else primary["missing"]
+        if not main["configured"]:
+            main["message"] = (
+                "未配置大华 NVR 直连（请设置 DAHUA_NVR_<ID>_HOST / _USERNAME / _PASSWORD，"
+                "或旧 DAHUA_NVR_HOST / _USERNAME / _PASSWORD）：请在项目根目录 .env 中设置后重启服务"
+            )
+        elif not main["ready"]:
+            not_ready = next((item for item in statuses if not item["ready"]), primary)
+            main["message"] = not_ready.get("message")
+        else:
+            main["message"] = None
+        main["nvrs"] = statuses
+        main["nvr_count"] = len(statuses)
+        main["default_nvr_id"] = None
+        return main
+
+    def list_channels(self, nvr_id: str | None = None) -> dict[str, Any]:
+        return self.select_client(nvr_id).list_channels()
+
+    def query_records(
+        self,
+        channel: int,
+        start: datetime,
+        end: datetime,
+        *,
+        stream_type: str | None = None,
+        nvr_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.select_client(nvr_id).query_records(
+            channel, start, end, stream_type=stream_type
+        )
+
+    def download_by_time(
+        self,
+        channel: int,
+        start: datetime,
+        end: datetime,
+        dest_path: str | Path,
+        *,
+        stream_type: str | None = None,
+        progress_cb: Any = None,
+        cancel_event: threading.Event | None = None,
+        timeout_sec: int | None = None,
+        max_bytes: int | None = None,
+        nvr_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.select_client(nvr_id).download_by_time(
+            channel,
+            start,
+            end,
+            dest_path,
+            stream_type=stream_type,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            timeout_sec=timeout_sec,
+            max_bytes=max_bytes,
+        )

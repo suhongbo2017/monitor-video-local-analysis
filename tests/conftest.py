@@ -253,9 +253,12 @@ class FakeDahuaDll:
             if error_ptr is not None:
                 error_ptr.contents.value = self.sdk.fail_login_code
             return 0
+        profile = self.sdk.nvr_profiles.get(bytes(ip), {})
+        login_id = int(profile.get("login_id", 1001))
+        self.sdk.profile_by_login[login_id] = profile
         try:
             info = device_ptr.contents
-            info.nChanNum = self.sdk.channel_count
+            info.nChanNum = int(profile.get("channel_count", self.sdk.channel_count))
             info.nDVRType = 1
             info.nDiskNum = 4
             info.nAlarmInPortNum = 2
@@ -263,7 +266,7 @@ class FakeDahuaDll:
             info.sSerialNumber = b"FAKE-SERIAL-001"
         except Exception:
             pass
-        return 1001
+        return login_id
 
     def CLIENT_Logout(self, login_id):
         self.sdk.logout_calls.append(int(login_id))
@@ -384,7 +387,10 @@ class FakeDahuaDll:
             return 0
         import json as _json
 
-        titles = self.sdk.channel_titles[: self.sdk.channel_count]
+        profile = self.sdk.profile_by_login.get(int(login_id), {})
+        all_titles = profile.get("channel_titles", self.sdk.channel_titles)
+        count = int(profile.get("channel_count", self.sdk.channel_count))
+        titles = all_titles[:count]
         payload = _json.dumps(
             {"id": 3348, "params": {"table": [{"Name": name} for name in titles]}},
             ensure_ascii=False,
@@ -399,7 +405,10 @@ class FakeDahuaDll:
         if self.sdk.fail_query_channel_name:
             self.sdk._last_error = 0x8000000B
             return 0
-        titles = self.sdk.channel_titles[: self.sdk.channel_count]
+        profile = self.sdk.profile_by_login.get(int(login_id), {})
+        all_titles = profile.get("channel_titles", self.sdk.channel_titles)
+        count = int(profile.get("channel_count", self.sdk.channel_count))
+        titles = all_titles[:count]
         raw = b"".join(name.encode("gbk")[:31].ljust(32, b"\x00") for name in titles)
         ctypes.memmove(buffer_ptr, raw, len(raw))
         if count_ptr is not None:
@@ -421,6 +430,8 @@ class FakeDahuaSdk:
         self.channel_titles: list[str] = ["大门入口", "仓库A", "仓库B", "仓库C", "通道E", "通道F", "通道G", "通道H"]
         self.channel_title_config_calls: list[tuple[int, bytes, int]] = []
         self.query_channel_name_calls: list[tuple[int, int]] = []
+        self.nvr_profiles: dict[bytes, dict[str, Any]] = {}
+        self.profile_by_login: dict[int, dict[str, Any]] = {}
         self.download_bytes = 2048
         self.login_calls: list[tuple[Any, ...]] = []
         self.logout_calls: list[int] = []
