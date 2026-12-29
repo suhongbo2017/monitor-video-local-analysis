@@ -19,6 +19,7 @@ from app.dahua_netsdk import (
     friendly_sdk_error,
     net_time_to_datetime,
     parse_channel_map,
+    parse_channel_titles_json,
     parse_dahua_time,
     resolve_channel_selection,
     to_net_time,
@@ -129,6 +130,31 @@ def test_status_missing_config_and_sdk(tmp_path: Path):
         client2.list_channels()
 
 
+def test_channel_title_json_and_fallback(tmp_path: Path):
+    titles = parse_channel_titles_json(
+        '{"params":{"table":[{"Name":"成品仓2"},{"Name":"3F仓库"}]}}'.encode("utf-8")
+    )
+    assert titles == ["成品仓2", "3F仓库"]
+    assert parse_channel_titles_json(
+        '{"params":{"table":{"2":{"Name":"C"},"0":{"Name":"A"},"1":{"Name":"B"}}}}'.encode("utf-8")
+    ) == ["A", "B", "C"]
+    assert parse_channel_titles_json(b"not json") == []
+
+    settings = build_settings(
+        tmp_path,
+        DAHUA_NVR_HOST="192.168.1.50",
+        DAHUA_NVR_USERNAME="admin",
+        DAHUA_NVR_PASSWORD="secret-password",
+    )
+    fake = FakeDahuaSdk(channel_count=3)
+    fake.fail_channel_title_config = True
+    client = DahuaNetSdkClient(settings, sdk=fake)
+    channels = client.list_channels()
+    assert [item["name"] for item in channels["channels"]] == ["大门入口", "仓库A", "仓库B"]
+    assert fake.query_channel_name_calls
+    assert fake.logout_calls == [1001]
+
+
 def test_fake_sdk_channels_query_and_errors(tmp_path: Path):
     settings = build_settings(
         tmp_path,
@@ -146,9 +172,12 @@ def test_fake_sdk_channels_query_and_errors(tmp_path: Path):
     assert channels["serial_number"] == "FAKE-SERIAL-001"
     assert channels["channels"][0] == {
         "channel": 0,
-        "name": "通道 0（gb-ch1）",
+        "name": "大门入口",
         "channel_id": "gb-ch1",
     }
+    assert channels["channels"][1]["name"] == "仓库A"
+    assert channels["channels"][1]["channel_id"] == "gb-ch2"
+    assert fake.channel_title_config_calls == [(1001, b"ChannelTitle", -1)]
     assert fake.logout_calls == [1001]
 
     start = parse_dahua_time("2026-12-29T04:00:00Z", settings)

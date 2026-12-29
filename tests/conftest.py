@@ -373,6 +373,39 @@ class FakeDahuaDll:
         self.sdk.stop_download_calls.append(int(value))
         return 1
 
+    def CLIENT_GetNewDevConfig(
+        self, login_id, command, channel, buffer_ptr, size, error_ptr, wait_time, reserved
+    ):
+        self.sdk.channel_title_config_calls.append((int(login_id), command, int(channel)))
+        if self.sdk.fail_channel_title_config:
+            self.sdk._last_error = 0x8000000B
+            if error_ptr is not None:
+                error_ptr.contents.value = 0x8000000B
+            return 0
+        import json as _json
+
+        titles = self.sdk.channel_titles[: self.sdk.channel_count]
+        payload = _json.dumps(
+            {"id": 3348, "params": {"table": [{"Name": name} for name in titles]}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        buffer_ptr.value = payload
+        if error_ptr is not None:
+            error_ptr.contents.value = 0
+        return 1
+
+    def CLIENT_QueryChannelName(self, login_id, buffer_ptr, max_len, count_ptr, wait_time):
+        self.sdk.query_channel_name_calls.append((int(login_id), int(max_len)))
+        if self.sdk.fail_query_channel_name:
+            self.sdk._last_error = 0x8000000B
+            return 0
+        titles = self.sdk.channel_titles[: self.sdk.channel_count]
+        raw = b"".join(name.encode("gbk")[:31].ljust(32, b"\x00") for name in titles)
+        ctypes.memmove(buffer_ptr, raw, len(raw))
+        if count_ptr is not None:
+            count_ptr.contents.value = len(titles)
+        return 1
+
 
 class FakeDahuaSdk:
     """DahuaSdkLibrary 的测试替身。"""
@@ -383,6 +416,11 @@ class FakeDahuaSdk:
         self.fail_login_code = 0
         self.fail_query_code = 0
         self.fail_download_start = 0
+        self.fail_channel_title_config = False
+        self.fail_query_channel_name = False
+        self.channel_titles: list[str] = ["大门入口", "仓库A", "仓库B", "仓库C", "通道E", "通道F", "通道G", "通道H"]
+        self.channel_title_config_calls: list[tuple[int, bytes, int]] = []
+        self.query_channel_name_calls: list[tuple[int, int]] = []
         self.download_bytes = 2048
         self.login_calls: list[tuple[Any, ...]] = []
         self.logout_calls: list[int] = []

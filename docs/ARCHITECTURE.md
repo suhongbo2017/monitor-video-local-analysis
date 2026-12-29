@@ -67,7 +67,7 @@ FastAPI (app/main.py)
 | 模块 | 职责 |
 | --- | --- |
 | `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径与范围校验，`gb28181_configured` / `missing_gb28181_env()`、`dahua_nvr_configured` / `missing_dahua_env()`；用户名与密码不参与 `repr` |
-| `app/dahua_netsdk.py` | 大华设备网络 SDK ctypes 封装：官方结构体（NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex）、`DahuaSdkLibrary`（dhnetsdk.dll 加载/CLIENT_InitEx/绑定）、`DahuaNetSdkClient`（登录、通道计数、`CLIENT_QueryRecordFile`、`CLIENT_DownloadByTimeEx` 回调进度/超时/大小/取消、`CLIENT_StopDownload`）、NVR 本地时间与 UTC 转换、通道映射、错误码中文化；凭据只从 settings 读取且不进错误 |
+| `app/dahua_netsdk.py` | 大华设备网络 SDK ctypes 封装：官方结构体（NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex）、`DahuaSdkLibrary`（dhnetsdk.dll 加载/CLIENT_InitEx/绑定）、`DahuaNetSdkClient`（登录、通道计数与通道名称：`CLIENT_GetNewDevConfig("ChannelTitle", -1)` JSON / 回退 `CLIENT_QueryChannelName`、`CLIENT_QueryRecordFile`、`CLIENT_DownloadByTimeEx` 回调进度/超时/大小/取消、`CLIENT_StopDownload`）、NVR 本地时间与 UTC 转换、通道映射、错误码中文化；凭据只从 settings 读取且不进错误 |
 | `app/mibeenvr.py` | MiBeeNvr HTTP 客户端：Basic Auth、超时/错误映射、响应归一化、ID 校验、录制文件流式下载、删除录像并复核（API/SSH 兜底）、NVR 历史录像索引/回放下载开始/状态/停止；异常不含凭据 |
 | `app/remote_files.py` | 通过本机 SSH（沿用隧道 host/user/ssh 二进制）校验/兜底删除 VPS 录像文件；仅允许 `MIBEENVR_REMOTE_STORAGE_DIR` 下视频扩展名文件 |
 | `app/storage.py` | 本地 `data/videos/` 占用统计、1GB 硬上限淘汰、分析成功后删除源视频（保留结果/缩略图/帧/标注图）；`delete_video_completely` 删除视频归属源文件/缩略图/抽帧/标注图与 DB 记录（路径越界/非归属路径跳过，文件删除失败保持 DB 不变） |
@@ -136,7 +136,7 @@ FastAPI (app/main.py)
 | GET | `/api/tasks/{task_id}` | 任务状态/进度/消息/结果/错误 |
 | GET | `/api/gb28181/status` | 恒 200：`{configured, base_url, default_record_seconds, max_record_seconds, recording_wait_sec, timeout_sec, history_timeout_sec, history_timeout_margin_sec, history_timeout_max_sec, history_max_fetch_sec, missing[], message}`；**绝不返回用户名/密码** |
 | GET | `/api/dahua/status` | 恒 200：`{configured, ready, missing[], sdk_available, sdk_dir, host, port, timeout_sec, download_timeout_sec, download_max_sec, download_max_mb, tz_offset, stream_type, channel_map, sdk_reference, message}`；**绝不返回用户名/密码** |
-| GET | `/api/dahua/channels` | 登录大华 NVR 读取通道数/通道列表（映射 GB 通道 ID）；未配置/缺 DLL 503、登录/网络错误 502 |
+| GET | `/api/dahua/channels` | 登录大华 NVR 读取通道数/通道列表（含 NVR 定义的通道名 `name` 与映射的 GB 通道 ID；通道名优先 `ChannelTitle` JSON、回退 `CLIENT_QueryChannelName`）；未配置/缺 DLL 503、登录/网络错误 502 |
 | GET | `/api/dahua/records` | `channel`（0–1023）或 `channel_id`（需映射）+ `start`/`end`（RFC3339 或 NVR 本地时间）+ `stream_type=main|sub`；`CLIENT_QueryRecordFile` 返回 `{channel, channel_id, start, end, stream_type, count, records[], elapsed_ms}` |
 | POST | `/api/dahua/download` | JSON `{channel?|channel_id?, start, end, stream_type?, auto_analyze?, ...分析选项}`；返回 202 `dahua_download` 任务；后台 `CLIENT_DownloadByTimeEx` → `.dav` → `remux_dav_to_mp4` → 登记 `source=dahua_netsdk` → 可选分析 |
 | GET | `/api/gb28181/channels` | 读取 MiBeeNvr 设备与通道：`{configured, devices[], channels[], count}`；未配置 503、上游错误 502 |
@@ -241,8 +241,8 @@ FastAPI (app/main.py)
 
 ### 9.3 测试与验证边界
 
-- `tests/test_dahua_netsdk.py`：NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex 大小（24/196/100）、本地/UTC 转换、通道映射与选择、配置校验、状态/缺失配置/缺 SDK、fake SDK 通道/查询/过滤无录像/登录错误/下载回调结束/停止/失败清理/大小上限、真实官方 DLL 加载与登录失败错误脱敏。
+- `tests/test_dahua_netsdk.py`：NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex 大小（24/196/100）、本地/UTC 转换、通道映射与选择、通道名称 JSON 解析（`params.table[].Name`，列表/对象/非法）及 `CLIENT_QueryChannelName` 回退、配置校验、状态/缺失配置/缺 SDK、fake SDK 通道/查询/过滤无录像/登录错误/下载回调结束/停止/失败清理/大小上限、真实官方 DLL 加载与登录失败错误脱敏。
 - `tests/test_dahua_api.py`：未配置接口 503、缺 SDK 503、通道/录像查询、参数校验、登录错误 502、无需真实 NVR 的下载→转封装（测试 mock remux）→登记→假检测器分析全链路、`auto_analyze=false`、失败任务/脱敏。
 - `tests/test_dahua_activity.py`：`source=auto` 优先直连、分块结果/缓存复用、无录像分块、未配置 503、无映射 400。
 - 真实验证（本机）：官方 `dhnetsdk.dll` 可加载，端口 1 登录快速失败返回可读错误；官方示例包自带 DAV 样本（69,079 字节，4s 640×480 H.264）经 `remux_dav_to_mp4` 无损转封装（0.091s）、再经真实 YOLO11n 模型分析（4 帧、平均 39.54ms/帧、0 人形）成功；`ffmpeg -i sample.dav` 识别 `dhav`/H.264/A-law。
-- **未实测边界**：本机局域网未发现可达的大华 NVR（官方 SDK 广播搜索无设备），也没有真实 NVR 账号密码，因此 `CLIENT_QueryRecordFile`/`CLIENT_DownloadByTimeEx` 对真实 NVR 的调用与真实下载速度未实机联调；只能通过 fake DLL 回调路径与单独 DAV 转换/分析验证。部署到含局域网 NVR 的环境后按 5.4.1 配置即可实测 `download.speed_ratio`，不得把本地复制样本的模拟速度当作 NVR 实测速度。
+- **实测边界**：官方 SDK 广播搜索未发现大华 NVR；后在用户配置真实局域网 NVR 后已验证登录、64 个通道名称读取（`ChannelTitle` JSON，约 514ms）与 `CLIENT_QueryRecordFile` 录像查询（映射通道 0 查到 3 段录像）。`CLIENT_DownloadByTimeEx` 真实下载与 `download.speed_ratio` 尚未实测，只能通过 fake DLL 回调路径与单独 DAV 转换/分析验证；部署到真实 NVR 环境后按 5.4.1 配置即可实测，不得把本地复制样本的模拟速度当作 NVR 实测速度。

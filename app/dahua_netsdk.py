@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import json
 import logging
 import os
 import re
@@ -335,6 +336,41 @@ def _ansi_bytes(value: str) -> bytes:
         return text.encode("utf-8")
 
 
+def parse_channel_titles_json(raw: bytes) -> list[str]:
+    """解析 CLIENT_GetNewDevConfig('ChannelTitle', -1) 的 JSON：params.table[].Name。"""
+    data = bytes(raw or b"").split(b"\x00", 1)[0].strip()
+    if not data:
+        return []
+    payload: Any = None
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            payload = json.loads(data.decode(encoding))
+            break
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+    if not isinstance(payload, dict):
+        return []
+    params = payload.get("params")
+    table = params.get("table") if isinstance(params, dict) else payload.get("table")
+    if isinstance(table, dict):
+        keys = list(table.keys())
+        if keys and all(str(key).isdigit() for key in keys):
+            keys.sort(key=lambda key: int(key))
+        items = [table[key] for key in keys]
+    elif isinstance(table, list):
+        items = table
+    else:
+        return []
+    titles: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            name = item.get("Name", item.get("name", ""))
+        else:
+            name = item
+        titles.append("" if name is None else str(name).strip())
+    return titles
+
+
 def parse_channel_map(raw: str | None) -> dict[str, int]:
     """解析 DAHUA_NVR_CHANNEL_MAP：`gb_id=0,gb_id2=1`。"""
     text = str(raw or "").strip()
@@ -491,6 +527,25 @@ class DahuaSdkLibrary:
             ctypes.POINTER(ctypes.c_int),
         ]
         dll.CLIENT_GetDownloadPos.restype = ctypes.c_int
+        dll.CLIENT_GetNewDevConfig.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        dll.CLIENT_GetNewDevConfig.restype = ctypes.c_int
+        dll.CLIENT_QueryChannelName.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+        ]
+        dll.CLIENT_QueryChannelName.restype = ctypes.c_int
 
     def init(self, connect_timeout_sec: int = 15) -> None:
         with self._init_lock:
@@ -708,18 +763,76 @@ class DahuaNetSdkClient:
 
     # ---------- 设备/通道 ----------
 
+    def _channel_titles(
+        self, sdk: DahuaSdkLibrary, login_id: int, count: int
+    ) -> list[str]:
+        """读取 NVR 中定义的通道名称；优先官方 ChannelTitle JSON，失败回退旧接口。"""
+        timeout_ms = max(1000, min(10000, int(self.settings.dahua_nvr_timeout_sec * 1000)))
+        dll = sdk.dll
+        if hasattr(dll, "CLIENT_GetNewDevConfig"):
+            buf_size = 512 * 1024
+            buf = ctypes.create_string_buffer(buf_size)
+            error = ctypes.c_int(0)
+            try:
+                ok = dll.CLIENT_GetNewDevConfig(
+                    login_id,
+                    b"ChannelTitle",
+                    -1,
+                    buf,
+                    buf_size,
+                    ctypes.pointer(error),
+                    timeout_ms,
+                    None,
+                )
+            except Exception as exc:  # pragma: no cover - 不同 SDK 版本缺符号时回退
+                logger.warning("大华 NetSDK ChannelTitle 配置调用异常：%s", type(exc).__name__)
+                ok = 0
+            if ok:
+                names = parse_channel_titles_json(buf.raw.split(b"\0", 1)[0])
+                if names:
+                    return names
+                logger.warning("大华 NetSDK ChannelTitle 返回内容无法解析，尝试 CLIENT_QueryChannelName")
+            else:
+                logger.warning(
+                    "大华 NetSDK 读取 ChannelTitle 失败（%s），尝试 CLIENT_QueryChannelName",
+                    friendly_sdk_error(sdk.last_error() or int(error.value)),
+                )
+        if not hasattr(dll, "CLIENT_QueryChannelName"):
+            return []
+        slots = max(1, max(count, 256))
+        buf = ctypes.create_string_buffer(32 * slots)
+        returned = ctypes.c_int(0)
+        try:
+            ok = dll.CLIENT_QueryChannelName(
+                login_id, buf, len(buf), ctypes.pointer(returned), timeout_ms
+            )
+        except Exception as exc:  # pragma: no cover
+            logger.warning("大华 NetSDK CLIENT_QueryChannelName 调用异常：%s", type(exc).__name__)
+            return []
+        if not ok:
+            return []
+        raw = buf.raw
+        total = min(int(returned.value), count if count > 0 else int(returned.value), slots)
+        names = []
+        for index in range(total):
+            chunk = raw[index * 32 : (index + 1) * 32].split(b"\0", 1)[0]
+            names.append(decode_native_text(chunk))
+        return names
+
     def list_channels(self) -> dict[str, Any]:
         started = time.perf_counter()
-        with self._session() as (_sdk, _login_id, info):
+        with self._session() as (sdk, login_id, info):
             count = max(0, int(info.nChanNum))
+            titles = self._channel_titles(sdk, login_id, count)
             reverse = {value: key for key, value in self.channel_map.items()}
             channels = []
             for index in range(count):
                 mapped_id = reverse.get(index)
+                title = titles[index].strip() if index < len(titles) and titles[index] else ""
                 channels.append(
                     {
                         "channel": index,
-                        "name": f"通道 {index}" + (f"（{mapped_id}）" if mapped_id else ""),
+                        "name": title or f"通道 {index}",
                         "channel_id": mapped_id,
                     }
                 )
