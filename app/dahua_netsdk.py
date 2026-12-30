@@ -165,6 +165,39 @@ class NET_DEVICEINFO_Ex(ctypes.Structure):
     ]
 
 
+class NET_SNAP_PARAMS(ctypes.Structure):
+    _fields_ = [
+        ("Channel", ctypes.c_uint32),
+        ("Quality", ctypes.c_uint32),
+        ("ImageSize", ctypes.c_uint32),
+        ("mode", ctypes.c_uint32),
+        ("InterSnap", ctypes.c_uint32),
+        ("CmdSerial", ctypes.c_uint32),
+        ("Reserved", ctypes.c_uint32 * 4),
+    ]
+
+
+class NET_IN_SNAP_PIC_TO_FILE_PARAM(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("stuParam", NET_SNAP_PARAMS),
+        ("szFilePath", ctypes.c_char * 260),
+    ]
+
+
+class NET_OUT_SNAP_PIC_TO_FILE_PARAM(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("szPicBuf", ctypes.c_void_p),
+        ("dwPicBufLen", ctypes.c_uint32),
+        ("dwPicBufRetLen", ctypes.c_uint32),
+    ]
+
+
+# CLIENT_SnapPictureToFile 的 JPEG 缓冲区上限（单帧 720p/1080p 通常 < 1MB）
+SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
+
+
 class _DownloadContext:
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -559,6 +592,13 @@ class DahuaSdkLibrary:
             ctypes.c_int,
         ]
         dll.CLIENT_QueryChannelName.restype = ctypes.c_int
+        dll.CLIENT_SnapPictureToFile.argtypes = [
+            ctypes.c_int64,
+            ctypes.POINTER(NET_IN_SNAP_PIC_TO_FILE_PARAM),
+            ctypes.POINTER(NET_OUT_SNAP_PIC_TO_FILE_PARAM),
+            ctypes.c_int,
+        ]
+        dll.CLIENT_SnapPictureToFile.restype = ctypes.c_int
 
     def init(self, connect_timeout_sec: int = 15) -> None:
         with self._init_lock:
@@ -864,6 +904,112 @@ class DahuaNetSdkClient:
             chunk = raw[index * 32 : (index + 1) * 32].split(b"\0", 1)[0]
             names.append(decode_native_text(chunk))
         return names
+
+    def _snapshot_channel_once(
+        self,
+        sdk: DahuaSdkLibrary,
+        login_id: int,
+        channel: int,
+        timeout_ms: int,
+    ) -> bytes:
+        dll = sdk.dll
+        if not hasattr(dll, "CLIENT_SnapPictureToFile"):
+            raise DahuaApiError("当前大华 NetSDK 不支持 CLIENT_SnapPictureToFile 抓图接口")
+        buf = ctypes.create_string_buffer(SNAPSHOT_MAX_BYTES)
+        in_param = NET_IN_SNAP_PIC_TO_FILE_PARAM()
+        in_param.dwSize = ctypes.sizeof(NET_IN_SNAP_PIC_TO_FILE_PARAM)
+        in_param.stuParam.Channel = int(channel)
+        in_param.stuParam.Quality = 4
+        in_param.stuParam.ImageSize = 2
+        in_param.stuParam.mode = 0
+        in_param.szFilePath = b""
+        out_param = NET_OUT_SNAP_PIC_TO_FILE_PARAM()
+        out_param.dwSize = ctypes.sizeof(NET_OUT_SNAP_PIC_TO_FILE_PARAM)
+        out_param.szPicBuf = ctypes.cast(buf, ctypes.c_void_p)
+        out_param.dwPicBufLen = SNAPSHOT_MAX_BYTES
+        out_param.dwPicBufRetLen = 0
+        ok = dll.CLIENT_SnapPictureToFile(
+            int(login_id),
+            ctypes.byref(in_param),
+            ctypes.byref(out_param),
+            int(timeout_ms),
+        )
+        if not ok:
+            code = sdk.last_error()
+            raise DahuaApiError(
+                f"抓图失败（通道 {channel}）：{friendly_sdk_error(code)}", code=code
+            )
+        size = int(out_param.dwPicBufRetLen)
+        if size <= 0 or size > SNAPSHOT_MAX_BYTES:
+            raise DahuaApiError(f"抓图失败（通道 {channel}）：设备未返回有效图片")
+        data = buf.raw[:size]
+        if not data.startswith(b"\xff\xd8"):
+            raise DahuaApiError(f"抓图失败（通道 {channel}）：返回内容不是 JPEG 图片")
+        return data
+
+    def capture_channel_snapshots(
+        self,
+        channels: list[int] | None = None,
+        *,
+        stream_type: str | None = None,
+        timeout_ms: int | None = None,
+        on_result: Any = None,
+    ) -> list[dict[str, Any]]:
+        """一次登录，按顺序抓取指定通道的实时单帧（默认全部通道）。"""
+        if channels is not None:
+            channels = [int(ch) for ch in channels]
+            if any(ch < 0 for ch in channels):
+                raise ValueError("channel 不能为负数")
+        stream = (stream_type or self.nvr.stream_type or "main").lower()
+        if stream not in STREAM_TYPE_VALUES:
+            raise ValueError("stream_type 仅支持 main 或 sub")
+        # 单通道抓图超时：在线通道通常 100~300ms；离线通道按 1.5s 放弃，避免 64 路顺序截取被离线口拖到数分钟。
+        wait_ms = int(
+            timeout_ms
+            if timeout_ms is not None
+            else max(800, min(1500, int(self.settings.dahua_nvr_timeout_sec * 1000)))
+        )
+        results: list[dict[str, Any]] = []
+        with self._session() as (sdk, login_id, info):
+            selected = (
+                list(channels)
+                if channels is not None
+                else list(range(max(0, int(info.nChanNum))))
+            )
+            self._set_stream_type(sdk, login_id, stream)
+            for channel in selected:
+                started = time.perf_counter()
+                data: bytes | None = None
+                error: str | None = None
+                try:
+                    data = self._snapshot_channel_once(
+                        sdk, login_id, channel, wait_ms
+                    )
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                item: dict[str, Any] = {
+                    "channel": channel,
+                    "status": "ok" if data is not None else "error",
+                    "data": data,
+                    "error": error,
+                    "elapsed_ms": elapsed_ms,
+                }
+                if on_result is not None:
+                    on_result(item)
+                results.append(
+                    {
+                        "channel": channel,
+                        "status": item["status"],
+                        "error": error,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+        return {
+            "stream_type": stream,
+            "channel_count": len(results),
+            "results": results,
+        }
 
     def list_channels(self) -> dict[str, Any]:
         started = time.perf_counter()

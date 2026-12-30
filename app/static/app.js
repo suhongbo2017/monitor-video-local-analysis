@@ -28,6 +28,7 @@
     results: { title: "检测结果", sub: "分析摘要 + 前端筛选/分页 + 时间轴式逐帧结果 + 帧详情抽屉", apis: ["GET /api/videos/{id}/results", "GET /api/videos/{id}/export"] },
     gb: { title: "国标取流录制", sub: "单路 INVITE / 定时录制 / 手动 BYE / 录制片段下载导入", apis: ["POST /api/gb28181/channels/{id}/capture", "GET /api/gb28181/channels"] },
     dahua: { title: "大华直连", sub: "局域网 NVR NetSDK 直连：浏览通道、按时间查询录像并快速下载转封装分析", apis: ["GET /api/dahua/status", "GET /api/dahua/channels", "GET /api/dahua/records", "POST /api/dahua/download"] },
+    preview: { title: "通道预览", sub: "刷新时通过大华 NetSDK 对所选录像机全部通道各截取一帧 JPEG（非实时视频），一次只截取一台录像机", apis: ["POST /api/dahua/preview/capture", "GET /api/dahua/preview/jobs/{job_id}", "GET /api/dahua/preview/latest", "GET /api/dahua/preview/image/{nvr_id}/{channel}"] },
     nvr: { title: "NVR 已保存录像", sub: "查询设备侧录像索引并拉取（回放/下载）分析，单次最多 120 秒", apis: ["GET /api/gb28181/channels/{id}/records", "POST /api/gb28181/channels/{id}/records/fetch"] },
     activity: { title: "活动回放", sub: "按需扫描有人活动的时间段（1 fps · ≤24h · 相邻 ≤30s 已合并）· 原始 MP4 页内播放 / 任意时间段下载（不进入视频库）", apis: ["GET /api/activity/segments", "POST /api/activity/scans", "POST /api/activity/play", "POST /api/gb28181/channels/{id}/download"] },
     config: { title: "配置", sub: "大华 NVR 连接配置：页面保存自动写入项目根目录 .env 并热加载生效（密码不回显）", apis: ["GET /api/dahua/config", "PUT /api/dahua/config"] },
@@ -79,6 +80,7 @@
     },
     gb: { records: null },
     dahua: { status: null, nvrId: "", channels: [], records: [], query: null, loading: false, channelsLoading: false, channelsLoadedFor: "" },
+    preview: { nvrId: "", streamType: "main", jobId: null, timer: null, data: null, loading: false, loadingFor: "", uploadedAt: "" },
     configEditor: { loading: false, loaded: false, error: "", data: null, rows: [] },
     nvr: { records: [], query: null, loading: false },
     act: {
@@ -437,6 +439,7 @@
       initDahuaDefaults();
       ensureDahuaChannels();
     }
+    if (view === "preview") ensurePreviewLoaded();
     if (view === "config") loadDahuaConfigEditor();
     if (view === "activity") updateDownloadEstimate();
   }
@@ -445,6 +448,7 @@
     renderTopStatus();
     if (state.view === "overview") { renderOverview(); return; }
     if (state.view === "config") { renderDahuaConfigEditor(); return; }
+    if (state.view === "preview") { renderPreviewState(); return; }
     renderLibrary();
     if (state.view === "results") renderResults();
     if (state.view === "gb") renderGbStatus((state.config && state.config.gb28181) || {});
@@ -581,8 +585,10 @@
     renderGbStatus(config.gb28181 || {});
     if (config.dahua) state.dahua.status = config.dahua;
     renderDahuaNvrs();
+    renderPreviewNvrs();
     initDahuaDefaults();
     if (state.view === "dahua") renderDahuaState();
+    if (state.view === "preview") renderPreviewState();
     if (!state.act.customStart || !state.act.customEnd) initActivityRanges();
     renderActivityConfig();
   }
@@ -2240,7 +2246,9 @@
       state.dahua.status = status;
       if (state.config) state.config.dahua = status;
       renderDahuaNvrs();
+      renderPreviewNvrs();
       renderDahuaState();
+      if (state.view === "preview") renderPreviewState();
       return status;
     } catch (err) {
       const box = $("dahuaBanner");
@@ -2296,6 +2304,312 @@
     const key = `${nvrId}:${cur.host}:${cur.port}`;
     if ((state.dahua.channels || []).length && state.dahua.channelsLoadedFor === key) return;
     await loadDahuaChannels();
+  }
+
+  // ---------------- 大华通道画面预览（每次刷新截取全部通道一帧） ----------------
+
+  function previewNvrStatus(nvrId) {
+    return dahuaNvrStatus(nvrId || state.preview.nvrId);
+  }
+  function renderPreviewNvrs() {
+    const sel = $("previewNvr");
+    if (!sel) return;
+    const list = dahuaNvrList();
+    const prev = sel.value || state.preview.nvrId;
+    if (!list.length) {
+      sel.innerHTML = `<option value="">未配置大华 NVR</option>`;
+      state.preview.nvrId = "";
+      return;
+    }
+    sel.innerHTML = list.map((n) => `<option value="${esc(n.nvr_id)}">${esc(dahuaNvrLabel(n))}</option>`).join("");
+    if (prev && list.some((n) => String(n.nvr_id) === String(prev))) sel.value = prev;
+    else {
+      const ready = list.find((n) => n.ready);
+      sel.value = ready ? ready.nvr_id : list[0].nvr_id;
+    }
+    const changed = state.preview.nvrId !== sel.value;
+    state.preview.nvrId = sel.value;
+    if (changed && $("previewStream")) {
+      const cur = previewNvrStatus(sel.value);
+      $("previewStream").value = cur && cur.stream_type === "sub" ? "sub" : "main";
+      state.preview.streamType = $("previewStream").value;
+    }
+  }
+  function previewCardHtml(c) {
+    const status = c.status || "pending";
+    const name = c.name || `通道 ${c.channel}`;
+    const nvrId = state.preview.data && state.preview.data.nvr_id ? state.preview.data.nvr_id : state.preview.nvrId;
+    const thumb = (status === "ok" && c.image_url)
+      ? `<img src="${esc(c.image_url)}" alt="${esc(name)}" loading="lazy" draggable="false">`
+      : `<div class="preview-placeholder">${status === "error" ? "截取失败" : "等待截取…"}</div>`;
+    let timeText = "排队中";
+    if (status === "ok") {
+      timeText = (c.captured_at ? fmtIso(c.captured_at) : "已截取") + (c.elapsed_ms != null ? ` · ${fmtNum(c.elapsed_ms, 0)} ms` : "");
+    } else if (status === "error") {
+      timeText = c.error || "截取失败";
+    }
+    const idText = c.channel_id || `SDK 通道 ${c.channel}`;
+    return `<div class="preview-thumb">${thumb}<span class="preview-ch">#${esc(c.channel)}</span>${status === "ok" ? '<span class="preview-zoom-hint">点击放大</span>' : ""}</div>
+      <div class="preview-meta"><strong class="preview-name" title="${esc(name)}">${esc(name)}</strong><span class="preview-id" title="${esc(idText)}">${esc(idText)}</span><span class="preview-time">${esc(timeText)}</span></div>`;
+  }
+  function renderPreviewProgress() {
+    const data = state.preview.data;
+    const wrap = $("previewProgressWrap");
+    if (!wrap) return;
+    if (!data || data.status !== "running") {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    const total = Number(data.total || 0);
+    const done = Number(data.completed || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    if ($("previewProgressBar")) $("previewProgressBar").style.width = `${pct}%`;
+    if ($("previewProgressText")) {
+      const cur = data.current_channel != null ? ` · 当前通道 #${data.current_channel}` : "";
+      $("previewProgressText").textContent = `正在截取：${done}/${total}（成功 ${Number(data.succeeded || 0)}，失败 ${Number(data.failed || 0)}）${cur}`;
+    }
+  }
+  function setPreviewSummary(html, kind) {
+    const box = $("previewSummary");
+    if (!box) return;
+    if (!html) { box.className = "alert hidden"; box.innerHTML = ""; return; }
+    box.className = "alert " + (kind === "ok" ? "ok" : kind === "err" ? "err" : "info");
+    box.innerHTML = html;
+  }
+  function renderPreviewSummary() {
+    const data = state.preview.data;
+    if (!data) { setPreviewSummary("", ""); return; }
+    const nvrName = data.nvr_name || data.nvr_id || state.preview.nvrId || "大华 NVR";
+    if (data.status === "running") {
+      setPreviewSummary(`正在截取「${esc(nvrName)}」全部通道画面，请稍候；一次只允许一台录像机截取。`, "info");
+    } else if (data.status === "completed") {
+      setPreviewSummary(`已完成「${esc(nvrName)}」画面刷新：成功 ${esc(data.succeeded ?? 0)} / ${esc(data.total ?? 0)} 个通道${Number(data.failed || 0) ? `，失败 ${esc(data.failed)} 个` : ""}${data.elapsed_ms != null ? `，耗时 ${esc(fmtNum(data.elapsed_ms, 0))} ms` : ""}${data.captured_at ? ` · ${esc(fmtIso(data.captured_at))}` : ""}。`, "ok");
+    } else if (data.status === "failed") {
+      setPreviewSummary(`「${esc(nvrName)}」画面刷新失败：${esc(data.error || "所有通道均截取失败")}`, "err");
+    } else {
+      setPreviewSummary("", "");
+    }
+  }
+  function renderPreviewGrid() {
+    const grid = $("previewGrid");
+    if (!grid) return;
+    const data = state.preview.data;
+    const nvrId = state.preview.nvrId || "";
+    if (!data || (data.nvr_id && nvrId && String(data.nvr_id) !== String(nvrId))) {
+      grid.innerHTML = `<div class="hint preview-empty">选择录像机后点击「刷新画面（截取全部通道）」。</div>`;
+      grid.dataset.previewNvr = nvrId;
+      if ($("previewCountHint")) $("previewCountHint").textContent = "";
+      return;
+    }
+    const channels = Array.isArray(data.channels) ? data.channels : [];
+    if (!channels.length) {
+      grid.innerHTML = `<div class="hint preview-empty">${data.status === "running" ? "正在读取通道列表…" : "尚未截取画面。点击「刷新画面（截取全部通道）」开始。"}</div>`;
+      if ($("previewCountHint")) $("previewCountHint").textContent = "";
+      return;
+    }
+    if (grid.dataset.previewNvr !== nvrId) {
+      grid.innerHTML = "";
+      grid.dataset.previewNvr = nvrId;
+    }
+    grid.querySelectorAll(".preview-empty").forEach((el) => el.remove());
+    const seen = new Set();
+    channels.forEach((c) => {
+      seen.add(String(c.channel));
+      const sig = `${c.status || "pending"}|${c.image_url || ""}|${c.error || ""}|${c.captured_at || ""}`;
+      let card = grid.querySelector(`[data-preview-card="${c.channel}"]`);
+      if (!card) {
+        card = document.createElement("article");
+        card.className = "preview-card";
+        card.dataset.previewCard = String(c.channel);
+        grid.appendChild(card);
+      }
+      if (card.dataset.sig === sig) return;
+      card.dataset.sig = sig;
+      card.dataset.status = c.status || "pending";
+      card.innerHTML = previewCardHtml(c);
+    });
+    Array.from(grid.children).forEach((el) => {
+      if (el.dataset && el.dataset.previewCard && !seen.has(el.dataset.previewCard)) el.remove();
+    });
+    if ($("previewCountHint")) {
+      const total = Number(data.total || channels.length);
+      const succeeded = Number(data.succeeded ?? channels.filter((c) => c.status === "ok").length);
+      $("previewCountHint").textContent = `共 ${total} 个通道 · 已截取 ${succeeded} 个${data.elapsed_ms != null && data.status !== "running" ? ` · 耗时 ${fmtNum(data.elapsed_ms, 0)} ms` : ""}`;
+    }
+  }
+  function renderPreviewState() {
+    renderPreviewNvrs();
+    const cur = previewNvrStatus(state.preview.nvrId);
+    const list = dahuaNvrList();
+    const ready = Boolean(cur && cur.ready);
+    const pill = $("previewPill");
+    const data = state.preview.data;
+    if (pill) {
+      if (state.preview.loading || (data && data.status === "running")) {
+        pill.className = "pill info";
+        pill.textContent = "截取中";
+      } else if (data && data.status === "completed") {
+        pill.className = "pill ok";
+        pill.textContent = `已截取 ${data.succeeded ?? 0}/${data.total ?? 0}`;
+      } else if (data && data.status === "failed") {
+        pill.className = "pill err";
+        pill.textContent = "截取失败";
+      } else {
+        pill.className = "pill";
+        pill.textContent = "未截取";
+      }
+    }
+    const banner = $("previewBanner");
+    if (banner) {
+      if (!list.length || !cur) {
+        banner.className = "alert err";
+        banner.textContent = "未配置大华 NVR：请在「配置」页新增录像机并保存（自动写入 .env），或按 README 配置 DAHUA_NVR_* 后重启服务。";
+      } else if (!ready) {
+        banner.className = "alert err";
+        banner.textContent = `当前录像机「${cur.nvr_name || cur.nvr_id}」未就绪：${cur.message || "请检查 NVR 地址/账号密码与官方 NetSDK 是否已安装。"}`;
+      } else {
+        banner.className = "alert ok";
+        banner.innerHTML = `已就绪：<strong>${esc(cur.nvr_name || cur.nvr_id)}（${esc(cur.host || "-")}:${esc(cur.port || 37777)}）</strong> · 点击「刷新画面（截取全部通道）」将依次截取全部通道的一帧图片；同一时间只允许一台录像机截取。`;
+      }
+    }
+    const capBtn = $("previewCapture");
+    const busy = Boolean(state.preview.loading) || Boolean(data && data.status === "running" && state.preview.jobId);
+    if (capBtn) {
+      capBtn.disabled = !ready || busy;
+      capBtn.textContent = busy ? "截取中…" : "刷新画面（截取全部通道）";
+    }
+    const nvrSel = $("previewNvr");
+    if (nvrSel) nvrSel.disabled = busy;
+    const streamSel = $("previewStream");
+    if (streamSel) streamSel.disabled = busy;
+    renderPreviewProgress();
+    renderPreviewSummary();
+    renderPreviewGrid();
+  }
+  async function loadPreviewLatest(nvrId) {
+    if (!nvrId) return;
+    try {
+      const data = await api(`/api/dahua/preview/latest?nvr_id=${encodeURIComponent(nvrId)}`);
+      if (state.preview.nvrId !== nvrId) return;
+      state.preview.data = data && data.nvr_id ? data : null;
+      const cur = previewNvrStatus(nvrId);
+      state.preview.loadedFor = cur ? `${nvrId}:${cur.host}:${cur.port}` : nvrId;
+      renderPreviewState();
+    } catch (err) {
+      if (state.preview.nvrId !== nvrId) return;
+      setPreviewSummary(`读取预览失败：${esc(err.message)}`, "err");
+    }
+  }
+  async function ensurePreviewLoaded() {
+    if (!state.dahua.status) await loadDahuaStatus();
+    renderPreviewNvrs();
+    renderPreviewState();
+    const cur = previewNvrStatus(state.preview.nvrId);
+    if (!cur || !cur.ready) return;
+    if (state.preview.jobId || state.preview.loading) return;
+    const key = `${state.preview.nvrId}:${cur.host}:${cur.port}`;
+    if (state.preview.loadedFor === key) return;
+    await loadPreviewLatest(state.preview.nvrId);
+  }
+  function clearPreviewTimer() {
+    if (state.preview.timer) {
+      clearTimeout(state.preview.timer);
+      state.preview.timer = null;
+    }
+  }
+  async function startPreviewCapture() {
+    if (state.preview.loading || state.preview.jobId) return;
+    const nvrId = state.preview.nvrId;
+    const cur = previewNvrStatus(nvrId);
+    if (!cur || !cur.ready) { toast("大华 NVR 未就绪，请先在「配置」页完成配置", "err"); return; }
+    const stream = $("previewStream") ? $("previewStream").value : "main";
+    state.preview.streamType = stream;
+    state.preview.loading = true;
+    clearPreviewTimer();
+    setPreviewSummary(`正在提交截取任务（${esc(cur.nvr_name || nvrId)} 全部通道）…`, "info");
+    renderPreviewState();
+    try {
+      const res = await api("/api/dahua/preview/capture", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nvr_id: nvrId, stream_type: stream }),
+      });
+      const job = res.job || {};
+      state.preview.jobId = res.job_id || job.job_id || null;
+      state.preview.data = job;
+      renderPreviewState();
+      if (state.preview.jobId) pollPreviewJob(state.preview.jobId, nvrId);
+      else { state.preview.loading = false; renderPreviewState(); }
+    } catch (err) {
+      state.preview.loading = false;
+      state.preview.jobId = null;
+      setPreviewSummary(`刷新画面失败：${esc(err.message)}`, "err");
+      toast("刷新画面失败：" + err.message, "err");
+      renderPreviewState();
+    }
+  }
+  async function pollPreviewJob(jobId, nvrId) {
+    if (state.preview.jobId !== jobId) return;
+    try {
+      const res = await api(`/api/dahua/preview/jobs/${encodeURIComponent(jobId)}`);
+      if (state.preview.jobId !== jobId) return;
+      const job = res.job || {};
+      state.preview.data = job;
+      renderPreviewState();
+      if (job.status === "running") {
+        state.preview.timer = setTimeout(() => pollPreviewJob(jobId, nvrId), 500);
+        return;
+      }
+      state.preview.jobId = null;
+      state.preview.loading = false;
+      clearPreviewTimer();
+      const ok = job.status === "completed";
+      toast(
+        ok
+          ? `画面截取完成：成功 ${job.succeeded ?? 0}/${job.total ?? 0} 个通道${job.failed ? `，失败 ${job.failed} 个` : ""}`
+          : `画面截取失败：${job.error || "所有通道均截取失败"}`,
+        ok ? "ok" : "err"
+      );
+      renderPreviewState();
+      if (state.preview.nvrId === nvrId) loadPreviewLatest(nvrId);
+    } catch (err) {
+      if (state.preview.jobId !== jobId) return;
+      state.preview.jobId = null;
+      state.preview.loading = false;
+      clearPreviewTimer();
+      setPreviewSummary(`获取截取进度失败：${esc(err.message)}`, "err");
+      toast("获取截取进度失败：" + err.message, "err");
+      renderPreviewState();
+    }
+  }
+  function openPreviewLightbox(channel) {
+    const data = state.preview.data;
+    const channels = (data && Array.isArray(data.channels)) ? data.channels : [];
+    const item = channels.find((c) => Number(c.channel) === Number(channel));
+    if (!item || item.status !== "ok" || !item.image_url) return;
+    const box = $("previewLightbox");
+    if (!box) return;
+    const name = item.name || `通道 ${item.channel}`;
+    if ($("previewLightboxTitle")) $("previewLightboxTitle").textContent = `${name} · 通道 #${item.channel}`;
+    if ($("previewLightboxSub")) {
+      $("previewLightboxSub").textContent = [
+        data.nvr_name || data.nvr_id || "",
+        item.channel_id || `SDK 通道 ${item.channel}`,
+        item.captured_at ? fmtIso(item.captured_at) : "",
+      ].filter(Boolean).join(" · ");
+    }
+    if ($("previewLightboxImg")) $("previewLightboxImg").src = item.image_url;
+    if ($("previewLightboxOpen")) $("previewLightboxOpen").href = item.image_url;
+    box.classList.remove("hidden");
+    if ($("previewLightboxClose")) { try { $("previewLightboxClose").focus(); } catch (err) { /* ignore */ } }
+  }
+  function closePreviewLightbox() {
+    const box = $("previewLightbox");
+    if (!box) return;
+    box.classList.add("hidden");
+    if ($("previewLightboxImg")) $("previewLightboxImg").removeAttribute("src");
+    if ($("previewLightboxOpen")) $("previewLightboxOpen").href = "#";
   }
   async function queryDahuaRecords() {
     let channel, startIso, endIso, streamType, nvrId, nvrName;
@@ -2607,6 +2921,7 @@
         state.dahua.records = [];
         state.dahua.query = null;
         renderDahuaNvrs();
+        renderPreviewNvrs();
       } catch (_) { /* 状态刷新失败不影响已保存结果 */ }
       renderDahuaConfigEditor();
       setConfigResult(`已保存并写入 <code>${esc(data.env_file || ".env")}</code>，已热加载生效：共 ${esc((data.nvrs || []).length)} 台录像机。`, "ok");
@@ -4233,6 +4548,16 @@
         renderDahuaState();
         ensureDahuaChannels();
         break;
+      case "previewNvr":
+        state.preview.nvrId = t.value;
+        state.preview.data = null;
+        state.preview.loadedFor = "";
+        renderPreviewState();
+        loadPreviewLatest(t.value);
+        break;
+      case "previewStream":
+        state.preview.streamType = t.value;
+        break;
       case "actSource":
       case "actDahuaNvr":
         renderActivityNvrPicker();
@@ -4270,6 +4595,11 @@
 
   function handleKeydown(ev) {
     if (ev.key !== "Escape") return;
+    if ($("previewLightbox") && !$("previewLightbox").classList.contains("hidden")) {
+      closePreviewLightbox();
+      ev.preventDefault();
+      return;
+    }
     if (state.modal.open) {
       if (!state.modal.busy) { closeModal(); ev.preventDefault(); }
       return;
@@ -4316,6 +4646,26 @@
       if (status) toast("已刷新大华直连状态", status.ready ? "ok" : "err");
     });
     if ($("dahuaLoadChannels")) $("dahuaLoadChannels").addEventListener("click", loadDahuaChannels);
+    if ($("previewReload")) $("previewReload").addEventListener("click", async () => {
+      await loadDahuaStatus();
+      state.preview.loadedFor = "";
+      await ensurePreviewLoaded();
+      toast("已刷新通道预览状态", "ok");
+    });
+    if ($("previewCapture")) $("previewCapture").addEventListener("click", startPreviewCapture);
+    if ($("previewGrid")) $("previewGrid").addEventListener("click", (ev) => {
+      const target = ev.target;
+      if (!(target instanceof Element)) return;
+      const card = target.closest("[data-preview-card]");
+      if (!card || card.dataset.status !== "ok") return;
+      openPreviewLightbox(Number(card.dataset.previewCard));
+    });
+    if ($("previewLightbox")) {
+      $("previewLightbox").addEventListener("click", (ev) => {
+        if (ev.target === $("previewLightbox")) closePreviewLightbox();
+      });
+    }
+    if ($("previewLightboxClose")) $("previewLightboxClose").addEventListener("click", closePreviewLightbox);
     if ($("dahuaQueryRecords")) $("dahuaQueryRecords").addEventListener("click", queryDahuaRecords);
     if ($("dahuaUseLastHour")) $("dahuaUseLastHour").addEventListener("click", () => {
       resetDahuaRange();

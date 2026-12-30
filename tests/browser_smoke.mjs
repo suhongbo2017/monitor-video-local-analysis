@@ -6,7 +6,7 @@
  *   node tests/browser_smoke.mjs http://127.0.0.1:8000 <截图输出路径.png>
  *
  * 覆盖：
- *   1. 10 模块标签切换、概览 KPI/健康/存储真实数据、全局提示、缓存破坏版本与 Cache-Control；
+ *   1. 可见模块标签切换（默认收敛 8 模块 / 恢复全部 11 模块）、概览 KPI/健康/存储真实数据、全局提示、缓存破坏版本与 Cache-Control；
  *   2. 视频库卡片“⋯”菜单视口钳制、重命名弹窗校验与真实 PATCH、XSS 转义、删除取消/确认与真实 DELETE + 存储刷新；
  *   3. 检测结果摘要/筛选/分页/帧详情抽屉/上一帧下一帧（前端筛选分页）；
  *   4. 活动回放文案与上限校验（不自动扫描）；任务中心类型选项；
@@ -343,17 +343,18 @@ async function main() {
       })()`);
       const hiddenViews = initial.hiddenViews || [];
       const legacyVisible = !hiddenViews.includes("gb") && !hiddenViews.includes("nvr") && !hiddenViews.includes("activity");
-      const expectedTabs = legacyVisible ? 10 : 7;
+      const expectedTabs = legacyVisible ? 11 : 8;
       const visibleViews = legacyVisible
-        ? ["overview", "import", "library", "results", "gb", "dahua", "nvr", "activity", "config", "tasks"]
-        : ["overview", "import", "library", "results", "dahua", "config", "tasks"];
+        ? ["overview", "import", "library", "results", "gb", "dahua", "preview", "nvr", "activity", "config", "tasks"]
+        : ["overview", "import", "library", "results", "dahua", "preview", "config", "tasks"];
+      assert(initial.tabs.includes("预览"), `顶部缺少通道预览标签：${JSON.stringify(initial.tabs)}`);
       assert(initial.tabs.length === expectedTabs, `可见模块标签数量应为 ${expectedTabs}，实际 ${initial.tabs.length}`);
       if (!legacyVisible) {
         assert(!initial.tabs.includes("国标录制") && !initial.tabs.includes("NVR 录像") && !initial.tabs.includes("活动回放"), `隐藏模块仍出现在顶部：${JSON.stringify(initial.tabs)}`);
         assert(initial.notices.includes("流量只走大华局域网 SDK + 本地分析，不走乐橙"), "收敛后的全局流量提示缺失");
         assert(!initial.overviewHealth.includes("国标接口"), "隐藏国标后概览仍展示国标接口");
       } else {
-        assert(initial.tabs.includes("配置") && initial.tabs.includes("大华直连"), `恢复模式标签不完整：${JSON.stringify(initial.tabs)}`);
+        assert(initial.tabs.includes("配置") && initial.tabs.includes("大华直连") && initial.tabs.includes("预览"), `恢复模式标签不完整：${JSON.stringify(initial.tabs)}`);
       }
       assert(initial.notices.includes("服务端不存录像 · 本地存储 ≤1GB · 用完即删"), "全局存储提示缺失");
       assert(initial.overviewStorage.includes("已用") && initial.overviewStorage.includes("剩余") && initial.overviewStorage.includes("源视频文件"), `概览存储卡不完整：${initial.overviewStorage}`);

@@ -26,6 +26,7 @@ UI_VIEW_KEYS = (
     "results",
     "gb",
     "dahua",
+    "preview",
     "nvr",
     "activity",
     "config",

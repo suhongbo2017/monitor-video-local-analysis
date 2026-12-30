@@ -34,6 +34,11 @@ from .dahua_netsdk import (
     DahuaNotConfiguredError,
     DahuaSdkUnavailableError,
 )
+from .dahua_preview import (
+    DahuaPreviewBusyError,
+    DahuaPreviewNotFoundError,
+    DahuaPreviewService,
+)
 from .db import Database
 from .detector import DetectorManager, model_status
 from .media import MediaError, ffmpeg_version, resolve_ffmpeg
@@ -54,6 +59,7 @@ from .schemas import (
     AnalyzeRequest,
     DahuaConfigUpdateRequest,
     DahuaDownloadRequest,
+    DahuaPreviewCaptureRequest,
     GbCaptureRequest,
     GbHistoryFetchRequest,
     GbImportRequest,
@@ -240,6 +246,7 @@ def create_app(
     )
     importer: VideoImporter = pipeline.importer
     activity = ActivityService(pipeline)
+    preview = DahuaPreviewService(settings, dahua_client)
     tunnel: MiBeeNvrTunnel | None = None
     if settings.mibeenvr_tunnel_enabled:
         tunnel = MiBeeNvrTunnel(
@@ -308,6 +315,7 @@ def create_app(
     app.state.activity = activity
     app.state.mibee_client = mibee_client
     app.state.dahua_client = dahua_client
+    app.state.preview = preview
     app.state.detector_manager = detector_manager
     app.state.task_manager = task_manager
     app.state.storage = pipeline.storage
@@ -340,6 +348,7 @@ def create_app(
             if secret
         )
         activity.settings = settings
+        preview.settings = settings
         task_manager.update_secrets(
             [
                 secret
@@ -354,6 +363,7 @@ def create_app(
         ]
         app.state.settings = settings
         app.state.dahua_client = dahua_client
+        app.state.preview = preview
 
     def dahua_http_error(exc: BaseException) -> HTTPException | None:
         message = redact_text(str(exc), secrets=stats_secrets, limit=500)
@@ -1141,7 +1151,63 @@ def create_app(
             },
         )
 
-    # ---------------- 大华 NetSDK 局域网直连（快速回放/下载） ----------------
+    # ---------------- 大华 NetSDK 局域网直连（快速回放/下载/通道预览） ----------------
+
+    @app.post("/api/dahua/preview/capture", status_code=202)
+    def dahua_preview_capture(
+        req: DahuaPreviewCaptureRequest | None = Body(default=None),
+    ) -> JSONResponse:
+        payload = dump_model(req) if req is not None else {}
+        try:
+            job = preview.start_capture(
+                str(payload.get("nvr_id") or ""),
+                str(payload.get("stream_type") or ""),
+            )
+        except DahuaPreviewBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_dahua_error(exc)
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job["job_id"], "status": job["status"], "job": job},
+        )
+
+    @app.get("/api/dahua/preview/jobs/{job_id}")
+    def dahua_preview_job(job_id: str) -> dict[str, Any]:
+        try:
+            job = preview.get_job(job_id)
+        except DahuaPreviewNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"job": job}
+
+    @app.get("/api/dahua/preview/latest")
+    def dahua_preview_latest(nvr_id: str = Query("")) -> dict[str, Any]:
+        try:
+            return preview.latest(nvr_id)
+        except (DahuaNetSdkError, ValueError) as exc:
+            raise_dahua_error(exc)
+            raise
+
+    @app.get("/api/dahua/preview/image/{nvr_id}/{channel}")
+    def dahua_preview_image(nvr_id: str, channel: int) -> FileResponse:
+        if channel < 0 or channel > 1023:
+            raise HTTPException(status_code=404, detail="预览图片不存在")
+        try:
+            target = preview.image_path(nvr_id, channel)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="预览图片不存在")
+        return FileResponse(
+            target,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/dahua/status")
     def dahua_status_route() -> dict[str, Any]:

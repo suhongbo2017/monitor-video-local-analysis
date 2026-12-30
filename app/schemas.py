@@ -73,6 +73,11 @@ class DahuaConfigUpdateRequest(BaseModel):
     nvrs: list[DahuaNvrConfigInput] = Field(default_factory=list)
 
 
+class DahuaPreviewCaptureRequest(BaseModel):
+    nvr_id: str = ""
+    stream_type: str = ""
+
+
 class DahuaDownloadRequest(AnalyzeRequest):
     nvr_id: str = ""
     channel: int | None = None

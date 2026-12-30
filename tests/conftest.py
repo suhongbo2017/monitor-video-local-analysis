@@ -404,6 +404,37 @@ class FakeDahuaDll:
             error_ptr.contents.value = 0
         return 1
 
+    def CLIENT_SnapPictureToFile(self, login_id, in_ptr, out_ptr, wait_time):
+        from app.dahua_netsdk import (
+            NET_IN_SNAP_PIC_TO_FILE_PARAM,
+            NET_OUT_SNAP_PIC_TO_FILE_PARAM,
+        )
+
+        in_obj = getattr(in_ptr, "_obj", None)
+        if in_obj is None:
+            in_obj = ctypes.cast(
+                in_ptr, ctypes.POINTER(NET_IN_SNAP_PIC_TO_FILE_PARAM)
+            ).contents
+        out_obj = getattr(out_ptr, "_obj", None)
+        if out_obj is None:
+            out_obj = ctypes.cast(
+                out_ptr, ctypes.POINTER(NET_OUT_SNAP_PIC_TO_FILE_PARAM)
+            ).contents
+        channel = int(in_obj.stuParam.Channel)
+        self.sdk.snapshot_calls.append((int(login_id), channel, int(wait_time)))
+        if self.sdk.snapshot_delay_sec:
+            time.sleep(self.sdk.snapshot_delay_sec)
+        if channel in self.sdk.fail_snapshot_channels:
+            self.sdk._last_error = self.sdk.fail_snapshot_code
+            return 0
+        data = self.sdk.snapshot_image(channel)
+        if len(data) > int(out_obj.dwPicBufLen) or not out_obj.szPicBuf:
+            self.sdk._last_error = 0x80000007
+            return 0
+        ctypes.memmove(int(out_obj.szPicBuf), data, len(data))
+        out_obj.dwPicBufRetLen = len(data)
+        return 1
+
     def CLIENT_QueryChannelName(self, login_id, buffer_ptr, max_len, count_ptr, wait_time):
         self.sdk.query_channel_name_calls.append((int(login_id), int(max_len)))
         if self.sdk.fail_query_channel_name:
@@ -431,6 +462,12 @@ class FakeDahuaSdk:
         self.fail_download_start = 0
         self.fail_channel_title_config = False
         self.fail_query_channel_name = False
+        self.snapshot_calls: list[tuple[int, int, int]] = []
+        self.fail_snapshot_channels: set[int] = set()
+        self.fail_snapshot_code = 0x80000007
+        self.snapshot_payloads: dict[int, bytes] = {}
+        self.snapshot_delay_sec = 0.0
+        self.login_seen: list[int] = []
         self.channel_titles: list[str] = ["大门入口", "仓库A", "仓库B", "仓库C", "通道E", "通道F", "通道G", "通道H"]
         self.channel_title_config_calls: list[tuple[int, bytes, int]] = []
         self.query_channel_name_calls: list[tuple[int, int]] = []
@@ -463,6 +500,11 @@ class FakeDahuaSdk:
             },
         ]
         self.dll = FakeDahuaDll(self)
+
+    def snapshot_image(self, channel: int) -> bytes:
+        if channel in self.snapshot_payloads:
+            return self.snapshot_payloads[channel]
+        return b"\xff\xd8\xff\xe0FAKE-JPEG-" + f"ch{channel:04d}".encode("ascii") + b"\xff\xd9"
 
     def init(self, connect_timeout_sec: int = 15) -> None:
         self.init_calls = getattr(self, "init_calls", 0) + 1
