@@ -21,6 +21,7 @@ from app.config import Settings  # noqa: E402
 _ENV_KEYS = (
     "APP_HOST",
     "APP_PORT",
+    "AUTH_SESSION_TTL_HOURS",
     "DATA_DIR",
     "IMPORT_ALLOWED_ROOTS",
     "FRAME_FPS",

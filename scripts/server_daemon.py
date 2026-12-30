@@ -169,6 +169,10 @@ def main() -> int:
         env = os.environ.copy()
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUNBUFFERED", "1")
+        # 服务监听配置以项目 .env 为准，避免终端/父进程残留 APP_HOST 覆盖配置页更改；
+        # 端口由 start.ps1 -Port / daemon --port 显式传入。
+        env.pop("APP_HOST", None)
+        env["APP_PORT"] = str(port)
         creationflags = 0
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

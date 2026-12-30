@@ -524,6 +524,31 @@ td.actions-cell{white-space:nowrap}
   .field-wide{grid-column:auto}
 }
 
+/* 管理员登录 / 访问安全 */
+body.auth-gate-open{overflow:hidden}
+.auth-chip{font-size:12px}
+.auth-gate{
+  position:fixed;inset:0;z-index:140;display:flex;align-items:center;justify-content:center;padding:18px;
+  background:radial-gradient(900px 520px at 18% 8%,rgba(54,87,224,.2),transparent 60%),linear-gradient(160deg,#eef4ff 0%,#f8faff 58%,#eef3fb 100%);
+  overflow-y:auto;
+}
+.auth-card{
+  width:min(430px,100%);background:#fff;border:1px solid var(--line);border-radius:20px;
+  box-shadow:0 28px 80px rgba(20,38,82,.18);padding:26px 24px 22px;display:flex;flex-direction:column;gap:14px;
+}
+.auth-brand{display:flex;align-items:center;gap:11px}
+.auth-brand strong{display:block;font-size:15px;line-height:1.2}
+.auth-brand span{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+.auth-card h2{font-size:20px;letter-spacing:-.02em;margin-top:2px}
+.auth-card .btn-primary{width:100%;min-height:40px;font-size:13.5px}
+.auth-card .field input{min-height:40px}
+.auth-card .hint{margin:0}
+.auth-card #authLocked{word-break:break-word}
+@media (max-width:680px){
+  .auth-gate{padding:10px}
+  .auth-card{padding:20px 16px 18px;border-radius:16px}
+}
+
 /* 通道画面预览 */
 .preview-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
 .preview-card{background:#fff;border:1px solid var(--line);border-radius:13px;overflow:hidden;box-shadow:0 2px 8px rgba(20,40,80,.04);min-width:0}

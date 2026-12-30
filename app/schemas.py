@@ -57,6 +57,19 @@ class NvrDownloadRequest(BaseModel):
     end: str = ""
 
 
+class AuthPasswordRequest(BaseModel):
+    password: str = Field(repr=False)
+
+
+class AuthChangePasswordRequest(BaseModel):
+    current_password: str = Field(repr=False)
+    new_password: str = Field(repr=False)
+
+
+class NetworkConfigRequest(BaseModel):
+    mode: str
+
+
 class DahuaNvrConfigInput(BaseModel):
     nvr_id: str
     name: str = ""

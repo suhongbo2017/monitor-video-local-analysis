@@ -6,11 +6,12 @@ import csv
 import io
 import json
 import logging
+import math
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -21,6 +22,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .activity import ActivityConflictError, ActivityService, ResourceNotFoundError
+from .auth import AuthError, AuthManager, SESSION_COOKIE
 from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .dahua_config_store import (
     build_dahua_config_payload,
@@ -42,6 +44,7 @@ from .dahua_preview import (
 from .db import Database
 from .detector import DetectorManager, model_status
 from .media import MediaError, ffmpeg_version, resolve_ffmpeg
+from .network import access_config_payload, is_loopback_host, save_access_mode
 from .mibeenvr import (
     MiBeeNvrApiError,
     MiBeeNvrClient,
@@ -57,6 +60,8 @@ from .schemas import (
     ActivityPlayRequest,
     ActivityScanRequest,
     AnalyzeRequest,
+    AuthChangePasswordRequest,
+    AuthPasswordRequest,
     DahuaConfigUpdateRequest,
     DahuaDownloadRequest,
     DahuaPreviewCaptureRequest,
@@ -64,6 +69,7 @@ from .schemas import (
     GbHistoryFetchRequest,
     GbImportRequest,
     LocalImportRequest,
+    NetworkConfigRequest,
     NvrDownloadRequest,
     VideoRenameRequest,
     dump_model,
@@ -221,6 +227,7 @@ def create_app(
     settings.ensure_dirs()
     db = Database(settings.db_path)
     db.initialize()
+    auth = AuthManager(settings)
     mibee_client = mibee_client or MiBeeNvrClient(settings)
     if dahua_client is None:
         dahua_client = DahuaNetSdkPool(settings)
@@ -311,6 +318,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.db = db
+    app.state.auth = auth
     app.state.pipeline = pipeline
     app.state.activity = activity
     app.state.mibee_client = mibee_client
@@ -321,15 +329,147 @@ def create_app(
     app.state.storage = pipeline.storage
     app.state.tunnel = tunnel
 
+    def request_client_host(request: Request) -> str:
+        return str(request.client.host) if request.client else ""
+
+    def request_session_token(request: Request) -> str | None:
+        return request.cookies.get(SESSION_COOKIE)
+
+    def public_auth_status(request: Request) -> dict[str, Any]:
+        payload = auth.access_status(
+            client_host=request_client_host(request),
+            token=request_session_token(request),
+        )
+        payload["local_url"] = f"http://127.0.0.1:{settings.port}/"
+        return payload
+
+    def set_session_cookie(response: Response, token: str, request: Request) -> None:
+        secure = (
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
+        response.set_cookie(
+            key=SESSION_COOKIE,
+            value=token,
+            max_age=auth.session_ttl_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+            path="/",
+        )
+
+    def same_origin_request(request: Request) -> bool:
+        """对非 GET 请求校验 Origin/Referer 与 Host 一致（非浏览器请求无 Origin 时放行）。"""
+        if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+            return True
+        source = request.headers.get("origin") or request.headers.get("referer") or ""
+        if not source:
+            return True
+        if source == "null":
+            return False
+        try:
+            parts = urlsplit(source)
+        except ValueError:
+            return False
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            return False
+        host = request.headers.get("host", "").strip().lower()
+        if not host:
+            return False
+        if parts.netloc.lower() == host:
+            return True
+
+        def default_port(scheme: str) -> int | None:
+            if scheme == "https":
+                return 443
+            if scheme == "http":
+                return 80
+            return None
+
+        try:
+            req = urlsplit("//" + host)
+            req_host = (req.hostname or "").lower()
+            req_port = req.port
+        except ValueError:
+            return False
+        src_host = (parts.hostname or "").lower()
+        if not req_host or src_host != req_host:
+            return False
+        src_port = parts.port or default_port(parts.scheme)
+        if req_port is None:
+            req_port = default_port(request.url.scheme)
+        return src_port == req_port
+
+    public_api_paths = {
+        "/api/auth/status",
+        "/api/auth/login",
+        "/api/auth/setup",
+        "/api/auth/logout",
+    }
+    protected_exact_paths = {"/docs", "/redoc", "/openapi.json"}
+
     @app.middleware("http")
-    async def cache_headers(request, call_next):
-        response = await call_next(request)
+    async def security_and_cache(request: Request, call_next):
         path = request.url.path
+        method = request.method.upper()
+        if (
+            path.startswith("/api/")
+            and method not in {"GET", "HEAD", "OPTIONS"}
+            and not same_origin_request(request)
+        ):
+            return JSONResponse(
+                {"detail": "跨站请求被拒绝（Origin 校验失败）"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        client_host = request_client_host(request)
+        public = (
+            path in {"/", "/favicon.ico"}
+            or path.startswith("/static/")
+            or path in public_api_paths
+            or (path == "/api/health" and is_loopback_host(client_host))
+        )
+        protected = (
+            path.startswith("/api/")
+            or path.startswith("/media/")
+            or path in protected_exact_paths
+        )
+        if not public and protected:
+            status = auth.access_status(
+                client_host=client_host,
+                token=request_session_token(request),
+            )
+            if not status["access_granted"]:
+                if status["login_required"]:
+                    return JSONResponse(
+                        {"detail": "请先登录管理员账号"},
+                        status_code=401,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if status["locked_reason"] == "setup_on_host_required":
+                    return JSONResponse(
+                        {
+                            "detail": "服务器尚未设置管理员访问密码，请先在服务器本机打开页面完成初始化"
+                        },
+                        status_code=403,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                return JSONResponse(
+                    {"detail": "当前访问被拒绝"},
+                    status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        response = await call_next(request)
         if path == "/" or path.startswith("/static/"):
             # 页面与静态资源每次重新校验（配合 ETag/Last-Modified），避免浏览器长期使用旧 app.js / 旧 HTML。
             response.headers["Cache-Control"] = "no-cache"
         elif path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
         return response
 
     # ---------------- 通用工具 ----------------
@@ -340,6 +480,7 @@ def create_app(
     def apply_dahua_settings(new_settings: Settings) -> None:
         nonlocal settings
         settings = new_settings
+        auth.update_settings(settings)
         dahua_client.reconfigure(settings)
         pipeline.settings = settings
         pipeline._secrets = tuple(
@@ -566,6 +707,105 @@ def create_app(
             "gb28181": gb28181_status(),
             "dahua": dahua_status(),
         }
+
+    # ---------------- 管理员认证与局域网访问 ----------------
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        return public_auth_status(request)
+
+    @app.post("/api/auth/setup")
+    def auth_setup(payload: AuthPasswordRequest, request: Request) -> JSONResponse:
+        if auth.initialized:
+            raise HTTPException(
+                status_code=409, detail="管理员密码已设置，请直接登录"
+            )
+        if not is_loopback_host(request_client_host(request)):
+            raise HTTPException(
+                status_code=403,
+                detail="请先在服务器本机打开页面设置管理员访问密码",
+            )
+        try:
+            auth.set_password(payload.password)
+        except AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = auth.create_session()
+        response = JSONResponse({"ok": True, "authenticated": True})
+        set_session_cookie(response, token, request)
+        return response
+
+    @app.post("/api/auth/login")
+    def auth_login(payload: AuthPasswordRequest, request: Request) -> JSONResponse:
+        if not auth.initialized:
+            raise HTTPException(
+                status_code=409,
+                detail="尚未设置管理员访问密码，请在服务器本机打开页面完成初始化",
+            )
+        key = request_client_host(request) or "unknown"
+        retry_after = auth.login_retry_after(key)
+        if retry_after > 0:
+            seconds = max(1, int(math.ceil(retry_after)))
+            raise HTTPException(
+                status_code=429,
+                detail=f"登录失败次数过多，请 {seconds} 秒后重试",
+                headers={"Retry-After": str(seconds)},
+            )
+        if not auth.verify_password(payload.password):
+            auth.record_login_failure(key)
+            raise HTTPException(status_code=401, detail="管理员密码错误")
+        auth.clear_login_failures(key)
+        token = auth.create_session()
+        response = JSONResponse({"ok": True, "authenticated": True})
+        set_session_cookie(response, token, request)
+        return response
+
+    @app.post("/api/auth/logout")
+    def auth_logout(request: Request) -> JSONResponse:
+        auth.revoke_session(request_session_token(request))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(
+            SESSION_COOKIE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=(
+                request.url.scheme == "https"
+                or request.headers.get("x-forwarded-proto", "").lower() == "https"
+            ),
+        )
+        return response
+
+    @app.post("/api/auth/change-password")
+    def auth_change_password(
+        payload: AuthChangePasswordRequest, request: Request
+    ) -> JSONResponse:
+        token = request_session_token(request)
+        if not auth.session_valid(token):
+            raise HTTPException(status_code=401, detail="请先登录管理员账号")
+        try:
+            AuthManager.validate_password(payload.new_password)
+        except AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not auth.verify_password(payload.current_password):
+            raise HTTPException(status_code=400, detail="当前密码错误")
+        auth.set_password(payload.new_password)
+        new_token = auth.create_session()
+        response = JSONResponse({"ok": True})
+        set_session_cookie(response, new_token, request)
+        return response
+
+    @app.get("/api/network/config")
+    def network_config_get() -> dict[str, Any]:
+        return access_config_payload(settings)
+
+    @app.put("/api/network/config")
+    def network_config_put(payload: NetworkConfigRequest) -> dict[str, Any]:
+        try:
+            result = save_access_mode(settings, payload.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result["saved"] = True
+        return result
 
     @app.get("/api/config")
     def public_config() -> dict[str, Any]:

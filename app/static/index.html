@@ -33,12 +33,14 @@
       <span class="notice store" title="分析成功后立即删除本地源视频；本地视频总量上限 1GB">服务端不存录像 · 本地存储 ≤1GB · 用完即删</span>
       <span class="health-dot" id="topStorageMini" title="GET /api/health · GET /api/storage">正在检查服务…</span>
       <button class="btn btn-ghost btn-sm" type="button" data-act="refresh" title="刷新健康状态、存储、视频与任务">刷新</button>
+      <button class="btn btn-ghost btn-sm auth-chip" type="button" id="authUserBtn" data-act="auth-account" title="管理员登录与访问密码">访问密码</button>
     </div>
   </div>
 </header>
 
 <main class="wrap">
   <div id="globalAlert" class="alert err hidden" role="alert"></div>
+  <div id="authSetupBanner" class="alert hidden" role="status"></div>
   <div class="pagehead">
     <div><h1 id="pageTitle">概览</h1><p id="pageSub">运行状态、本地存储占用与快捷工作流入口</p></div>
     <div class="api-strip" id="pageApiHints"></div>
@@ -479,6 +481,33 @@
 
   <!-- 配置 -->
   <section class="view" id="view-config">
+    <div class="card stack" id="accessCard">
+      <div class="card-head">
+        <h3>访问与登录 <span class="hint" id="accessEnvHint"></span></h3>
+        <span class="row">
+          <span class="pill info" id="accessModePill">读取中</span>
+          <button class="btn btn-sm" type="button" data-act="access-reload">重新读取</button>
+          <button class="btn btn-primary btn-sm" type="button" data-act="access-save">保存访问方式</button>
+        </span>
+      </div>
+      <div id="accessBanner" class="alert info" role="status">正在读取访问配置…</div>
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+        <label class="field"><span class="lbl">访问方式（保存后需重启服务生效）</span>
+          <select id="accessMode">
+            <option value="lan">局域网访问（监听 0.0.0.0）</option>
+            <option value="local">仅本机访问（监听 127.0.0.1）</option>
+          </select>
+        </label>
+        <label class="field"><span class="lbl">当前生效监听</span><input type="text" id="accessActive" readonly></label>
+        <label class="field"><span class="lbl">管理员登录密码</span><input type="text" id="accessAuth" readonly></label>
+      </div>
+      <div class="api-strip" id="accessUrls"></div>
+      <div class="row-between">
+        <div class="hint">网内其它电脑只需浏览器访问 <code>http://主机IP:端口/</code>；服务端统一负责 NetSDK/模型运算与数据存储。首次使用须在本机设置管理员密码；Windows 防火墙仅放行专用网络本地子网。</div>
+        <button class="btn btn-sm" type="button" data-act="auth-setup-or-change">设置/修改管理员密码</button>
+      </div>
+      <div id="accessResult" class="alert hidden" role="status"></div>
+    </div>
     <div class="card stack">
       <div class="card-head">
         <h3>大华 NVR 配置 <span class="hint" id="configEnvHint"></span></h3>
@@ -527,6 +556,24 @@
 <div id="drawerBackdrop" class="backdrop hidden" data-act="close-drawer"></div>
 <aside id="frameDrawer" class="drawer hidden" aria-label="详情抽屉"></aside>
 <div id="modalRoot"></div>
+<div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="brand-mark" aria-hidden="true">V</div>
+      <div><strong>视频运营中台</strong><span>监控视频本地分析</span></div>
+    </div>
+    <h2 id="authTitle">管理员登录</h2>
+    <p class="hint" id="authSub"></p>
+    <div id="authLocked" class="alert err hidden" role="status"></div>
+    <form id="authForm" class="stack" autocomplete="off">
+      <label class="field" id="authPasswordWrap"><span class="lbl" id="authPasswordLabel">管理员密码</span><input id="authPassword" type="password" autocomplete="current-password" maxlength="128"></label>
+      <label class="field hidden" id="authConfirmWrap"><span class="lbl">确认新密码</span><input id="authConfirm" type="password" autocomplete="new-password" maxlength="128"></label>
+      <div id="authError" class="alert err hidden" role="alert"></div>
+      <button class="btn btn-primary" type="submit" id="authSubmit">登录</button>
+    </form>
+    <p class="hint" id="authFoot"></p>
+  </div>
+</div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
 </body>
 </html>

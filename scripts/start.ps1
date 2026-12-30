@@ -17,6 +17,18 @@ $ErrLog = Join-Path $Logs 'server.err.log'
 $DaemonLog = Join-Path $Logs 'daemon.log'
 $DaemonScript = Join-Path $PSScriptRoot 'server_daemon.py'
 $ScriptPath = Join-Path $PSScriptRoot 'start.ps1'
+$PortArgumentExplicit = $PSBoundParameters.ContainsKey('Port')
+if (-not $PortArgumentExplicit -and (Test-Path (Join-Path $Root '.env'))) {
+  try {
+    foreach ($line in Get-Content -Path (Join-Path $Root '.env') -Encoding UTF8) {
+      if ($line -match '^\s*APP_PORT\s*=\s*(\d+)\s*$') {
+        $candidate = [int]$Matches[1]
+        if ($candidate -ge 1 -and $candidate -le 65535) { $Port = $candidate }
+        break
+      }
+    }
+  } catch { }
+}
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 if (-not (Test-Path $Python)) {
@@ -27,10 +39,58 @@ if (-not (Test-Path $Python)) {
 function Get-ListenerAny {
   $lines = & netstat -ano -p tcp 2>$null
   foreach ($line in $lines) {
-    if ($line -match "^\s*TCP\s+127\.0\.0\.1:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") { return [int]$Matches[1] }
-    if ($line -match "^\s*TCP\s+0\.0\.0\.0:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") { return [int]$Matches[1] }
+    if ($line -match "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") { return [int]$Matches[1] }
   }
   return $null
+}
+
+function Get-AccessUrls {
+  $dotEnv = Join-Path $Root '.env'
+  $appHost = '127.0.0.1'
+  if (Test-Path $dotEnv) {
+    try {
+      foreach ($line in Get-Content -Path $dotEnv -Encoding UTF8) {
+        if ($line -match '^\s*APP_HOST\s*=\s*(.*?)\s*$') {
+          $value = $Matches[1].Trim().Trim('"').Trim("'")
+          if ($value) { $appHost = $value }
+          break
+        }
+      }
+    } catch { }
+  }
+  $local = "http://127.0.0.1:$Port/"
+  $lan = @()
+  if ($appHost -and $appHost -notmatch '^(127\.0\.0\.1|localhost|::1)$') {
+    if ($appHost -match '^(0\.0\.0\.0|::)$') {
+      try {
+        $lan = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+          Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } |
+          Select-Object -ExpandProperty IPAddress -Unique |
+          ForEach-Object { "http://${_}:$Port/" })
+      } catch { $lan = @() }
+    } else {
+      $lan = @("http://${appHost}:$Port/")
+    }
+  }
+  return @{ AppHost = $appHost; Local = $local; Lan = $lan }
+}
+
+function Show-AccessUrls {
+  $info = Get-AccessUrls
+  Write-Host "本机访问：$($info.Local)"
+  foreach ($url in $info.Lan) { Write-Host "局域网访问：$url" }
+  if ($info.AppHost -and $info.AppHost -notmatch '^(127\.0\.0\.1|localhost|::1)$') {
+    $authFile = Join-Path $Root 'data\auth.json'
+    if (-not (Test-Path $authFile)) {
+      Write-Host "提示：尚未设置管理员访问密码；请在服务器本机打开页面设置后，局域网其它电脑才能登录访问。"
+    }
+  }
+}
+
+function Test-IsAdmin {
+  try {
+    return [bool](([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
+  } catch { return $false }
 }
 
 function Get-PidFileValue([string]$Path) {
@@ -104,6 +164,7 @@ if ($Status) {
   Write-Host "受管服务 PID: $(if ($spid) { $spid } else { '无' })"
   Write-Host "守护 PID: $(if ($dpid) { $dpid } else { '无' })"
   Write-Host "日志: $OutLog | $ErrLog | $DaemonLog"
+  Show-AccessUrls
   if ($healthy) { exit 0 } else { exit 1 }
 }
 
@@ -113,22 +174,44 @@ if ($Stop) {
 }
 
 if ($InstallAutostart) {
+  $taskName = 'ImouVideoServer'
   $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
   $runValue = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
-  if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-  Set-ItemProperty -Path $runKey -Name 'ImouVideoServer' -Value $runValue
-  Write-Host "已安装当前用户登录自启动（HKCU Run\\ImouVideoServer）：$runValue"
+  $installedTask = $false
+  if (Test-IsAdmin) {
+    try {
+      $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+      $trigger = New-ScheduledTaskTrigger -AtStartup
+      $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+      $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+      Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $taskSettings -Force | Out-Null
+      Write-Host "已安装开机自启动计划任务（SYSTEM，开机启动，无需登录桌面）：$taskName"
+      $installedTask = $true
+    } catch {
+      Write-Host "无法创建 SYSTEM 开机计划任务：$($_.Exception.Message)"
+    }
+  }
+  if (-not $installedTask) {
+    if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+    Set-ItemProperty -Path $runKey -Name 'ImouVideoServer' -Value $runValue
+    Write-Host "已安装当前用户登录自启动（HKCU Run\\ImouVideoServer）：$runValue"
+    Write-Host "提示：如需无人值守开机自启，请以管理员身份运行 start.cmd -InstallAutostart 安装 SYSTEM 计划任务。"
+  }
   exit 0
 }
 
 if ($UninstallAutostart) {
+  try {
+    Unregister-ScheduledTask -TaskName 'ImouVideoServer' -Confirm:$false -ErrorAction Stop
+    Write-Host "已移除开机自启动计划任务：ImouVideoServer"
+  } catch { }
   $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
   $existing = Get-ItemProperty -Path $runKey -Name 'ImouVideoServer' -ErrorAction SilentlyContinue
   if ($existing) {
     Remove-ItemProperty -Path $runKey -Name 'ImouVideoServer' -ErrorAction SilentlyContinue
     Write-Host "已移除当前用户登录自启动（HKCU Run\\ImouVideoServer）"
   } else {
-    Write-Host "未安装当前用户登录自启动（HKCU Run\\ImouVideoServer 不存在）"
+    Write-Host "未发现当前用户登录自启动（HKCU Run\\ImouVideoServer 不存在）"
   }
   exit 0
 }
@@ -137,6 +220,7 @@ if ($UninstallAutostart) {
 if (Test-Health) {
   $listener = Get-ListenerAny
   Write-Host "服务已在运行：$HealthUrl（PID $listener），不重复启动"
+  Show-AccessUrls
   exit 0
 }
 
@@ -172,6 +256,7 @@ if (Test-Health) {
   $listener = Get-ListenerAny
   Write-Host "服务已启动并脱离当前会话常驻：http://127.0.0.1:$Port/（PID $listener）"
   Write-Host "守护 PID=$($created.ProcessId)，日志：$OutLog / $ErrLog / $DaemonLog"
+  Show-AccessUrls
   exit 0
 }
 

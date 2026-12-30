@@ -37,7 +37,7 @@ def _chrome_path() -> str | None:
 
 
 def test_frontend_browser_smoke(tmp_path: Path) -> None:
-    """真实 headless Chrome：验证默认收敛 8 模块（含通道预览，隐藏国标录制/NVR 录像/活动回放）、视频库重命名/删除真实接口与 409/500/网络/404 错误提示、刷新后列表与存储一致、大华直连页面流程、结果筛选分页抽屉、菜单视口、移动端无溢出、无外部请求与无未预期的 JS/资源错误。"""
+    """真实 headless Chrome：验证默认收敛 8 模块（含通道预览，隐藏国标录制/NVR 录像/活动回放）、视频库重命名/删除真实接口与 409/500/网络/404 错误提示、刷新后列表与存储一致、大华直连页面流程、结果筛选分页抽屉、菜单视口、移动端无溢出、无外部请求与无未预期的 JS/资源错误。服务启用管理员密码时，设置环境变量 MONITOR_ADMIN_PASSWORD 后 Node/Chrome 会自动登录。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("未安装 Node.js，无法运行浏览器回归脚本")

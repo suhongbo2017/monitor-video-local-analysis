@@ -55,7 +55,11 @@ def update_env_file(path: str | Path, updates: Mapping[str, str | None]) -> None
     env_path = Path(path)
     with _ENV_WRITE_LOCK:
         existed = env_path.is_file()
-        existing = env_path.read_text(encoding="utf-8") if existed else ""
+        if existed:
+            with env_path.open("r", encoding="utf-8", newline="") as handle:
+                existing = handle.read()
+        else:
+            existing = ""
         newline = "\r\n" if "\r\n" in existing else "\n"
         lines = existing.splitlines()
         out: list[str] = []

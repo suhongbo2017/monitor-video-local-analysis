@@ -25,6 +25,35 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const BASE_URL = (process.argv[2] || process.env.BASE_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 const DEFAULT_SHOT = resolve(REPO_ROOT, "..", "_tmp_verify", "page-after.png");
 const SCREENSHOT_PATH = process.argv[3] || process.env.PAGE_SCREENSHOT || DEFAULT_SHOT;
+const ADMIN_PASSWORD = process.env.MONITOR_ADMIN_PASSWORD || "";
+let apiCookie = "";
+
+async function ensureApiAuth() {
+  const resp = await fetch(`${BASE_URL}/api/auth/status`);
+  if (!resp.ok) throw new Error(`读取登录状态失败：HTTP ${resp.status}`);
+  const st = await resp.json();
+  if (st.authenticated || st.access_granted) return;
+  if (!st.login_required) throw new Error("服务器未设置管理员密码且当前非本机访问，已锁定");
+  if (!ADMIN_PASSWORD) {
+    throw new Error("服务端已启用管理员登录：请设置环境变量 MONITOR_ADMIN_PASSWORD 后运行浏览器回归");
+  }
+  const login = await fetch(`${BASE_URL}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: ADMIN_PASSWORD }),
+  });
+  if (!login.ok) throw new Error(`管理员登录失败：HTTP ${login.status} ${await login.text()}`);
+  const setCookie = login.headers.get("set-cookie") || "";
+  const pair = setCookie.split(";")[0].trim();
+  if (!pair.includes("monitor_session=")) throw new Error("管理员登录未返回会话 Cookie");
+  apiCookie = pair;
+}
+
+function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (apiCookie) headers.set("Cookie", apiCookie);
+  return fetch(`${BASE_URL}${path}`, { ...options, headers });
+}
 
 function findChrome() {
   const candidates = [
@@ -86,7 +115,7 @@ function generateSample(outPath) {
 }
 
 async function apiJson(path, options) {
-  const resp = await fetch(`${BASE_URL}${path}`, options);
+  const resp = await apiFetch(path, options);
   const text = await resp.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
@@ -115,9 +144,11 @@ async function main() {
   const createdIds = [];
   let testVideoId = null;
   let testVideoName = "";
+  let browserDidLogin = false;
   const stamp = Date.now();
   try {
     generateSample(samplePath);
+    await ensureApiAuth();
     const uploaded = await uploadSample(samplePath, `ui_smoke_${stamp}.mp4`);
     testVideoId = uploaded.video.id;
     testVideoName = uploaded.video.original_name;
@@ -300,6 +331,34 @@ async function main() {
       }
       const failures = [];
       const assert = (condition, message) => { if (!condition) failures.push(message); };
+
+      if (ADMIN_PASSWORD) {
+        await waitFor(async () => {
+          const gate = await evaluate(`(() => {
+            const el = document.getElementById("authGate");
+            const form = document.getElementById("authForm");
+            const btn = document.getElementById("authUserBtn");
+            const btnText = (btn?.textContent || "").trim();
+            if (!el || el.classList.contains("hidden")) return { done: Boolean(btnText && btnText !== "访问密码"), formVisible: false };
+            return { done: false, formVisible: Boolean(form && !form.classList.contains("hidden")), title: document.getElementById("authTitle")?.textContent || "" };
+          })()`);
+          if (gate.done) return true;
+          if (gate.formVisible) {
+            await evaluate(`(() => {
+              const input = document.getElementById("authPassword");
+              if (!input) return false;
+              input.value = ${JSON.stringify(ADMIN_PASSWORD)};
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+              document.getElementById("authSubmit")?.click();
+              return true;
+            })()`);
+            browserDidLogin = true;
+            await sleep(600);
+            return false;
+          }
+          return false;
+        }, 20000, "浏览器管理员登录");
+      }
 
       await waitFor(async () => {
         const raw = await evaluate(`(() => {
@@ -563,7 +622,7 @@ async function main() {
       await evaluate(`document.querySelector('#modalRoot [data-act="modal-confirm"]').click();`);
       await waitFor(async () => (await evaluate(`document.getElementById("modalRoot").innerHTML.trim() === ""`)) === true, 8000, "确认删除关闭弹窗");
       await waitFor(async () => {
-        const r = await fetch(`${BASE_URL}/api/videos/${testVideoId}`);
+        const r = await apiFetch(`/api/videos/${testVideoId}`);
         return r.status === 404;
       }, 8000, "删除后 API 404");
       createdIds.splice(createdIds.indexOf(testVideoId), 1);
@@ -589,7 +648,7 @@ async function main() {
       assert(storageUiText.includes("源视频文件") && storageUiText.includes("已用"), `删除后概览存储卡未刷新：${storageUiText}`);
       assert(storageUiText.includes(`源视频文件 ${storageAfterDelete.video_files} 个`), `概览存储卡源视频文件数未同步：${storageUiText} vs ${storageAfterDelete.video_files}`);
       const totalAfter = Number((await apiJson("/api/videos?limit=1&offset=0")).total || 0);
-      assert(totalAfter >= cardCountBeforeDelete - 1 && (await fetch(`${BASE_URL}/api/videos/${testVideoId}`)).status === 404, `删除后视频总数异常：${cardCountBeforeDelete} → ${totalAfter}`);
+      assert(totalAfter >= cardCountBeforeDelete - 1 && (await apiFetch(`/api/videos/${testVideoId}`)).status === 404, `删除后视频总数异常：${cardCountBeforeDelete} → ${totalAfter}`);
       await evaluate(`(() => { const el = document.getElementById("libSearch"); el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       await waitFor(async () => (await evaluate(`document.querySelectorAll("#libraryGrid .vcard").length`)) >= Math.max(1, expectedCards - 1), 7000, "清空搜索后视频库同步");
 
@@ -739,7 +798,7 @@ async function main() {
         await sleep(500);
         const realNvrShot = await send("Page.captureScreenshot", { format: "png" });
         writeFileSync(join(dirname(SCREENSHOT_PATH), "nvr-real-success.png"), Buffer.from(realNvrShot.data, "base64"));
-        const realDelete = await fetch(`${BASE_URL}/api/videos/${realVideoId}`, { method: "DELETE" });
+        const realDelete = await apiFetch(`/api/videos/${realVideoId}`, { method: "DELETE" });
         assert(realDelete.status === 200, `清理真实 NVR 测试视频失败：${realDelete.status}`);
         await evaluate(`document.querySelector('[data-act="refresh"]').click();`);
         await waitFor(async () => (await evaluate(`document.querySelectorAll('.vcard[data-video-id="${realVideoId}"]').length`)) === 0, 8000, "真实 NVR 测试视频卡片移除");
@@ -846,7 +905,8 @@ async function main() {
       await evaluate(`window.__monitorSmokeAlive = "${Date.now()}";`);
       await waitFor(() => apiVideoRequests.length > videosRequestsBefore, 12000, "页面自动轮询 /api/videos");
       assert(Boolean(await evaluate("window.__monitorSmokeAlive || ''")), "等待自动轮询期间页面发生了整页刷新");
-      assert(mainDocumentNavigations === 1, `主文档导航次数应为 1，实际 ${mainDocumentNavigations}`);
+      const expectedNavigations = browserDidLogin ? 2 : 1;
+      assert(mainDocumentNavigations === expectedNavigations, `主文档导航次数应为 ${expectedNavigations}，实际 ${mainDocumentNavigations}`);
       assert(maxConcurrentVideoRequests <= 1, `轮询 /api/videos 出现重叠请求（最大并发 ${maxConcurrentVideoRequests}）`);
 
       // 6) 移动端 390px：可见模块无页面横向溢出；视频卡片菜单完整可见
@@ -901,7 +961,7 @@ async function main() {
       })));
       assert(externalRequests.length === 0, `存在外部请求：${externalRequests.join(", ")}`);
       assert(appScriptUrl.includes("/static/app.js?v="), `app.js 未带缓存破坏版本号：${appScriptUrl}`);
-      assert(appScriptResponse && appScriptResponse.status === 200, "app.js HTTP 状态不是 200");
+      assert(appScriptResponse && [200, 304].includes(appScriptResponse.status), `app.js HTTP 状态异常：${appScriptResponse && appScriptResponse.status}`);
       const indexCache = indexResponse?.headers?.["cache-control"] || indexResponse?.headers?.["Cache-Control"] || "";
       const appCache = appScriptResponse?.headers?.["cache-control"] || appScriptResponse?.headers?.["Cache-Control"] || "";
       assert(indexCache.includes("no-cache"), `首页缺少 Cache-Control: no-cache（${indexCache || "无"}）`);
@@ -958,7 +1018,7 @@ async function main() {
     }
   } finally {
     for (const id of createdIds) {
-      try { await fetch(`${BASE_URL}/api/videos/${id}`, { method: "DELETE" }); } catch { /* ignore */ }
+      try { await apiFetch(`/api/videos/${id}`, { method: "DELETE" }); } catch { /* ignore */ }
     }
     try { rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }

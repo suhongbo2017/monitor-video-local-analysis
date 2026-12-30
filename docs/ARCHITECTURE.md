@@ -66,14 +66,16 @@ FastAPI (app/main.py)
 
 | 模块 | 职责 |
 | --- | --- |
-| `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径与范围校验；大华单台旧 `DAHUA_NVR_*`（合成 id=`default`）与多台 `DAHUA_NVR_<ID>_*`（`DahuaNvrConfig` 列表，各自 `HOST/PORT/USERNAME/PASSWORD/NAME/CHANNEL_MAP/TZ_OFFSET/STREAM_TYPE`）共存；`dahua_nvr_secrets` 汇总全部 NVR 密码供脱敏；用户名与密码不参与 `repr` |
+| `app/config.py` | `Settings`：解析 `.env`/环境变量/overrides，路径与范围校验；`APP_HOST/APP_PORT` 与 `AUTH_SESSION_TTL_HOURS`；大华单台旧 `DAHUA_NVR_*`（合成 id=`default`）与多台 `DAHUA_NVR_<ID>_*`（`DahuaNvrConfig` 列表，各自 `HOST/PORT/USERNAME/PASSWORD/NAME/CHANNEL_MAP/TZ_OFFSET/STREAM_TYPE`）共存；`dahua_nvr_secrets` 汇总全部 NVR 密码供脱敏；用户名与密码不参与 `repr` |
+| `app/auth.py` | 单管理员认证：`AuthManager`（PBKDF2-HMAC-SHA256 210,000 次 + 16 字节随机盐写入 `data/auth.json`、随机 `version_id`；进程内会话表 + TTL；改密/重置/重启使旧会话失效；登录失败 5 次/5 分钟限速；`access_status` 计算 `initialized/authenticated/login_required/setup_required/can_setup/access_granted/locked_reason/lan_mode/loopback`）；`AuthError` |
+| `app/network.py` | 局域网访问辅助：`is_loopback_host` / `is_lan_bind`（`0.0.0.0`、`::`、指定局域网 IP/主机名视为 LAN 监听）、`local_ipv4_addresses`、`server_urls`、`access_config_payload`（当前生效/已保存 `.env`、访问地址、`restart_required`、`env_override`）与 `save_access_mode`（复用行级 `.env` 原子写入更新 `APP_HOST`） |
 | `app/dahua_netsdk.py` | 大华设备网络 SDK ctypes 封装：官方结构体（NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex/NET_SNAP_PARAMS/NET_IN_SNAP_PIC_TO_FILE_PARAM/NET_OUT_SNAP_PIC_TO_FILE_PARAM）、`DahuaSdkLibrary`（dhnetsdk.dll 加载/CLIENT_InitEx/绑定）、`DahuaNetSdkClient`（单台 NVR：登录、通道计数与通道名称：`CLIENT_GetNewDevConfig("ChannelTitle", -1)` JSON / 回退 `CLIENT_QueryChannelName`、`CLIENT_QueryRecordFile`、`CLIENT_DownloadByTimeEx` 回调进度/超时/大小/取消、`CLIENT_StopDownload`、`CLIENT_SnapPictureToFile` 单次登录顺序截取全部通道一帧 JPEG（离线通道 1.5s 超时跳过、回调逐通道结果）、独立通道映射/时区/码流）、`DahuaNetSdkPool`（多台 NVR 按 `nvr_id` 路由、单台免 `nvr_id` 兼容、聚合状态 `nvrs[]`、`reconfigure()` 热加载保留注入 SDK）、错误码中文化；凭据只从 settings 读取且不进错误 |
 | `app/dahua_preview.py` | 通道画面预览：`DahuaPreviewService` 全局单任务/单录像机限制、后台线程顺序截取全部通道（`data/dahua_previews/<nvr_id>/ch_NNNN.jpg` 每通道最新一张 + `latest.json` 清单）、逐通道进度/失败原因/耗时、清理未成功通道旧图、任务状态查询（内存任务 + 磁盘最新清单）、图片路径校验；错误经脱敏且不返回凭据 |
 | `app/dahua_config_store.py` | 大华 NVR 配置持久化：`GET/PUT /api/dahua/config` 使用的校验/载荷构造、`.env` 行级更新器（保留其它配置与注释、重复键清理、JSON 双引号转义、同目录临时文件 `os.replace` 原子写入、线程锁）；密码只写不读，已有密码留空保持，新增必须填写；生成新 `Settings`（`dahua_nvrs` 与 legacy 字段同步）供热加载 |
 | `app/mibeenvr.py` | MiBeeNvr HTTP 客户端：Basic Auth、超时/错误映射、响应归一化、ID 校验、录制文件流式下载、删除录像并复核（API/SSH 兜底）、NVR 历史录像索引/回放下载开始/状态/停止；异常不含凭据 |
 | `app/remote_files.py` | 通过本机 SSH（沿用隧道 host/user/ssh 二进制）校验/兜底删除 VPS 录像文件；仅允许 `MIBEENVR_REMOTE_STORAGE_DIR` 下视频扩展名文件 |
 | `app/storage.py` | 本地 `data/videos/` 占用统计、1GB 硬上限淘汰、分析成功后删除源视频（保留结果/缩略图/帧/标注图）；`delete_video_completely` 删除视频归属源文件/缩略图/抽帧/标注图与 DB 记录（路径越界/非归属路径跳过，文件删除失败保持 DB 不变） |
-| `app/main.py` | `create_app()` 工厂（可注入 `dahua_client`）、lifespan 启动恢复/存储上限检查/关闭客户端、全部 API 路由（含 `/api/storage`、`/api/dahua/*`）、响应序列化（`file_available/file_url`）、错误映射（未配置/缺 SDK 503、上游 502）、媒体/静态文件 |
+| `app/main.py` | `create_app()` 工厂（可注入 `dahua_client`）、lifespan 启动恢复/存储上限检查/关闭客户端、HTTP 中间件（认证/Origin 校验/安全响应头/缓存头）、全部 API 路由（含 `/api/auth/*`、`/api/network/config`、`/api/storage`、`/api/dahua/*`）、响应序列化（`file_available/file_url`）、错误映射（未配置/缺 SDK 503、上游 502）、媒体/静态文件 |
 | `app/pipeline.py` | 分析选项归一化、`run_analysis`、`run_gb_capture`（临时录制门 + INVITE + 定时 + BYE + 恢复开关并校验 + 落盘轮询 + 下载导入 + VPS 删除复核 + 分析）、`run_gb_import`（已有录制下载导入 + VPS 删除复核）、`run_gb_history`（NVR 历史录像查询结果拉取 + 状态轮询/超时清理 + 落盘下载 + VPS 删除复核 + 分析）、`submit_dahua_download` / `run_dahua_download_task` / `_execute_dahua_download`（大华 SDK 直连下载 .dav → remux_dav_to_mp4 → 登记 `source=dahua_netsdk` → 可选分析；独立 `dahua_lock`）、`normalize_dahua_download_options` / `normalize_dahua_query_options`；`operation_lock` 全局串行锁；`resolve_gb_channel` / `fetch_nvr_window`（扫描/播放/下载共用单路窗口拉取：回放/下载、等待落盘、原始下载、立即删 VPS 录像并复核、取消/失败清理，不转码） |
 | `app/activity.py` | 人形活动索引（固定 1fps、≤30s 合并、分块覆盖/复用/断点续扫/取消、扫描任务；`_resolve_scan_source` 解析 auto/mibeenvr/dahua；直连分支 `_execute_scan_dahua` 每块 SDK 查询/下载/remux/检测/合并，不占 VPS 单路；原国标流水线重叠：单路 fetch 串行 + 单一后处理 worker 与下一块 fetch 并行、信号量限制最多 2 个已 fetch 未完成分块、取消/失败/超时清理队列与临时文件）、活动片段播放（原样 MP4 不转码、Range 文件服务、DELETE 清理）、任意时间段下载（≤10min、时长/大小上限、完整下载后清理）、`temp_media` 生命周期与 TTL 清理线程 |
 | `app/db.py` | SQLite schema 与数据访问：videos（含 `file_deleted_at/file_deleted_reason`）、tasks、analyses、frames、detections、activity_segments、activity_scan_chunks、temp_media；WAL + 每操作独立连接；启动恢复中断任务（含扫描分块）；存储淘汰候选查询；`rename_video`（仅 original_name）、`list_active_video_tasks`/`has_running_analysis`（删除 409 策略）、`delete_video_records`（单事务删除视频/分析/帧/检测/任务） |
@@ -87,7 +89,9 @@ FastAPI (app/main.py)
 | `app/static/` | 方案 B「现代视频运营中台」单页（无构建链、无外部 CDN）：默认顶部 8 模块（概览 / 导入检测 / 视频库 / 检测结果 / 大华直连 / 预览 / 配置 / 任务；`UI_HIDDEN_VIEWS` 可恢复国标录制/NVR 录像/活动回放）、全局状态条、视频卡片网格 + 详情抽屉（搜索/筛选/排序/重命名/删除真实接口）、检测结果筛选/分页/帧详情抽屉、大华直连状态/录像机选择/通道/录像查询与快速下载、通道预览页（录像机/码流选择、全部通道一帧截取进度与卡片网格、通道名/映射 ID/时间、失败原因、点击放大灯箱）、配置页（大华 NVR 新增/编辑/移除、密码不回显、保存写入 `.env` 并热加载）、任务中心自动轮询；`__ASSET_VERSION__` 缓存破坏 |
 | `scripts/download_model.py` | 独立下载/校验 YOLO11n ONNX 模型 |
 | `scripts/install_dahua_sdk.py` | 解压官方 Win64 NetSDK 包（仅 `libs/` 与 `Demos/PlayBackAndDownloadDemo/`）到 `.cache/dahua_sdk/sdk/`，校验 DLL；支持 `--zip`（zip/7z）/`--url`/`--force` |
-| `install.cmd` / `scripts/install.ps1` / `scripts/check_env.py` | 一键安装：venv、依赖、`.env` 初始化、YOLO 模型、自动发现/安装大华 SDK、启动服务和打开浏览器；`-Check` 诊断环境；不覆盖已有 `.env`、不写入凭据 |
+| `install.cmd` / `scripts/install.ps1` / `scripts/check_env.py` | 一键安装：venv、依赖、`.env` 初始化、访问方式（默认 LAN，`-LocalOnly` 本机）与防火墙规则尝试（Private+LocalSubnet TCP 端口，非管理员给出命令）、YOLO 模型、自动发现/安装大华 SDK、启动服务和打开浏览器；`-Check` 诊断环境；不覆盖已有 `.env`、不写入凭据 |
+| `scripts/start.ps1` / `scripts/server_daemon.py` | 常驻守护：健康检查、单实例、WMI 脱离会话、异常重启、日志轮转；状态/启动输出本机与局域网访问地址；`-InstallAutostart` 管理员下注册 SYSTEM 开机计划任务 `ImouVideoServer`（AtStartup），否则回退 HKCU Run；守护启动时移除继承 `APP_HOST` 并设置 `APP_PORT`，确保 `.env` 监听配置生效 |
+| `scripts/configure_lan.py` / `scripts/reset_admin_password.py` | 查看/保存 `.env` 的 `APP_HOST`（忽略父进程 APP_HOST/PORT 干扰）；交互或 `--password-stdin` 重置管理员密码（只写哈希、不输出密码，旧会话立即失效） |
 | `tests/` | pytest：配置与模块可见性（默认隐藏 gb/nvr/activity、恢复/校验、`auto` 隧道）、MiBeeNvr 客户端 Mock HTTP、GB 录制/导入/NVR 历史录像全流程与失败分支、大华 NetSDK ctypes 封装（struct 大小/时间/通道映射/fake DLL 查询下载/抓图/真实 DLL 加载与登录失败/错误脱敏）、大华直连接口/多 NVR/活动扫描直连、通道预览（截取进度/失败通道/图片与清单/并发 409）、配置页写 `.env` 与热加载、本地导入/分析、检测器后处理、路径安全、真实 Chrome 前端 smoke（默认 8 模块，可恢复 11 模块） |
 
 ## 3. 数据表（SQLite `data/app.db`）
@@ -123,7 +127,13 @@ FastAPI (app/main.py)
 | 方法 | 路径 | 关键参数 / 说明 |
 | --- | --- | --- |
 | GET | `/` | 中文 Web 页面 |
-| GET | `/api/health` | `status`（`ok`/`degraded`）、`database.ok`、`ffmpeg`、`model`、`storage`、`gb28181.configured/missing/base_url/message`（无用户名密码） |
+| GET | `/api/auth/status` | 公开登录/访问状态：`initialized/authenticated/login_required/setup_required/can_setup/access_granted/locked_reason/lan_mode/loopback/client_ip/listen_host/port/local_url/session_ttl_hours` |
+| POST | `/api/auth/setup` | 仅未初始化且回环地址：设置管理员密码（≥8 字符，哈希写 `data/auth.json`）并下发会话 Cookie |
+| POST | `/api/auth/login` | 管理员密码登录；失败 401，5 次/5 分钟 429 + `Retry-After`；成功下发 `monitor_session`（HttpOnly/SameSite=Lax，HTTPS 加 Secure） |
+| POST | `/api/auth/logout` | 注销当前会话并清除 Cookie |
+| POST | `/api/auth/change-password` | 已登录修改密码（校验当前密码、≥8 位）；旧会话全部失效并下发新 Cookie |
+| GET/PUT | `/api/network/config` | 读取当前/已保存访问模式与地址列表；PUT `{mode:"lan"|"local"}` 写 `.env` 的 `APP_HOST`（不热切换监听，返回 `restart_required`） |
+| GET | `/api/health` | `status`（`ok`/`degraded`）、`database.ok`、`ffmpeg`、`model`、`storage`、`gb28181.configured/missing/base_url/message`（无用户名密码）；未登录时仅回环地址可用于启动脚本健康检查 |
 | GET | `/api/config` | 默认分析参数、允许的模型输入尺寸、导入根目录、模型状态、本地视频存储上限、`gb28181` 状态与默认录制/等待时长（无凭据） |
 | GET | `/api/storage` | 当前本地视频存储：`used_bytes/limit_bytes/limit_mb/remaining_bytes/usage_percent/over_limit/video_files` |
 | POST | `/api/videos/upload` | multipart `file`；表单可选 `auto_analyze`；返回 201 `{video, task}` |
@@ -264,3 +274,37 @@ FastAPI (app/main.py)
 - `tests/test_dahua_preview.py`：抓图结构体大小 40/304/24；fake SDK 一次登录顺序抓取、回调顺序/失败通道错误；API 启动 202/进度轮询/完成清单/图片 200 `image/jpeg`/失败通道 404/未知任务 404/并发 409/未配置 503；二次截取清理旧图；真实 NVR 实测 64 通道（41 在线成功、23 离线通道 1.5s 超时跳过，总耗时约 40.2s），预览页显示 64 卡片与错误原因，点击放大灯箱正常。
 - 真实验证（本机）：官方 `dhnetsdk.dll` 可加载，端口 1 登录快速失败返回可读错误；官方示例包自带 DAV 样本（69,079 字节，4s 640×480 H.264）经 `remux_dav_to_mp4` 无损转封装（0.091s）、再经真实 YOLO11n 模型分析（4 帧、平均 39.54ms/帧、0 人形）成功；`ffmpeg -i sample.dav` 识别 `dhav`/H.264/A-law。
 - **实测边界**：官方 SDK 广播搜索未发现大华 NVR；后在用户配置真实局域网 NVR 后已验证登录、64 个通道名称读取（`ChannelTitle` JSON，约 514ms）、`CLIENT_QueryRecordFile` 录像查询（映射通道 0 查到 3 段录像）与 `CLIENT_SnapPictureToFile` 64 通道预览截取（41 成功/23 离线超时，40.2s）。`CLIENT_DownloadByTimeEx` 真实下载与 `download.speed_ratio` 尚未实测，只能通过 fake DLL 回调路径与单独 DAV 转换/分析验证；部署到真实 NVR 环境后按 5.4.1 配置即可实测，不得把本地复制样本的模拟速度当作 NVR 实测速度。
+
+## 10. 局域网服务端/浏览器客户端与访问安全（2026-12-30）
+
+### 10.1 拓扑与职责
+- 服务端：单台 Windows x64 主机运行 FastAPI 单进程（uvicorn），负责大华 NetSDK、ffmpeg、YOLO11n ONNX CPU 推理、SQLite、文件存储与任务队列；默认 `.env.example` 监听 `APP_HOST=0.0.0.0:8000`。
+- 客户端：同一内网的其它电脑/手机/平板只运行浏览器，访问 `http://<主机IP>:8000/`；不安装 Python、模型、SDK；上传文件经 HTTP multipart 传到服务端，播放/下载由服务端文件响应返回。所有登录用户共享同一套视频库、任务、NVR 配置与 1GB 配额。
+- 主机要求：长期开机、关闭休眠、建议固定 IP/DHCP 保留；Windows 防火墙仅放行专用网络本地子网 TCP 8000；Linux/macOS 可运行纯本地视频分析，但大华 NetSDK 仍仅支持 Windows x64。
+
+### 10.2 认证与会话（`app/auth.py` + `app/main.py` 中间件）
+- 密码文件：`data/auth.json` 保存 `{version, version_id, iterations=210000, salt, hash, updated_at}`，哈希为 PBKDF2-HMAC-SHA256（16 字节随机盐），不保存明文，不写 `.env`/日志/响应；`version_id` 随每次设置/修改/重置变化。
+- 会话：登录成功生成 `secrets.token_urlsafe(32)`，仅保存在进程内存（`AuthManager._sessions`）；Cookie `monitor_session`（`HttpOnly`、`SameSite=Lax`、HTTPS/`X-Forwarded-Proto=https` 时 `Secure`、`Path=/`、`Max-Age=AUTH_SESSION_TTL_HOURS*3600`，默认 168h）。重启服务清空内存会话；改密/重置使旧会话因 `version_id` 不一致立即失效。
+- 密码策略：≥8 字符、≤128 字符、不能全为空白；首次设置仅允许回环地址且未初始化时调用 `POST /api/auth/setup`；已初始化返回 409。修改密码需要当前密码（`POST /api/auth/change-password`），成功后旧会话全部失效并给当前浏览器发新 Cookie。
+- 登录限速：按客户端 IP 记录失败时间窗口 300 秒，连续失败 5 次后 `POST /api/auth/login` 返回 429 + `Retry-After`；成功登录清空该 IP 记录；`set_password` 清空全部失败计数。
+- 访问策略（`AuthManager.access_status`）：
+  - 已初始化：必须有效会话，所有 `/api/*`、`/media/*`、`/docs`、`/redoc`、`/openapi.json` 受保护（`/api/health` 仅回环地址免登录供 `start.ps1` 探活）。
+  - 未初始化且 LAN 监听（`is_lan_bind(settings.host)`）：回环地址可访问/初始化；非回环客户端除公开认证端点外一律 403，`/api/auth/status` 返回 `locked_reason=setup_on_host_required`。
+  - 未初始化且仅本机监听：保持本机开放（向后兼容本地开发），顶部提示设置密码。
+- 中间件（`security_and_cache`）：对非 GET/HEAD/OPTIONS 的 `/api/*` 校验 `Origin/Referer` 与 `Host` 同源（缺 Origin 的非浏览器脚本请求放行，跨站或 `null` 返回 403）；响应统一添加 `Cache-Control: no-cache`（`/`、`/static/*`）或 `no-store`（`/api/*`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin`。无 CORS 放行，默认同源。
+- 公开认证端点：`/api/auth/status`、`/api/auth/login`、`/api/auth/setup`、`/api/auth/logout`；其余 `/api/auth/change-password` 等受保护。
+
+### 10.3 访问配置持久化与客户端 UI
+- `app/network.py`：`access_config_payload` 同时计算当前生效监听（`settings.host`）与 `.env` 已保存 `APP_HOST`（`dotenv_values` 直读，含 `env_override` 标记），返回本机/局域网 URL；`save_access_mode` 通过 `update_env_file` 行级更新 `.env` 的 `APP_HOST`（`local→127.0.0.1`、`lan→0.0.0.0`），不热切换监听，返回 `restart_required`。
+- `server_daemon.py` 启动 `python -m app` 前移除继承的 `APP_HOST` 并设置 `APP_PORT=--port`，避免终端残留环境变量覆盖 `.env` 的监听配置。
+- 前端：`init()` 先请求 `/api/auth/status`；`access_granted=false` 时显示全屏登录/锁定门（`#authGate`），`login_required` 显示登录，远程未初始化显示“请在服务器本机设置密码”锁定提示；本机未初始化显示顶部提示条和右上角“设置访问密码”。设置后右上角显示“管理员”，弹窗内可修改密码/退出；`api()` 收到 401 时清缓存并回到登录页。配置页「访问与登录」卡片显示当前监听、已保存模式、访问地址、密码状态，并保存访问模式/设置密码。
+
+### 10.4 安装、防火墙与自启动
+- `install.ps1`：默认 `Set-AccessMode lan`（`-LocalOnly` 改 local）；`Ensure-LanFirewall` 尝试 `New-NetFirewallRule -DisplayName "Imou Video Monitor TCP 8000" -Direction Inbound -Action Allow -Protocol TCP -LocalPort <port> -Profile Private -RemoteAddress LocalSubnet`；非管理员/失败时仅警告并打印同一命令；安装结束打印本机与局域网 URL。`-NoFirewall` 跳过防火墙；`-NoStart`/`-NoBrowser` 支持分步安装。
+- `start.ps1`：`Get-ListenerAny` 支持任意本地监听地址；`Get-AccessUrls` 读取 `.env` 的 `APP_HOST` 并枚举非回环 IPv4；状态/启动成功/已运行分支输出本机与局域网地址，未设置 `data/auth.json` 时提示先在本机初始化密码。`-InstallAutostart`：管理员尝试 `Register-ScheduledTask`（`AtStartup`、SYSTEM、Highest、忽略重复实例、任务名 `ImouVideoServer`）；失败或非管理员回退 HKCU `Run\\ImouVideoServer`（登录后运行），`-UninstallAutostart` 同时清理计划任务与 HKCU 值。
+- `scripts/reset_admin_password.py`：交互 getpass 或 `--password-stdin`（两行：新密码+确认），调用 `AuthManager.set_password` 写 `data/auth.json`；只输出状态，不输出密码。
+
+### 10.5 验证与未覆盖边界
+- 自动化：`tests/test_auth_lan.py` 覆盖网络辅助与设置校验、LAN 未初始化远程锁定/本机初始化、哈希不含明文、Cookie 属性、401/403 保护（含 `/media`、`/docs`、`/api/health` 回环豁免）、登录限速 429、跨站 Origin 403、改密/改版本使旧会话失效、双客户端独立会话与共享数据、WAL/busy_timeout、重启后旧会话失效、重置脚本 stdin 不泄露密码、`.env` 写入保留注释/CRLF/其它键并返回 `restart_required`；全量 pytest 135 passed, 3 skipped。
+- 浏览器：隔离 8014 服务实测首次设置密码弹窗、配置页“访问与登录”卡片、退出登录、错误密码提示、正确登录；隔离 8015 预置密码服务实测 `browser_smoke`（Node API + Chrome UI 登录均成功，全部断言通过，0 console/page/资源错误）。真实 8000 服务（`.env` APP_HOST=0.0.0.0，未设置密码）实测 localhost 可访问并显示设置密码提示条；通过局域网 IP 访问 `/api/auth/status` 为锁定、`/api/config` 403。
+- 未覆盖：当前执行环境非管理员，未能实际创建 Windows 防火墙规则或 SYSTEM 开机计划任务，需管理员身份运行 `install.cmd` / `start.cmd -InstallAutostart` 验证；未使用第二台物理电脑实测跨机器浏览器访问（本机以局域网 IP 请求已验证监听与远程锁定策略），未测试 HTTPS 反向代理部署；管理员密码当前为单账户共享权限，无多用户角色/审计。

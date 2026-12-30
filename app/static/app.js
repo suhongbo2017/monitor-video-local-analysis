@@ -82,6 +82,9 @@
     dahua: { status: null, nvrId: "", channels: [], records: [], query: null, loading: false, channelsLoading: false, channelsLoadedFor: "" },
     preview: { nvrId: "", streamType: "main", jobId: null, timer: null, data: null, loading: false, loadingFor: "", uploadedAt: "" },
     configEditor: { loading: false, loaded: false, error: "", data: null, rows: [] },
+    auth: { status: null, gateMode: "", submitting: false },
+    access: { loading: false, loaded: false, error: "", data: null },
+    appStarted: false,
     nvr: { records: [], query: null, loading: false },
     act: {
       range: "lastHour", customStart: "", customEnd: "",
@@ -238,6 +241,15 @@
       data = await resp.json().catch(() => null);
     } else {
       data = await resp.text().catch(() => null);
+    }
+    if (resp.status === 401) {
+      clearTimeout(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+      try { sessionStorage.setItem("monitorAuthMessage", "登录状态已失效，请重新登录"); } catch (err) { /* ignore */ }
+      window.location.reload();
+      const authErr = new Error((data && data.detail) || "请先登录管理员账号");
+      authErr.status = 401;
+      throw authErr;
     }
     if (!resp.ok) {
       let detail = data && typeof data === "object" ? data.detail : data;
@@ -441,6 +453,7 @@
     }
     if (view === "preview") ensurePreviewLoaded();
     if (view === "config") loadDahuaConfigEditor();
+    if (view === "config") loadAccessConfig();
     if (view === "activity") updateDownloadEstimate();
   }
 
@@ -2743,6 +2756,360 @@
     }
   }
 
+  // ---------------- 管理员认证与访问配置 ----------------
+
+  const AUTH_MIN_PASSWORD = 8;
+
+  function showAuthError(message) {
+    const el = $("authError");
+    if (!el) return;
+    el.textContent = String(message || "");
+    el.classList.toggle("hidden", !message);
+  }
+
+  function hideAuthError() { showAuthError(""); }
+
+  async function fetchAuthStatus() {
+    const resp = await fetch("/api/auth/status", { credentials: "same-origin", cache: "no-store" });
+    if (!resp.ok) throw new Error(`读取登录状态失败（HTTP ${resp.status}）`);
+    return resp.json();
+  }
+
+  async function postAuthJson(url, payload) {
+    const resp = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    let data = null;
+    try { data = await resp.json(); } catch (err) { data = null; }
+    if (!resp.ok) {
+      let detail = data && typeof data === "object" ? data.detail : data;
+      if (detail && typeof detail === "object") detail = JSON.stringify(detail);
+      const err = new Error(detail || `请求失败（HTTP ${resp.status}）`);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function showAuthGate(status) {
+    const gate = $("authGate");
+    if (!gate) return;
+    state.auth.status = status || null;
+    const info = status || {};
+    const form = $("authForm");
+    const title = $("authTitle");
+    const sub = $("authSub");
+    const locked = $("authLocked");
+    const foot = $("authFoot");
+    const confirmWrap = $("authConfirmWrap");
+    const pwInput = $("authPassword");
+    const confirmInput = $("authConfirm");
+    const submit = $("authSubmit");
+    gate.classList.remove("hidden");
+    document.body.classList.add("auth-gate-open");
+    hideAuthError();
+    if (pwInput) pwInput.value = "";
+    if (confirmInput) confirmInput.value = "";
+    let mode = "locked";
+    if (info.login_required) mode = "login";
+    else if (!info.initialized && info.can_setup) mode = "setup";
+    state.auth.gateMode = mode;
+    state.auth.submitting = false;
+    if (mode === "login" || mode === "setup") {
+      form.classList.remove("hidden");
+      locked.classList.add("hidden");
+      if (confirmWrap) confirmWrap.classList.toggle("hidden", mode !== "setup");
+      if (title) title.textContent = mode === "setup" ? "设置管理员访问密码" : "管理员登录";
+      if (sub) sub.textContent = mode === "setup"
+        ? "首次使用请设置管理员访问密码（至少 8 个字符）。保存后所有局域网客户端均需登录访问。"
+        : "请输入管理员访问密码后继续。所有登录用户共享同一套视频库、任务与大华 NVR 配置。";
+      if ($("authPasswordLabel")) $("authPasswordLabel").textContent = mode === "setup" ? "管理员密码（至少 8 个字符）" : "管理员密码";
+      if (pwInput) pwInput.autocomplete = mode === "setup" ? "new-password" : "current-password";
+      if (submit) {
+        submit.textContent = mode === "setup" ? "设置并登录" : "登录";
+        submit.disabled = false;
+      }
+      if (foot) {
+        const ttlH = Number(info.session_ttl_hours || 168);
+        const ttlText = ttlH % 24 === 0 ? `${ttlH / 24} 天` : `${ttlH} 小时`;
+        foot.textContent = mode === "setup"
+          ? "仅服务器本机可完成初始化；密码只保存加盐哈希，不保存明文。"
+          : `会话有效期 ${ttlText}；重启服务、重置密码或修改密码后旧会话失效。`;
+      }
+      setTimeout(() => { if (pwInput) { try { pwInput.focus(); } catch (err) { /* ignore */ } } }, 30);
+    } else {
+      form.classList.add("hidden");
+      locked.classList.remove("hidden");
+      if (title) title.textContent = "访问受限";
+      if (sub) sub.textContent = "";
+      const localUrl = info.local_url || "http://127.0.0.1:8000/";
+      locked.textContent = info.locked_reason === "network"
+        ? "无法读取登录状态，请检查服务是否运行后刷新页面。"
+        : `服务器尚未设置管理员访问密码。请在服务器本机打开 ${localUrl} 设置管理员密码，完成后刷新本页。`;
+      if (foot) foot.textContent = "为保护录像、NVR 凭据与配置，初始化前局域网客户端保持锁定。";
+    }
+  }
+
+  function hideAuthGate() {
+    const gate = $("authGate");
+    if (gate) gate.classList.add("hidden");
+    document.body.classList.remove("auth-gate-open");
+    state.auth.gateMode = "";
+  }
+
+  function renderAuthUi() {
+    const st = state.auth.status || {};
+    const btn = $("authUserBtn");
+    if (btn) {
+      if (!st.initialized) btn.textContent = "设置访问密码";
+      else if (st.authenticated) btn.textContent = "管理员";
+      else btn.textContent = "登录";
+      btn.title = !st.initialized
+        ? "尚未设置管理员访问密码"
+        : (st.authenticated ? "管理员账户：修改密码或退出登录" : "管理员登录");
+    }
+    const banner = $("authSetupBanner");
+    if (!banner) return;
+    if (st.access_granted && !st.initialized) {
+      banner.className = "alert";
+      const tail = st.lan_mode
+        ? "局域网客户端当前已锁定，设置后其它电脑才能登录访问。"
+        : "当前为仅本机模式；如需局域网共享，请先设置管理员密码。";
+      banner.innerHTML = `<strong>尚未设置管理员访问密码：</strong>${esc(tail)} <button class="btn btn-sm" type="button" data-act="auth-setup-or-change">设置访问密码</button>`;
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  function openAuthAccountModal() {
+    const st = state.auth.status || {};
+    if (!st.initialized) { openSetupPasswordModal(); return; }
+    if (!st.authenticated) { showAuthGate(st); return; }
+    const ttlH = Number(st.session_ttl_hours || 168);
+    openModal({
+      title: "管理员访问",
+      hideConfirm: true,
+      cancelText: "关闭",
+      body: `<p>当前已登录管理员。客户端浏览器只负责显示与操作，录像查询/下载、YOLO 推理与数据存储均在本服务端完成。</p>
+        <dl class="modal-kv">
+          <dt>访问方式</dt><dd>${st.lan_mode ? "局域网（其它电脑可用浏览器访问）" : "仅本机"}</dd>
+          <dt>会话有效期</dt><dd>${ttlH} 小时</dd>
+          <dt>数据范围</dt><dd>所有登录用户共享同一套视频库、任务与 NVR 配置</dd>
+        </dl>
+        <div class="row">
+          <button class="btn" type="button" data-act="auth-change-password">修改管理员密码</button>
+          <button class="btn btn-danger" type="button" data-act="auth-logout">退出登录</button>
+        </div>`,
+    });
+  }
+
+  function openSetupPasswordModal() {
+    const st = state.auth.status || {};
+    if (!st.can_setup) {
+      toast("仅服务器本机可初始化管理员密码；请到服务器本机页面操作", "err");
+      return;
+    }
+    openModal({
+      title: "设置管理员访问密码",
+      focusSelector: "#authSetupPassword",
+      api: "POST /api/auth/setup",
+      body: `<p>设置后所有访问（包括本机与局域网客户端）都需要登录管理员账户；密码只保存加盐哈希，不保存明文。</p>
+        <div class="stack">
+          <label class="field"><span class="lbl">管理员密码（至少 ${AUTH_MIN_PASSWORD} 个字符）</span><input id="authSetupPassword" type="password" autocomplete="new-password" maxlength="128"></label>
+          <label class="field"><span class="lbl">确认密码</span><input id="authSetupConfirm" type="password" autocomplete="new-password" maxlength="128"></label>
+        </div>`,
+      confirmText: "设置密码",
+      onConfirm: async () => {
+        const pw = ($("authSetupPassword") && $("authSetupPassword").value) || "";
+        const confirm = ($("authSetupConfirm") && $("authSetupConfirm").value) || "";
+        if (pw.length < AUTH_MIN_PASSWORD) throw new Error(`管理员密码至少需要 ${AUTH_MIN_PASSWORD} 个字符`);
+        if (pw !== confirm) throw new Error("两次输入的密码不一致");
+        await postAuthJson("/api/auth/setup", { password: pw });
+        closeModal();
+        toast("管理员访问密码已设置，正在刷新…", "ok");
+        window.location.reload();
+      },
+    });
+  }
+
+  function openChangePasswordModal() {
+    openModal({
+      title: "修改管理员密码",
+      focusSelector: "#authCurrentPassword",
+      api: "POST /api/auth/change-password",
+      body: `<p>修改成功后其它已登录浏览器会立即失效；当前浏览器保持登录。</p>
+        <div class="stack">
+          <label class="field"><span class="lbl">当前密码</span><input id="authCurrentPassword" type="password" autocomplete="current-password" maxlength="128"></label>
+          <label class="field"><span class="lbl">新密码（至少 ${AUTH_MIN_PASSWORD} 个字符）</span><input id="authNewPassword" type="password" autocomplete="new-password" maxlength="128"></label>
+          <label class="field"><span class="lbl">确认新密码</span><input id="authNewConfirm" type="password" autocomplete="new-password" maxlength="128"></label>
+        </div>`,
+      confirmText: "修改密码",
+      onConfirm: async () => {
+        const current = ($("authCurrentPassword") && $("authCurrentPassword").value) || "";
+        const next = ($("authNewPassword") && $("authNewPassword").value) || "";
+        const confirm = ($("authNewConfirm") && $("authNewConfirm").value) || "";
+        if (!current) throw new Error("请输入当前密码");
+        if (next.length < AUTH_MIN_PASSWORD) throw new Error(`新密码至少需要 ${AUTH_MIN_PASSWORD} 个字符`);
+        if (next !== confirm) throw new Error("两次输入的新密码不一致");
+        await postAuthJson("/api/auth/change-password", { current_password: current, new_password: next });
+        closeModal();
+        toast("管理员密码已修改，其它登录会话已失效", "ok");
+      },
+    });
+  }
+
+  async function logoutAuth() {
+    try {
+      const resp = await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+      if (!resp.ok && resp.status !== 401) throw new Error(`退出失败（HTTP ${resp.status}）`);
+    } catch (err) {
+      toast("退出登录失败：" + err.message, "err");
+      return;
+    }
+    closeModal();
+    window.location.reload();
+  }
+
+  async function handleAuthFormSubmit(ev) {
+    ev.preventDefault();
+    if (state.auth.submitting) return;
+    const mode = state.auth.gateMode;
+    if (mode !== "login" && mode !== "setup") return;
+    const pw = ($("authPassword") && $("authPassword").value) || "";
+    const confirm = ($("authConfirm") && $("authConfirm").value) || "";
+    if (!pw) { showAuthError("请输入管理员密码"); return; }
+    if (mode === "setup") {
+      if (pw.length < AUTH_MIN_PASSWORD) { showAuthError(`管理员密码至少需要 ${AUTH_MIN_PASSWORD} 个字符`); return; }
+      if (pw !== confirm) { showAuthError("两次输入的密码不一致"); return; }
+    }
+    const submit = $("authSubmit");
+    state.auth.submitting = true;
+    if (submit) { submit.disabled = true; submit.textContent = "请稍候…"; }
+    hideAuthError();
+    try {
+      await postAuthJson(mode === "setup" ? "/api/auth/setup" : "/api/auth/login", { password: pw });
+      window.location.reload();
+    } catch (err) {
+      showAuthError(err.message || "操作失败");
+      state.auth.submitting = false;
+      if (submit) {
+        submit.disabled = false;
+        submit.textContent = mode === "setup" ? "设置并登录" : "登录";
+      }
+    }
+  }
+
+  function setAccessResult(html, kind) {
+    const box = $("accessResult");
+    if (!box) return;
+    if (!html) { box.className = "alert hidden"; box.innerHTML = ""; return; }
+    const cls = kind === "ok" ? "ok" : kind === "err" ? "err" : kind === "info" ? "info" : "";
+    box.className = "alert" + (cls ? " " + cls : "");
+    box.innerHTML = html;
+  }
+
+  function renderAccessConfig() {
+    const pill = $("accessModePill");
+    const banner = $("accessBanner");
+    const modeSel = $("accessMode");
+    const d = state.access.data;
+    const st = state.auth.status || {};
+    if (pill) {
+      if (state.access.loading && !d) { pill.className = "pill info"; pill.textContent = "读取中"; }
+      else if (state.access.error) { pill.className = "pill err"; pill.textContent = "读取失败"; }
+      else if (d) {
+        pill.className = "pill " + (d.active_mode === "lan" ? "ok" : "muted");
+        pill.textContent = d.active_mode === "lan" ? "局域网已监听" : "仅本机监听";
+      }
+    }
+    if (banner) {
+      if (state.access.loading && !d) {
+        banner.className = "alert info";
+        banner.textContent = "正在读取访问配置…";
+      } else if (state.access.error) {
+        banner.className = "alert err";
+        banner.textContent = `读取访问配置失败：${state.access.error}`;
+      } else if (d) {
+        const modeText = d.active_mode === "lan" ? "局域网" : "仅本机";
+        if (d.restart_required) {
+          banner.className = "alert";
+          banner.textContent = `已保存监听配置 ${d.configured_host}（${d.configured_mode === "lan" ? "局域网" : "仅本机"}），与当前生效 ${d.active_host} 不同；请重启服务后生效（start.cmd -Stop 后重新 start.cmd）。`;
+        } else {
+          banner.className = "alert info";
+          banner.textContent = `当前监听 ${d.active_host}:${d.port}（${modeText}）；修改访问方式会写入 ${d.env_file}，需重启服务后生效。`;
+        }
+      } else {
+        banner.className = "alert info";
+        banner.textContent = "点击「重新读取」加载访问配置。";
+      }
+    }
+    if ($("accessEnvHint")) $("accessEnvHint").textContent = d && d.env_file ? `→ ${d.env_file}` : "";
+    if (modeSel && d) modeSel.value = d.configured_mode === "lan" ? "lan" : "local";
+    if ($("accessActive")) $("accessActive").value = d ? `${d.active_host}:${d.port} · ${d.active_mode === "lan" ? "局域网" : "仅本机"}` : "读取中…";
+    if ($("accessAuth")) $("accessAuth").value = st.initialized ? "已设置（登录保护已启用）" : "未设置（请先设置管理员密码）";
+    if ($("accessUrls")) {
+      const urls = d && Array.isArray(d.urls) ? d.urls : [];
+      const savedUrls = d && d.configured_mode === "lan" && d.restart_required && Array.isArray(d.saved_urls) ? d.saved_urls : [];
+      const all = Array.from(new Set([...urls, ...savedUrls]));
+      $("accessUrls").innerHTML = all.length
+        ? all.map((u) => `<code class="api">${esc(u)}</code>`).join("")
+        : `<span class="hint">暂无访问地址</span>`;
+    }
+  }
+
+  async function loadAccessConfig() {
+    if (state.access.loading) return;
+    if (state.access.loaded) { renderAccessConfig(); return; }
+    state.access.loading = true;
+    state.access.error = "";
+    renderAccessConfig();
+    try {
+      const [net, authStatus] = await Promise.all([api("/api/network/config"), fetchAuthStatus()]);
+      state.access.data = net;
+      state.auth.status = authStatus;
+      state.access.loaded = true;
+      renderAuthUi();
+    } catch (err) {
+      state.access.error = err.message || "未知错误";
+    } finally {
+      state.access.loading = false;
+      renderAccessConfig();
+    }
+  }
+
+  async function saveAccessConfig() {
+    const sel = $("accessMode");
+    const mode = sel && sel.value === "local" ? "local" : "lan";
+    const btn = document.querySelector('[data-act="access-save"]');
+    if (btn) btn.disabled = true;
+    setAccessResult("正在保存访问方式并写入 .env…", "info");
+    try {
+      const data = await api("/api/network/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      state.access.data = data;
+      state.access.loaded = true;
+      renderAccessConfig();
+      const label = mode === "lan" ? "局域网（0.0.0.0）" : "仅本机（127.0.0.1）";
+      const msg = data.restart_required
+        ? `已保存 ${esc(data.env_file || ".env")}：访问方式改为 ${esc(label)}。需重启服务后生效：先执行 <code>start.cmd -Stop</code>，再执行 <code>start.cmd</code>。`
+        : `已保存 ${esc(data.env_file || ".env")}：访问方式为 ${esc(label)}，当前已生效。`;
+      setAccessResult(msg, data.restart_required ? "warn" : "ok");
+      toast(data.restart_required ? "访问方式已保存，重启服务后生效" : "访问方式已保存", "ok");
+    } catch (err) {
+      setAccessResult(`保存失败：${esc(err.message)}`, "err");
+      toast("保存访问方式失败：" + err.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // ---------------- 配置（大华 NVR → .env） ----------------
 
   function setConfigResult(html, kind) {
@@ -4392,6 +4759,28 @@
       case "config-save":
         await saveDahuaConfig();
         break;
+      case "access-reload":
+        state.access.loaded = false;
+        await loadAccessConfig();
+        toast("已重新读取访问配置", "ok");
+        break;
+      case "access-save":
+        await saveAccessConfig();
+        break;
+      case "auth-account":
+        openAuthAccountModal();
+        break;
+      case "auth-setup-or-change":
+        closeModal();
+        openSetupPasswordModal();
+        break;
+      case "auth-change-password":
+        closeModal();
+        openChangePasswordModal();
+        break;
+      case "auth-logout":
+        await logoutAuth();
+        break;
       case "health-refresh":
         await loadHealth();
         toast("已刷新健康状态（GET /api/health）", "ok");
@@ -4634,6 +5023,7 @@
       }
     });
     if ($("uploadForm")) $("uploadForm").addEventListener("submit", handleUpload);
+    if ($("authForm")) $("authForm").addEventListener("submit", handleAuthFormSubmit);
     if ($("localForm")) $("localForm").addEventListener("submit", handleLocalImport);
     if ($("loadGbChannels")) $("loadGbChannels").addEventListener("click", loadGbChannels);
     if ($("refreshGbStatus")) $("refreshGbStatus").addEventListener("click", refreshGbStatus);
@@ -4697,12 +5087,9 @@
     });
   }
 
-  async function init() {
-    applyUiVisibility();
-    bindEvents();
-    initNvrHistoryDefaults();
-    initDahuaDefaults();
-    initActivityRanges();
+  async function startApp() {
+    if (state.appStarted) return;
+    state.appStarted = true;
     try {
       await loadConfig();
     } catch (err) {
@@ -4728,6 +5115,44 @@
     updateDownloadEstimate();
     if (state.view === "activity") loadActivitySegments();
     scheduleAutoRefresh();
+  }
+
+  async function init() {
+    applyUiVisibility();
+    bindEvents();
+    initNvrHistoryDefaults();
+    initDahuaDefaults();
+    initActivityRanges();
+    let savedMsg = "";
+    try {
+      savedMsg = sessionStorage.getItem("monitorAuthMessage") || "";
+      sessionStorage.removeItem("monitorAuthMessage");
+    } catch (err) { /* ignore */ }
+    let status;
+    try {
+      status = await fetchAuthStatus();
+    } catch (err) {
+      showAuthGate({
+        initialized: true,
+        login_required: false,
+        can_setup: false,
+        access_granted: false,
+        locked_reason: "network",
+        local_url: `${location.origin}/`,
+      });
+      const locked = $("authLocked");
+      if (locked) locked.textContent = `无法读取登录状态或连接服务：${err.message}。请确认服务运行后刷新本页。`;
+      return;
+    }
+    state.auth.status = status;
+    if (!status.access_granted) {
+      showAuthGate(status);
+      if (savedMsg) showAuthError(savedMsg);
+      return;
+    }
+    hideAuthGate();
+    renderAuthUi();
+    await startApp();
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { init(); });

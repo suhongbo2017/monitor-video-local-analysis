@@ -6,6 +6,8 @@
   [string]$SdkZip = "",
   [string]$PipIndex = "",
   [switch]$Autostart,
+  [switch]$LocalOnly,
+  [switch]$NoFirewall,
   [switch]$NoStart,
   [switch]$NoBrowser,
   [switch]$Check,
@@ -22,6 +24,7 @@ $EnvFile = Join-Path $Root '.env'
 $EnvExample = Join-Path $Root '.env.example'
 $StartScript = Join-Path $Root 'scripts\start.ps1'
 $CheckScript = Join-Path $Root 'scripts\check_env.py'
+$ConfigureScript = Join-Path $Root 'scripts\configure_lan.py'
 
 function Write-Step([string]$Text) {
   Write-Host ""
@@ -34,6 +37,39 @@ function Write-Warn([string]$Text) {
 function Invoke-StartScript([string[]]$Arguments) {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $StartScript @Arguments | ForEach-Object { Write-Host $_ }
   return [int]$LASTEXITCODE
+}
+
+function Set-AccessMode([string]$Mode) {
+  & $VenvPython $ConfigureScript --mode $Mode --json | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "保存访问模式失败：$Mode"
+    exit 1
+  }
+}
+
+function Get-AccessInfo {
+  $raw = & $VenvPython $ConfigureScript --json 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
+  try { return ($raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Ensure-LanFirewall([int]$FirewallPort) {
+  $ruleName = "Imou Video Monitor TCP $FirewallPort"
+  try {
+    $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+    if ($existing) {
+      Write-Host "已存在防火墙规则：$ruleName（专用网络 TCP $FirewallPort）"
+      return $true
+    }
+    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $FirewallPort -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+    Write-Host "已添加 Windows 防火墙规则：$ruleName（仅专用网络 + 本地子网，TCP $FirewallPort）"
+    return $true
+  } catch {
+    Write-Warn "未能自动添加 Windows 防火墙规则（通常需要管理员权限）。"
+    Write-Host "请以管理员身份打开 PowerShell 执行："
+    Write-Host "  New-NetFirewallRule -DisplayName `"$ruleName`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $FirewallPort -Profile Private -RemoteAddress LocalSubnet"
+    return $false
+  }
 }
 
 if ($Check) {
@@ -116,6 +152,27 @@ if (-not (Test-Path $EnvFile)) {
   Write-Host "保留已有 .env（不覆盖、不写入任何凭据）。"
 }
 
+Write-Step "配置访问方式与防火墙"
+if ($LocalOnly) {
+  Set-AccessMode 'local'
+  Write-Host "仅本机模式：监听 127.0.0.1，不开放局域网。"
+} else {
+  Set-AccessMode 'lan'
+  Write-Host "局域网模式：服务将监听 0.0.0.0，内网其它电脑可通过局域网地址访问。"
+}
+$access = Get-AccessInfo
+$effectivePort = if ($access -and $access.port) { [int]$access.port } else { $Port }
+if (-not $LocalOnly -and -not $NoFirewall) {
+  $firewallOk = Ensure-LanFirewall -FirewallPort $effectivePort
+  if (-not $firewallOk) {
+    Write-Warn "如果其它电脑无法访问，请以管理员身份重新运行 install.cmd，或手动添加上述防火墙规则。"
+  }
+}
+if (-not $LocalOnly) {
+  Write-Host "首次访问请先在服务器本机浏览器打开 http://127.0.0.1:$effectivePort/ 设置管理员访问密码；"
+  Write-Host "设置成功后，局域网其它电脑才会允许登录访问。"
+}
+
 if ($SkipModel) {
   Write-Host "跳过模型下载（-SkipModel）。"
 } else {
@@ -171,22 +228,22 @@ if (-not $sdkReady) {
 }
 
 if ($Autostart) {
-  Write-Step "安装登录自启动"
+  Write-Step "安装开机自启动"
   Invoke-StartScript @('-InstallAutostart') | Out-Null
 }
 
 if (-not $NoStart) {
   Write-Step "启动本地服务"
-  $exit = Invoke-StartScript @('-Port', "$Port")
+  $exit = Invoke-StartScript @('-Port', "$effectivePort")
   if ($exit -ne 0) {
-    Write-Error "服务启动失败（端口 $Port）。请检查上方错误，或运行 start.cmd -Status 查看日志。"
+    Write-Error "服务启动失败（端口 $effectivePort）。请检查上方错误，或运行 start.cmd -Status 查看日志。"
     exit $exit
   }
 }
 
 if (-not $NoStart -and -not $NoBrowser) {
   Write-Step "打开浏览器"
-  $url = "http://127.0.0.1:$Port/"
+  $url = "http://127.0.0.1:$effectivePort/"
   try {
     Start-Process $url
     Write-Host "已打开：$url"
@@ -197,8 +254,14 @@ if (-not $NoStart -and -not $NoBrowser) {
 
 Write-Host ""
 Write-Host "安装完成。" -ForegroundColor Green
-Write-Host "服务地址：http://127.0.0.1:$Port/"
-Write-Host "下一步：进入「配置」页新增或修改大华 NVR 并保存（自动写入 .env）；进入「大华直连」查询/下载录像。"
+$access = Get-AccessInfo
+Write-Host "本机访问：http://127.0.0.1:$effectivePort/"
+if ($access -and $access.lan_urls -and $access.lan_urls.Count -gt 0) {
+  foreach ($lanUrl in $access.lan_urls) {
+    Write-Host "局域网访问：$lanUrl"
+  }
+}
+Write-Host "下一步：首次请在本机页面设置管理员访问密码；之后进入「配置」页新增或修改大华 NVR 并保存（自动写入 .env）；进入「大华直连」查询/下载录像。"
 if ($sdkReady) {
   Write-Host "SDK 状态：已安装（dhnetsdk.dll 就绪）"
 } else {

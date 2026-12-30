@@ -2,8 +2,9 @@
 
 本地化的视频人形检测应用：支持**本地视频上传/导入**与**大华 NetSDK 局域网直连快速读取回放/下载**（`dhnetsdk.dll`，绕过 VPS/SSH 与 GB28181 实时回放）；使用 `ffmpeg + 本地 YOLO11n ONNX 模型（CPU）` 做通用人形（COCO `person`）检测，结果写入 SQLite，并在轻量中文 Web 页面中查看、导出。
 
-- **一键安装**：双击 `install.cmd` 自动创建虚拟环境、安装依赖、初始化 `.env`、下载模型、可选安装大华 SDK、启动 8000 服务并打开浏览器；完成后在「配置」页填写大华 NVR 即可使用。
-- 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：默认顶部 8 模块（概览 / 导入检测 / 视频库 / 检测结果 / 大华直连 / 预览 / 配置 / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义；「配置」页管理大华 NVR 并自动写入 `.env`；「预览」页刷新时对所选录像机全部通道各截取一帧画面（非实时视频）。
+- **一键安装**：双击 `install.cmd` 自动创建虚拟环境、安装依赖、初始化 `.env`、下载模型、可选安装大华 SDK、配置访问方式、启动 8000 服务并打开浏览器；完成后在「配置」页填写大华 NVR 即可使用。
+- **局域网共享（服务端 + 浏览器客户端）**：默认监听 `0.0.0.0`，内网其它电脑/手机无需安装 Python/模型/SDK，浏览器访问 `http://<主机IP>:8000/` 即可；NVR 直连、ffmpeg、YOLO 推理、数据库与文件全部由服务端完成。首次在本机设置管理员密码后，所有 `/api`、`/media` 与文档接口均需登录（HttpOnly 会话 Cookie、PBKDF2 哈希、失败限速、Origin/CSRF 校验）；未设置密码前局域网客户端保持锁定。
+- 页面为方案 B「现代视频运营中台」单页（原生 HTML/CSS/JS，无构建链、无 CDN/外链）：默认顶部 8 模块（概览 / 导入检测 / 视频库 / 检测结果 / 大华直连 / 预览 / 配置 / 任务）+ 全局状态条（健康/存储/流量提示），支持桌面、平板与移动端；所有动态文本经 `esc()` 转义；「配置」页管理访问方式、管理员密码与大华 NVR 并自动写入 `.env`；「预览」页刷新时对所选录像机全部通道各截取一帧画面（非实时视频）。
 - **默认收敛**：国标录制、NVR 录像、活动回放默认隐藏（`UI_HIDDEN_VIEWS=gb,nvr,activity`），启动不依赖 VPS/SSH；后端接口与数据保留，清空该配置即可恢复全部 11 个模块（详见第 3 节）。
 - **大华 NetSDK 局域网直连**：录像机在局域网且提供大华 NetSDK（默认 37777）时，配置大华 NVR（页面「配置」或 `.env` 的 `DAHUA_NVR_*`）并安装官方 `dhnetsdk.dll` 后，经 **`CLIENT_QueryRecordFile`** 查询录像文件、**`CLIENT_DownloadByTimeEx`** 按时间直连下载 `.dav`（不经过 VPS/SSH、不触发设备实时 GB28181 回放），再由 ffmpeg `dhav` 解复用器**无损转封装 MP4**（`-c:v copy`，不转码）进入既有 YOLO 人形检测流水线；支持多台 NVR 独立通道映射。官方示例见安装包 `Demos/PlayBackAndDownloadDemo`，安装脚本 `scripts/install_dahua_sdk.py`。
 - **视频重命名 / 删除**（item 59）：`PATCH /api/videos/{id}` 仅修改展示名称 `original_name`；`DELETE /api/videos/{id}` 删除视频归属源文件（若仍在）、缩略图、抽帧/标注图、检测结果与任务记录并同步存储统计；分析中/进行中任务或 Windows 文件被占用返回 409（占用时整体回滚、不产生半删除状态；短暂占用自动退避重试）；前端对 200/204/400/404/409/500 与网络不可达均给出中文可读提示，并在删除/重命名后刷新列表与 `/api/storage` 统计。
@@ -42,23 +43,45 @@
 1. 创建/复用 `.venv`（优先 `py -3.11`，支持 Python 3.10–3.12 x64）
 2. 安装 `requirements.txt` 依赖（`-Dev` 安装测试依赖，`-PipIndex` 可指定镜像）
 3. `.env` 不存在时从 `.env.example` 创建（不覆盖已有配置、不写入凭据）
-4. 检查并下载 YOLO11n 模型
-5. 自动发现 `Downloads` 中的官方大华 SDK 包（或 `-SdkZip` 指定）并安装到 `.cache/dahua_sdk/sdk`；未找到时给提示并继续
-6. 启动 8000 常驻服务并自动打开 <http://127.0.0.1:8000/>
+4. 配置访问方式（默认局域网 `APP_HOST=0.0.0.0`；`-LocalOnly` 仅本机）并尝试添加 Windows 防火墙专用网络规则（`-NoFirewall` 跳过；非管理员会给出具体命令）
+5. 检查并下载 YOLO11n 模型
+6. 自动发现 `Downloads` 中的官方大华 SDK 包（或 `-SdkZip` 指定）并安装到 `.cache/dahua_sdk/sdk`；未找到时给提示并继续
+7. 启动 8000 常驻服务并自动打开 <http://127.0.0.1:8000/>
 
-完成后只需在页面「**配置**」页新增/编辑大华 NVR 并保存（自动写入 `.env` 并热加载），然后在「**大华直连**」查询/下载录像。
+首次打开后先点击「设置访问密码」设置管理员密码（至少 8 位）；之后在「**配置**」页新增/编辑大华 NVR 并保存（自动写入 `.env` 并热加载），在「**大华直连**」查询/下载录像。其它电脑用浏览器访问 `http://<主机IP>:8000/` 并登录即可。
 
 常用参数：
 
 ```powershell
-.\install.cmd -Check                 # 只做环境诊断（Python/依赖/ffmpeg/模型/SDK/配置）
+.\install.cmd -Check                 # 只做环境诊断（Python/依赖/ffmpeg/模型/SDK/访问方式/配置）
 .\install.cmd -SdkZip D:\downloads\General_NetSDK_*_Win64_*.zip
 .\install.cmd -PipIndex https://pypi.tuna.tsinghua.edu.cn/simple
-.\install.cmd -Dev -Autostart        # 测试依赖 + 登录自启动
+.\install.cmd -LocalOnly             # 只监听 127.0.0.1，不开放局域网
+.\install.cmd -NoFirewall            # 不改 Windows 防火墙
+.\install.cmd -Dev -Autostart        # 测试依赖 + 开机自启动（管理员为 SYSTEM 计划任务，否则当前用户登录自启动）
 .\install.cmd -SkipModel -SkipSdk -NoBrowser   # 跳过模型/SDK/浏览器
 ```
 
 之后单独启动/停止服务仍可用 `.\start.cmd`、`.\start.cmd -Status`、`.\start.cmd -Stop`。
+
+### 局域网共享与管理员登录
+
+- **服务端/客户端分工**：服务端（一台与 NVR 同网段的 Windows x64 主机）负责大华 NetSDK、ffmpeg、YOLO11n 推理、SQLite 与文件存储；客户端只运行浏览器，负责显示页面、上传/下载文件与触发操作，不需要 Python、模型或 SDK。所有登录用户共享同一套视频库、任务与大华 NVR 配置。
+- **首次初始化**：在服务器本机打开 <http://127.0.0.1:8000/>，点击顶部「设置访问密码」或提示条中的「设置访问密码」，设置至少 8 个字符的管理员密码。密码只保存 PBKDF2-HMAC-SHA256 加盐哈希到 `data/auth.json`，不写入 `.env`、日志或接口响应。未设置密码前，局域网监听模式仅允许服务器本机访问，远程客户端返回明确“请在服务器本机完成初始化”的锁定提示。
+- **登录保护**：设置密码后所有 `/api`、`/media`、`/docs` 与 `/openapi.json` 均需登录；会话 Cookie 为 `HttpOnly`、`SameSite=Lax`（HTTPS 时加 `Secure`），默认有效期 `AUTH_SESSION_TTL_HOURS=168`。修改/重置密码或重启服务会使旧会话失效；登录失败 5 次/5 分钟按客户端 IP 限速（429）；非 GET 请求校验 `Origin/Referer` 与 `Host` 一致（跨站 403）。
+- **访问地址**：`.\start.cmd -Status` 与安装结束会列出 `http://127.0.0.1:8000/` 及本机局域网地址（如 `http://192.168.100.17:8000/`）。网络有多块网卡时会列出多个，请选择其它电脑可达的网段；建议在路由器为服务器保留固定 IP/DHCP 绑定。
+- **Windows 防火墙**：`install.cmd` 默认尝试添加规则 `Imou Video Monitor TCP 8000`（入站、TCP 8000、仅「专用网络」+ 本地子网）。该操作通常需要管理员权限；若当前不是管理员，脚本会打印需要执行的命令，请以管理员身份重新运行 `install.cmd`（或执行打印的 `New-NetFirewallRule ... -Profile Private -RemoteAddress LocalSubnet` 命令）。
+- **配置页**：「配置」→「访问与登录」可在局域网/仅本机之间切换、查看当前访问地址与管理员密码状态；保存会更新 `.env` 的 `APP_HOST`，**需重启服务生效**（`.\start.cmd -Stop` 后重新 `.\start.cmd`）。顶部「访问密码/管理员」按钮可设置/修改密码与退出登录。
+- **忘记密码**：在服务器本机执行以下命令重置（交互输入新密码，不输出/不记录密码；旧的登录会话立即失效）：
+
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\reset_admin_password.py
+  # 自动化/脚本场景（两行：新密码 + 确认密码）：
+  # Get-Content .\new-password.txt | .\.venv\Scripts\python.exe scripts\reset_admin_password.py --password-stdin
+  ```
+
+- **安全边界**：默认使用内网 HTTP + 管理员登录，仅适合受信任局域网；HTTP 下密码与会话传输未加密，**不要直接映射到公网**。需要跨网段/不完全可信网络时，请在本项目前加反向代理启用 HTTPS（并限制来源网段/VPN）。当前只有一个管理员密码，所有登录用户权限相同，没有按用户隔离的视频库或审计日志。
+- **主机常驻**：服务器需长期开机并关闭休眠；`install.cmd -Autostart` 在管理员权限下注册 SYSTEM 开机计划任务 `ImouVideoServer`（无需登录桌面），非管理员则回退为当前用户 `HKCU Run` 登录自启动；卸载用 `.\start.cmd -UninstallAutostart`。`start.ps1` 启动服务时会忽略继承的 `APP_HOST` 环境变量，确保以 `.env` 中的监听配置为准。
 
 ### 恢复隐藏的旧模块（可选）
 
@@ -130,7 +153,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCount
 .\start.cmd -Status
 # 停止受管服务（只停止本项目的守护/`python -m app` 监听进程）
 .\start.cmd -Stop
-# 安装/移除当前用户登录自启动（保证重启登录后自动恢复 8000）
+# 安装/移除开机/登录自启动（管理员 → SYSTEM 开机计划任务；否则当前用户 HKCU Run）
 .\start.cmd -InstallAutostart
 .\start.cmd -UninstallAutostart
 ```
@@ -141,8 +164,9 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCount
 - 未运行时通过 WMI `Win32_Process.Create` 启动 `scripts/server_daemon.py`：父进程是系统 `WmiPrvSE.exe`，不隶属于当前 PowerShell/Orca 会话，关闭终端后继续常驻。
 - 守护进程用文件锁保证单实例，启动 `.venv\Scripts\python.exe -m app`，子进程异常退出后 3 秒自动重启；收到 `-Stop` 标记后停止子进程并退出。
 - 日志：`logs/server.out.log`、`logs/server.err.log`、`logs/daemon.log`（超 5 MB 启动时轮转为 `.prev`）；PID：`logs/daemon.pid`、`logs/server.pid`；单实例锁/停止标记：`logs/daemon.lock`、`logs/daemon.stop`。
-- 登录自启动写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ImouVideoServer` 值（登录后隐藏运行 `scripts/start.ps1`），无需管理员权限；卸载用 `-UninstallAutostart`。
-- 手动排查仍可用前台命令 `.\.venv\Scripts\python.exe -m app`（请确认先 `.\start.cmd -Stop`，否则端口冲突）。
+- 自启动：以管理员身份执行 `-InstallAutostart` 时注册 Windows 计划任务 `ImouVideoServer`（触发器 AtStartup、账户 SYSTEM、最高权限），开机即启动、无需登录桌面；非管理员或创建失败时回退写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ImouVideoServer`（登录后隐藏运行 `scripts/start.ps1`）。卸载用 `-UninstallAutostart`（同时移除计划任务与 HKCU 值）。
+- 服务进程由守护启动时会移除继承的 `APP_HOST` 环境变量并把 `APP_PORT` 设为 `-Port`，确保监听配置以 `.env` 为准，避免终端环境变量覆盖配置页修改。
+- 手动排查仍可用前台命令 `.\.venv\Scripts\python.exe -m app`（请确认先 `.\start.cmd -Stop`，否则端口冲突；前台启动时当前进程的 `APP_HOST/APP_PORT` 环境变量会覆盖 `.env`）。
 
 说明：
 
@@ -188,14 +212,18 @@ project-root/
 │   ├── activity.py      # 人形活动索引扫描（1fps/30s 合并/分块复用续扫）、活动片段播放、任意时间段下载与临时文件清理
 │   ├── tasks.py         # 线程池任务执行器
 │   ├── timeutil.py      # UTC 时间工具
+│   ├── auth.py          # 管理员密码哈希、内存会话、登录限速与访问策略
+│   ├── network.py       # 监听模式/局域网地址、APP_HOST 写入 .env
 │   ├── redact.py        # URL / Bearer / Authorization / 密钥脱敏
 │   ├── schemas.py       # 请求体模型
 │   └── static/          # index.html / app.css / app.js（无 CDN）
 ├── install.cmd          # 一键安装入口：venv/依赖/.env/模型/SDK/启动/打开浏览器（调用 scripts/install.ps1）
 ├── start.cmd            # 常驻启动/查看/停止/登录自启动入口（调用 scripts/start.ps1）
-├── scripts/install.ps1  # 一键安装脚本（幂等；支持 -Check/-Dev/-Force/-SdkZip/-PipIndex/-Autostart/-NoStart/-NoBrowser）
-├── scripts/check_env.py # 安装环境诊断（Python/依赖/ffmpeg/模型/SDK/配置）
+├── scripts/install.ps1  # 一键安装脚本（幂等；支持 -Check/-Dev/-Force/-SdkZip/-PipIndex/-Autostart/-LocalOnly/-NoFirewall/-NoStart/-NoBrowser）
+├── scripts/check_env.py # 安装环境诊断（Python/依赖/ffmpeg/模型/SDK/访问方式/配置）
 ├── scripts/start.ps1    # 端口/健康检查 + WMI 脱离会话启动守护 + 状态/停止/自启动
+├── scripts/configure_lan.py # 查看/切换仅本机或局域网监听模式（写 .env 的 APP_HOST）
+├── scripts/reset_admin_password.py # 本机重置管理员访问密码（仅保存新哈希，不输出密码）
 ├── scripts/server_daemon.py # 常驻守护进程（单实例、日志、异常重启、停止标记）
 ├── scripts/download_model.py
 ├── scripts/install_dahua_sdk.py
@@ -226,7 +254,8 @@ project-root/
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | 服务监听地址与端口（仅本机使用，默认不对外暴露） |
+| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8000`（`.env.example`；未配置时默认 `127.0.0.1`） | 服务监听地址与端口：`0.0.0.0` 局域网共享，`127.0.0.1` 仅本机；修改后重启服务生效 |
+| `AUTH_SESSION_TTL_HOURS` | `168` | 管理员登录会话有效期（1–720 小时）；会话仅存内存，重启服务、修改或重置密码后失效 |
 | `UI_HIDDEN_VIEWS` | `gb,nvr,activity` | 隐藏的前端模块（逗号分隔）；默认隐藏国标录制、NVR 录像、活动回放，新增的「预览」默认可见。留空 `UI_HIDDEN_VIEWS=` 恢复全部 11 个模块，修改后重启服务 |
 | `DATA_DIR` | `data` | 数据根目录（相对项目根或绝对路径） |
 | `IMPORT_ALLOWED_ROOTS` | `data/imports` | 允许本地路径导入的根目录，多个用系统路径分隔符（Windows `;`）。**不要把整个磁盘配进来** |
@@ -321,7 +350,8 @@ project-root/
 - **视频库**：卡片网格 + 详情抽屉，支持搜索/来源/状态/排序；卡片「⋯」菜单与抽屉提供查看结果、开始/重新分析（仅 `file_available=true` 且非分析中）、导出 CSV/JSON、打开源文件（仅 `file_available=true`）、复制 ID、**重命名视频**、**删除视频**；菜单 fixed 定位并钳制在视口内（移动端同样完整可见），Analyzing 中禁用删除并由后端 409 兜底。
 - **大华直连**：选择 NVR 录像机与通道，按时间查询 NVR 录像并快速拉取转封装分析（多台 NVR 可切换）。
 - **通道预览**：选择 NVR 录像机与抓图码流，点击「刷新画面（截取全部通道）」对全部通道各截取一帧 JPEG（非实时视频）；显示通道名/映射 ID/截取时间/失败原因，点击卡片放大图片。一次只允许一台录像机截取；图片按 NVR/通道保留最新一张。
-- **配置**：大华 NVR 新增/编辑/移除；保存自动写入根目录 `.env` 并热加载，密码不回显。
+- **配置**：顶部「访问与登录」展示当前监听/管理员密码状态、保存局域网或仅本机模式（写入 `.env`，重启后生效）、设置/修改管理员密码；大华 NVR 新增/编辑/移除；保存自动写入根目录 `.env` 并热加载，密码不回显。
+- **登录与访问控制**：监听局域网且未设管理员密码时，本机页面显示“设置访问密码”提示条，远程客户端显示锁定页；设置密码后所有浏览器先进入管理员登录页，右上角「管理员」可修改密码/退出。会话过期或后端重启返回 401 时页面自动回到登录页。
 - **任务**：进行中/历史任务与类型筛选、取消/进度查看。
 - **检测结果**：摘要（抽帧总数/检出人形帧/检测框总数/单帧最多人数/首次末次出现/平均与总耗时/分析配置，可折叠）+ 前端筛选（仅有人形、最低置信度、开始/结束秒、排序）+ 分页（6/9/12/24 帧）+ 时间轴列表 + 帧详情抽屉（标注图、人数、时间、推理耗时、检测框明细、上一帧/下一帧）；`GET /api/videos/{id}/results` 一次返回全部帧，筛选/分页不改后端语义；导出仍为整次分析（`only_with_person` 语义保持，不受置信度/时间筛选影响）。
 - **国标录制 / NVR 录像 / 活动回放 / 任务**：保留全部原有能力，UI 重做后分别位于独立标签；活动回放见下方步骤 5，任务中心展示 `activity_scan / activity_playback / nvr_download / gb28181_*` 与 `cancelled/failed/succeeded` 状态，自动轮询空闲 5s / 活跃 2s（签名比对避免无变化重绘）。
@@ -581,7 +611,14 @@ curl.exe -X POST http://127.0.0.1:8000/api/activity/scans ^
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 健康检查、ffmpeg/模型/存储占用/`gb28181` 配置状态 |
+ | GET | `/api/auth/status` | 公开：返回 `initialized/authenticated/login_required/setup_required/can_setup/access_granted/locked_reason/lan_mode/loopback/client_ip/listen_host/port/local_url/session_ttl_hours`（无凭据） |
+ | POST | `/api/auth/setup` | 首次设置管理员密码（仅回环地址、仅未初始化时；至少 8 位；成功后创建会话 Cookie） |
+ | POST | `/api/auth/login` | 管理员登录；错误 401，连续失败 5 次/5 分钟返回 429 + `Retry-After`；成功设置 HttpOnly 会话 Cookie |
+ | POST | `/api/auth/logout` | 注销当前会话并清除 Cookie |
+ | POST | `/api/auth/change-password` | 已登录：`{current_password,new_password}` 修改密码；旧会话全部失效并下发新会话 Cookie |
+ | GET | `/api/network/config` | 已登录：当前监听、已保存 `.env` 配置、访问地址列表、`restart_required`、`env_override` |
+ | PUT | `/api/network/config` | 已登录：`{mode:"lan"|"local"}` 更新 `.env` 的 `APP_HOST`（不热切换监听，重启生效） |
+ | GET | `/api/health` | 健康检查、ffmpeg/模型/存储占用/`gb28181` 配置状态（未登录时仅本机回环可用于启动脚本健康检查） |
 | GET | `/api/config` | 前端默认参数、导入目录、本地视频存储上限、`gb28181` 默认时长与状态 |
 | GET | `/api/storage` | 当前本地视频存储占用：`used_bytes/limit_bytes/limit_mb/remaining_bytes/usage_percent/over_limit/video_files` |
 | POST | `/api/videos/upload` | 上传本地视频（可选 `auto_analyze`） |
@@ -899,6 +936,15 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 - **收敛验证**：默认 `UI_HIDDEN_VIEWS=gb,nvr,activity`；真实 8000 服务 `/api/config.ui.hidden_views=["gb","nvr","activity"]`、首页注入一致、默认 8 个可见模块（新增「预览」）；浏览器 smoke 通过（8 标签、隐藏模块入口点击回退概览、任务类型筛选隐藏旧类型、概览无国标健康行、顶部流量提示收敛），`tests/test_ui_convergence.py` 覆盖默认隐藏/恢复/非法值/`auto` 隧道判断/HTML 注入。隔离服务验证 `UI_HIDDEN_VIEWS=` 空值时恢复 11 模块注入与 SSH 隧道启用（未运行真实 NVR 流程）。
 - **安装验证**：`install.cmd -Check`（真实浏览器/依赖/模型/SDK 诊断）通过；`install.cmd -SkipModel -SkipSdk -NoBrowser` 实测复用 `.venv`、安装依赖、保留 `.env`、调用 `start.ps1` 并复用运行中的 8000 服务成功；默认双击流程会继续启动服务并 `Start-Process http://127.0.0.1:8000/`。SDK 安装脚本新增 `.7z` 支持（7z/7zz/Windows tar 自动回退）。未在干净机器上验证从零创建 `.venv` 的完整网络安装（当前机器复用现有 `.venv`）。
 
+### 6.12 局域网共享、登录与访问安全（2026-12-30）
+
+- **后台认证**：新增 `app/auth.py` + `app/network.py`。`data/auth.json` 只保存 PBKDF2-HMAC-SHA256（210,000 次迭代、16 字节随机盐）与随机 `version_id`；会话为进程内随机会话 + HttpOnly/SameSite=Lax Cookie（HTTPS 时 Secure），默认 168 小时；重启、改密、重置密码（`version_id` 变化）使旧会话失效；登录失败 5 次/5 分钟按 IP 返回 429 + Retry-After；非 GET `/api/*` 校验 Origin/Referer 与 Host 一致（不一致 403）；设置密码后所有 `/api`、`/media`、`/docs`、`/openapi.json` 均需登录（`/api/health` 仅本机回环免登录供 `start.ps1` 健康检查）。
+- **首次初始化/访问策略**：局域网监听（`APP_HOST=0.0.0.0`）且未设置密码时，服务器本机可访问并显示“设置访问密码”提示条；非回环客户端 `/api/auth/status` 返回 `access_granted=false`/`locked_reason=setup_on_host_required`，其它 `/api`/`/media` 返回 403 并提示到服务器本机初始化；设置密码后所有客户端都需登录（本机同样需登录）。仅本机模式（`APP_HOST=127.0.0.1`）未设置密码时保持原有开放本地使用，并提示可设置密码。
+- **真实服务验证**：`.env` 已切换 `APP_HOST=0.0.0.0` 并通过 `scripts/start.ps1` 重启，`netstat` 显示 `0.0.0.0:8000 LISTENING`；本机 `GET /api/auth/status` 为 `lan_mode=true, access_granted=true, setup_required=true`，`GET /api/config` 200；从本机局域网地址 `http://192.168.100.17:8000` 请求 `status` 返回 `can_setup=false, access_granted=false, locked_reason=setup_on_host_required`，`GET /api/config` 返回 403 中文初始化提示。当前未设置管理员密码（留给用户在服务器本机首次设置），因此未在真实 `.env` 中写入任何测试密码或认证文件。
+- **浏览器真实交互**：隔离 8014 服务（临时 data，不改 `.env`）实测：本机首次设置密码弹窗 → 设置成功并刷新 → “配置/访问与登录”显示“局域网已监听”、当前监听 `0.0.0.0`、访问地址、管理员密码已设置 → 退出登录 → 登录页错误密码显示“管理员密码错误” → 正确密码登录成功。隔离 8015 服务（预置测试密码，临时 data）实测开启管理员登录后的完整 `browser_smoke`：Node API 与 Chrome UI 均登录成功，全部断言通过（导航计数 2 = 登录页 + 刷新，`app.js` 200/304 接受），0 console/page/资源错误。
+- **测试**：`pytest -q` → **135 passed, 3 skipped**（新增 `tests/test_auth_lan.py` 7 项：网络辅助/配置校验、局域网未初始化本机/远程策略、首次设置密码与哈希不落明文、限速/CSRF/改密使旧会话失效、双客户端独立会话与共享数据、WAL/busy_timeout、重置脚本 stdin 不输出密码、网络配置写 `.env` 保留注释/CRLF/其它键、重启后旧会话失效）。浏览器 smoke 在真实 8000 服务（LAN 未设密码、本机访问显示设置密码提示条）与隔离 8015 登录服务各通过 1 次。
+- **安装/启动脚本**：`install.ps1` 新增默认局域网模式（`-LocalOnly` 切回本机）、`-NoFirewall`、`-NoStart` 等；尝试添加 Windows 防火墙规则 `Imou Video Monitor TCP 8000`（仅 Private + LocalSubnet，管理员权限才可写入），失败时打印可直接执行的 `New-NetFirewallRule` 命令。`start.ps1` 状态/启动输出本机与局域网访问地址，未设置密码时提示先初始化；`server_daemon.py` 启动服务前移除继承的 `APP_HOST` 并显式设置 `APP_PORT`（避免终端环境变量覆盖 `.env`）。`-InstallAutostart` 管理员下注册 SYSTEM 开机计划任务，否则回退 HKCU Run。**验证限制**：当前进程非管理员，Windows 防火墙规则未能实际创建、SYSTEM 计划任务未能实际注册（脚本语法解析通过，失败提示逻辑已实现）；需以管理员身份运行 `install.cmd`/`start.cmd -InstallAutostart` 完成这两项系统级操作。
+
 ## 7. 已知限制与风险
 
 1. **SSH 隧道依赖**：VPS 上 MiBeeNvr API 只监听回环 `127.0.0.1:19090`。应用启动时默认自动建立/复用本机 SSH 隧道并在断线后重连（见 8.1）；若禁用自动隧道或本机 SSH 不可用，上游请求会失败（502/WinError 10061），请按 8.1 自检或手工兜底。不要为图省事把 VPS API 暴露到公网或修改监听/端口配置。
@@ -908,7 +954,7 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 5. **NVR 历史录像拉取上限与清理**：`records/fetch` 单次拉取最多 `MIBEENVR_HISTORY_MAX_FETCH_SEC`（默认 120 秒，超出从开始时间截断），等待超时默认按 `请求窗口 + 30 秒` 动态计算（`MIBEENVR_HISTORY_TIMEOUT_SEC=0`，上限 `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC=1800`；显式设置 `MIBEENVR_HISTORY_TIMEOUT_SEC>0` 时按固定值且仍受上限约束）；超时/异常会调用 `DELETE /api/gb28181/channels/{id}/playback|download` 停止单路拉取。活动扫描单次扫描范围最长 24 小时（每块 ≤`ACTIVITY_CHUNK_SEC`，默认 300 秒串行）；播放/下载单次最长 10 分钟（600 秒）且带上限提示。禁止并发多路或长时间拉流，以免占满 VPS（2C/1.6G）与设备端口。
 6. **录制分段**：MiBeeNvr 单段约 30 秒滚动，一次录制可能产生多段新录制；应用会导入并分析所有新片段（过滤不足 1 秒的尾段，没有 ≥1 秒片段时回退最大的一个）。MiBeeNvr 后续滚动合并可能改变录制 ID/文件，建议录制后尽快下载。
 7. **落盘等待超时**：BYE 或历史拉取结束后默认最多等待 30 秒（`MIBEENVR_RECORDING_WAIT_SEC`）；若超时未看到新录制，任务失败并提示刷新录制列表手动下载导入。
-8. **本地服务无鉴权**：应用默认只绑定 `127.0.0.1`，请勿直接暴露到公网。
+8. **局域网访问与传输安全**：监听 `0.0.0.0` 时已增加管理员密码登录、HttpOnly 会话 Cookie、登录限速与 Origin 校验；未设置管理员密码前局域网客户端保持锁定（仅服务器本机可初始化）。但默认仍是 **HTTP 明文**，仅适合受信任内网，**禁止直接映射到公网/公网端口转发**；跨网段或不可信网络请前置 HTTPS 反向代理/VPN。当前只有单个管理员密码，所有登录用户权限相同、共享同一套视频库/任务/NVR 配置，没有多用户角色/审计日志；Windows 防火墙规则需要管理员权限添加；会话存于进程内存，重启服务后需要重新登录。
 9. **H.265 播放**：活动片段播放与时间段下载均**原样返回 MiBeeNvr 原始 MP4（H.265/HEVC），不转码**。浏览器对 H.265 支持不一致：不支持时 `<video>` 会报解码/格式错误，页面会显示明确中文提示并提供“下载该文件（原始 MP4，不转码）”按钮，请用本地播放器（VLC / PotPlayer 等）打开。活动片段超过 10 分钟时只截断播放前 10 分钟并提示；下载超过 10 分钟直接拒绝。原有分析后源视频用完即删策略不变。
 10. **源视频用完即删的取舍**：分析成功后源视频文件立即删除，仅保留 DB 结果、缩略图、抽帧原图与标注图；因此不能二次分析或回放原片，需要保留原片时请在导入前自行备份或关闭自动分析（未分析视频不会被自动删除，但会受 1GB 上限/新导入空间校验约束）。
 11. **本地 1GB 硬上限**：`data/videos/` 总量超过 `VIDEO_STORAGE_MAX_MB` 时只淘汰最旧的「已完成分析」视频源文件；正在分析/录制/下载中、未分析、失败视频不会被删除。若仍无法腾出空间，新导入/下载登记会被拒绝（400），需等待任务完成或手动处理。
@@ -919,6 +965,8 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 16. **大华直连的平台/设备依赖**：仅支持 Windows x64（`dhnetsdk.dll`）；需官方 `General_NetSDK_*_Win64` 包（官网下载需大华账号登录/扫码；本仓库不提交 SDK 二进制）与真实 NVR 管理员凭据；NVR 需在局域网可达且开放 SDK 端口（默认 37777）。真实 NVR 的登录/通道名称/录像查询已验证，**`CLIENT_DownloadByTimeEx` 真实下载速度尚未实测**；不同 NVR 型号/固件对 `CLIENT_DownloadByTimeEx` 是否超实时、输出 DAV 格式与码流选择存在差异。未验证/不支持的场景（非 Windows、仅公网且无 WAN SDK 映射）应继续使用原有 VPS GB28181 流程或导出文件后本地导入。
 17. **大华直连功能边界**：目前离线/局域网直连仅覆盖录像查询、按时间下载 `.dav` → 无损转 MP4 → 导入/分析，以及活动索引扫描（`source=dahua/auto`）；直连视频没有单独的浏览器原始文件播放台账（活动回放/任意时间段下载仍使用 MiBeeNvr 路径或其临时文件服务）。DAV→MP4 依赖 ffmpeg 的 `dhav` 解复用与 `-c:v copy`；若设备输出加密/私有编码或异常 DAV，会返回可读转封装错误，可改用官方客户端导出后本地导入。H.265 的浏览器兼容性仍与第 9 条相同。通道画面预览使用 `CLIENT_SnapPictureToFile` 单帧截图（非实时视频；离线/无信号通道约 1.5s 超时并显示失败原因），每个 NVR 只保留每通道最新图与 `latest.json`（位于 `data/dahua_previews/`），不进入视频库/检测；同一时间只允许一个预览任务；64 路顺序截取约 33–40 秒。NVR 开启动态密码/锁定或设备限制了并发抓图时，预览可能需要稍后重试。
 18. **大华直连配置边界**：`DAHUA_NVR_TZ_OFFSET` 默认 `+08:00`，若设备时区不同需按设备实际时间配置，否则查询/下载时间会偏移；直连下载受 `DAHUA_DOWNLOAD_MAX_SEC`（默认 1800 秒）与 `DAHUA_DOWNLOAD_MAX_MB`（默认 1024 MB）限制。支持多台 NVR（`DAHUA_NVR_<ID>_*`），每台通道映射独立：多台时 API/活动扫描必须传 `nvr_id`，`source=auto` 仅在所选 `nvr_id` 的凭据+SDK 就绪且其映射可解析时直连，否则回退国标；页面「大华直连」与活动扫描提供录像机下拉选择。页面「配置」保存直接写项目根目录 `.env`（服务需对 `.env` 有写权限；多进程/手工同时编辑 `.env` 时以最后写入为准；写入采用同目录临时文件原子替换，校验失败/写失败不改内存配置），保存后热加载 NVR 池立即生效；密码只写不读、接口永不回显。所有大华直连仍共用 `dahua_lock` 串行执行，避免 SDK 并发下载争用；直连与 VPS 下载互不共用锁。
+19. **多客户端共享与并发**：服务端单实例由守护进程保证；多个浏览器共用同一 SQLite（WAL + 30s busy_timeout）、1GB 本地存储配额、任务队列、大华直连/预览串行锁与 NVR 配置。大华预览同一时间全局只允许一台录像机截取；下载/分析任务会排队，重任务会占用服务端 CPU/磁盘和局域网带宽。当前没有按用户划分视频库或配额，删除/重命名/配置修改对所有登录用户都生效。
+20. **局域网访问的平台与主机要求**：大华 NetSDK 仅 Windows x64，因此服务端主机必须是 Windows x64；客户端只需现代浏览器（桌面/手机/平板，同一内网可达主机）。主机需长期开机、关闭休眠、保留固定内网 IP；防火墙只放行专用网络本地子网 TCP 8000，且该规则需管理员权限创建。`install.cmd -Autostart` 的 SYSTEM 开机计划任务同样需要管理员权限，否则回退为当前用户登录后启动。
 
 ---
 
@@ -960,6 +1008,12 @@ VPS 现状（未修改任何 MiBeeNvr 配置/端口/安全组/auto-INVITE）：
 | 页面删除/重命名报 `Failed to fetch` 或“无法连接本地服务” | 先看 `.\start.cmd -Status`；服务未监听则执行 `.\start.cmd` 恢复常驻，查看 `logs/daemon.log`、`logs/server.err.log`、`logs/server.out.log`；不要依赖前台终端运行 |
 | 删除视频返回 409 | 两种语义：①消息含“进行中任务/分析中”——等待任务结束；②消息含“文件正在被其它程序占用/未修改任何数据”——关闭正在播放/打开该视频或占用缩略图的程序后重试；重试前数据完整未变 |
 | NVR 页面提示获取通道失败/502 | 先确认 `127.0.0.1:19090` 隧道与 VPS MiBeeNvr 可用（8.1），在页面点击 **刷新设备与通道** 重试；应用隧道线程会自动重连；错误信息已附隧道提示并保留手动兜底 |
+
+| 其它电脑打不开 `http://<主机IP>:8000/` | 先确认主机服务监听 `0.0.0.0:8000`（`.\start.cmd -Status`、`netstat -ano \| findstr :8000`）；再检查 Windows 防火墙是否已添加 `Imou Video Monitor TCP 8000` 专用网络规则（管理员运行 `install.cmd` 或执行脚本打印的 `New-NetFirewallRule` 命令）；确认两台电脑在同一可达内网且网络配置文件为“专用”而不是“公用”；`APP_HOST` 若为 `127.0.0.1` 则只允许本机。 |
+| 局域网客户端显示“访问受限 / 尚未设置管理员访问密码” | 出于安全默认锁定：在服务器本机浏览器打开 `http://127.0.0.1:8000/`，点击「设置访问密码」设置至少 8 位管理员密码后再让客户端刷新并登录。 |
+| 忘记管理员密码 / 重置密码后旧会话仍在？ | 在服务器本机执行 `.\.venv\Scripts\python.exe scripts\reset_admin_password.py`（交互输入新密码，不输出密码）；密码哈希版本变化会让所有旧会话立即失效。重启服务也会清空内存会话。 |
+| 局域网客户端点击后跳回登录页 | 会话已过期/被修改密码或重置密码/服务重启：重新登录即可；默认会话 `AUTH_SESSION_TTL_HOURS=168` 小时。错误信息“登录失败次数过多”请等待 5 分钟（同一客户端 IP 连续 5 次失败触发限速）。 |
+| 配置页修改访问方式后没有生效 | 监听地址切换需要重启：执行 `.\start.cmd -Stop` 后重新 `.\start.cmd`；检查是否存在系统/终端环境变量覆盖 `APP_HOST`（`start.ps1` 启动的服务会忽略该环境变量，前台 `python -m app` 不会）。 |
 
 ### 8.1 SSH 隧道（WinError 10061）排查
 

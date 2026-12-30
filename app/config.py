@@ -172,6 +172,8 @@ class Settings:
 
     host: str = "127.0.0.1"
     port: int = 8000
+    # 管理员会话有效期（小时）；仅进程内会话，重启/改密后失效
+    auth_session_ttl_hours: int = 168
 
     frame_fps: float = 1.0
     frame_max_width: int = 1280
@@ -403,6 +405,10 @@ class Settings:
             )
         if not (1 <= self.port <= 65535):
             raise ConfigError("APP_PORT 必须在 1 到 65535 之间")
+        if not (1 <= self.auth_session_ttl_hours <= 720):
+            raise ConfigError("AUTH_SESSION_TTL_HOURS 必须在 1 到 720 之间")
+        if not str(self.host or "").strip():
+            raise ConfigError("APP_HOST 不能为空（本机 127.0.0.1 / 局域网 0.0.0.0）")
         if not self.import_allowed_roots:
             raise ConfigError("IMPORT_ALLOWED_ROOTS 至少需要配置一个目录")
 
@@ -691,6 +697,9 @@ class Settings:
             env_file=dotenv_path.resolve(),
             host=text("APP_HOST", "127.0.0.1"),
             port=_env_int(merged, "APP_PORT", 8000),
+            auth_session_ttl_hours=_env_int(
+                merged, "AUTH_SESSION_TTL_HOURS", 168
+            ),
             frame_fps=_env_float(merged, "FRAME_FPS", 1.0),
             frame_max_width=_env_int(merged, "FRAME_MAX_WIDTH", 1280),
             max_frames=_env_int(merged, "MAX_FRAMES", 1800),
