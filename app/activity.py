@@ -524,19 +524,25 @@ class ActivityService:
         channel_id = str(opts.get("channel_id") or "")
         dahua = self.pipeline.dahua
         if requested in {"auto", "dahua"} and dahua.configured and dahua.sdk_available:
-            try:
-                nvr_id, channel, _ = dahua.resolve_channel(
-                    {
-                        "nvr_id": opts.get("nvr_id"),
-                        "channel": opts.get("dahua_channel"),
-                        "channel_id": channel_id,
-                    }
-                )
-            except ValueError:
-                if requested == "dahua":
-                    raise
+            if opts.get("nvr_id") or opts.get("dahua_channel") is not None:
+                payload: dict[str, Any] = {"nvr_id": opts.get("nvr_id")}
+                if opts.get("dahua_channel") is not None:
+                    # 显式通道号优先，允许扫描未映射的 GB 通道（仍以 channel_id 作为索引键）
+                    payload["channel"] = opts["dahua_channel"]
+                else:
+                    payload["channel_id"] = channel_id
+                try:
+                    nvr_id, channel, _ = dahua.resolve_channel(payload)
+                except ValueError:
+                    if requested == "dahua":
+                        raise
+                else:
+                    return "dahua", channel, nvr_id
             else:
-                return "dahua", channel, nvr_id
+                found = dahua.find_client_by_channel_id(channel_id)
+                if found is not None:
+                    client, channel = found
+                    return "dahua", channel, client.nvr_id
         if requested == "dahua":
             if not dahua.configured:
                 raise DahuaNotConfiguredError(dahua.missing_environment)
@@ -787,6 +793,7 @@ class ActivityService:
         model_name: str,
         detector: Any,
         cancel_event: threading.Event | None = None,
+        timings: dict[str, float] | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         """抽帧（1fps）+ 人形检测；返回 (分块内合并后的片段, 采样帧数, 检出帧数)。"""
         exe = resolve_ffmpeg(self.settings)
@@ -794,6 +801,7 @@ class ActivityService:
         duration_sec = max(0.0, (chunk_end - chunk_start).total_seconds())
         max_frames = max(1, int(math.ceil(duration_sec * ACTIVITY_SAMPLE_FPS)) + 1)
         work_dir = combined_video.parent / "frames"
+        extract_started = time.monotonic()
         extracted = extract_frames(
             combined_video,
             work_dir,
@@ -804,6 +812,8 @@ class ActivityService:
             source_width=int(info.width or 0) or None,
             timeout_sec=self.settings.ffmpeg_extract_timeout_sec,
         )
+        extract_done = time.monotonic()
+        detect_elapsed = 0.0
         positives: list[dict[str, Any]] = []
         samples_total = 0
         for frame in extracted:
@@ -818,11 +828,13 @@ class ActivityService:
                 raise MediaError(
                     f"读取抽帧图像失败（第 {frame.frame_index} 帧）：{type(exc).__name__}"
                 ) from exc
+            detect_started = time.monotonic()
             raw, _inference_ms = detector.detect(
                 image,
                 confidence_threshold=self.settings.confidence_threshold,
                 iou_threshold=self.settings.iou_threshold,
             )
+            detect_elapsed += time.monotonic() - detect_started
             detections = self.pipeline._normalize_detections(raw)
             persons = [
                 det
@@ -842,6 +854,7 @@ class ActivityService:
                 )
         if cancel_event is not None and cancel_event.is_set():
             raise OperationCancelled("用户取消")
+        merge_started = time.monotonic()
         segments = build_segments_from_positives(
             positives, chunk_start, chunk_end
         )
@@ -861,6 +874,10 @@ class ActivityService:
                 reused=False,
                 tolerance_sec=_SEGMENT_MERGE_TOLERANCE_SEC,
             )
+        if timings is not None:
+            timings["extract_sec"] = extract_done - extract_started
+            timings["detect_sec"] = detect_elapsed
+            timings["merge_sec"] = time.monotonic() - merge_started
         return segments, samples_total, len(positives)
 
     def _build_scan_result(
@@ -1102,13 +1119,16 @@ class ActivityService:
                     "ffmpeg 无损转封装 MP4...",
                 )
                 exe = resolve_ffmpeg(self.settings)
+                remux_started = time.monotonic()
                 remux_dav_to_mp4(
                     temp_dir / "chunk.dav",
                     temp_dir / "combined.mp4",
                     exe,
                     timeout_sec=self.settings.ffmpeg_extract_timeout_sec,
                 )
+                timing["remux_sec"] = round(time.monotonic() - remux_started, 3)
                 post_started = time.monotonic()
+                stage_timings: dict[str, float] = {}
                 report(progress_for(index, 0.7), f"扫描{label}：1 fps 抽帧并人形检测...")
                 new_segments, chunk_frames, chunk_with_person = self._segment_from_detections(
                     task_id=task_id,
@@ -1119,8 +1139,12 @@ class ActivityService:
                     model_name=model_name,
                     detector=detector,
                     cancel_event=cancel_event,
+                    timings=stage_timings,
                 )
                 timing["post_sec"] = round(time.monotonic() - post_started, 3)
+                timing["extract_sec"] = round(stage_timings.get("extract_sec", 0.0), 3)
+                timing["detect_sec"] = round(stage_timings.get("detect_sec", 0.0), 3)
+                timing["merge_sec"] = round(stage_timings.get("merge_sec", 0.0), 3)
                 timing["post_end"] = round(time.monotonic() - scan_started, 3)
                 self.db.update_activity_scan_chunk(
                     chunk_id,

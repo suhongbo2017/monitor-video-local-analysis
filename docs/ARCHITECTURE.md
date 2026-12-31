@@ -1,5 +1,7 @@
 # 架构说明（监控视频分析 v2.1：本地视频 + GB28181 国标 + 大华 NetSDK 局域网直连）
 
+> 文档导航：[README](../README.md) · [架构说明](ARCHITECTURE.md) · [API 文档](API_NVR_ACTIVITY_PLAYBACK.md) · [使用方式](USAGE.md) · [真实验证记录](VERIFICATION.md) · [已知限制与故障排查](TROUBLESHOOTING.md) · [变更记录](CHANGELOG.md)
+
 ## 1. 总览
 
 单进程 FastAPI 应用；HTTP 请求只做校验、短查询与任务提交，耗时任务进入线程池后台执行。
@@ -71,7 +73,7 @@ FastAPI (app/main.py)
 | `app/network.py` | 局域网访问辅助：`is_loopback_host` / `is_lan_bind`（`0.0.0.0`、`::`、指定局域网 IP/主机名视为 LAN 监听）、`local_ipv4_addresses`、`server_urls`、`access_config_payload`（当前生效/已保存 `.env`、访问地址、`restart_required`、`env_override`）与 `save_access_mode`（复用行级 `.env` 原子写入更新 `APP_HOST`） |
 | `app/dahua_netsdk.py` | 大华设备网络 SDK ctypes 封装：官方结构体（NET_TIME/NET_RECORDFILE_INFO/NET_DEVICEINFO_Ex/NET_SNAP_PARAMS/NET_IN_SNAP_PIC_TO_FILE_PARAM/NET_OUT_SNAP_PIC_TO_FILE_PARAM）、`DahuaSdkLibrary`（dhnetsdk.dll 加载/CLIENT_InitEx/绑定）、`DahuaNetSdkClient`（单台 NVR：登录、通道计数与通道名称：`CLIENT_GetNewDevConfig("ChannelTitle", -1)` JSON / 回退 `CLIENT_QueryChannelName`、`CLIENT_QueryRecordFile`、`CLIENT_DownloadByTimeEx` 回调进度/超时/大小/取消、`CLIENT_StopDownload`、`CLIENT_SnapPictureToFile` 单次登录顺序截取全部通道一帧 JPEG（离线通道 1.5s 超时跳过、回调逐通道结果）、独立通道映射/时区/码流）、`DahuaNetSdkPool`（多台 NVR 按 `nvr_id` 路由、单台免 `nvr_id` 兼容、聚合状态 `nvrs[]`、`reconfigure()` 热加载保留注入 SDK）、错误码中文化；凭据只从 settings 读取且不进错误 |
 | `app/dahua_preview.py` | 通道画面预览：`DahuaPreviewService` 全局单任务/单录像机限制、后台线程顺序截取全部通道（`data/dahua_previews/<nvr_id>/ch_NNNN.jpg` 每通道最新一张 + `latest.json` 清单）、逐通道进度/失败原因/耗时、清理未成功通道旧图、任务状态查询（内存任务 + 磁盘最新清单）、图片路径校验；错误经脱敏且不返回凭据 |
-| `app/dahua_config_store.py` | 大华 NVR 配置持久化：`GET/PUT /api/dahua/config` 使用的校验/载荷构造、`.env` 行级更新器（保留其它配置与注释、重复键清理、JSON 双引号转义、同目录临时文件 `os.replace` 原子写入、线程锁）；密码只写不读，已有密码留空保持，新增必须填写；生成新 `Settings`（`dahua_nvrs` 与 legacy 字段同步）供热加载 |
+| `app/dahua_config_store.py` | 大华 NVR 配置持久化：`GET/PUT /api/dahua/config` 使用的校验/载荷构造、`.env` 行级更新器（保留其它配置与注释、重复键清理、JSON 双引号转义、同目录临时文件 `os.replace` 原子写入、线程锁）；密码只写不读，已有密码留空保持，新增必须填写；生成新 `Settings`（`dahua_nvrs` 与 legacy 字段同步）供热加载；`save_dahua_channel_map` 只更新指定 NVR 的 `CHANNEL_MAP` 键（`GET /api/dahua/mappings`、`POST /api/dahua/mappings/auto`、`PUT /api/dahua/mappings`） |
 | `app/mibeenvr.py` | MiBeeNvr HTTP 客户端：Basic Auth、超时/错误映射、响应归一化、ID 校验、录制文件流式下载、删除录像并复核（API/SSH 兜底）、NVR 历史录像索引/回放下载开始/状态/停止；异常不含凭据 |
 | `app/remote_files.py` | 通过本机 SSH（沿用隧道 host/user/ssh 二进制）校验/兜底删除 VPS 录像文件；仅允许 `MIBEENVR_REMOTE_STORAGE_DIR` 下视频扩展名文件 |
 | `app/storage.py` | 本地 `data/videos/` 占用统计、1GB 硬上限淘汰、分析成功后删除源视频（保留结果/缩略图/帧/标注图）；`delete_video_completely` 删除视频归属源文件/缩略图/抽帧/标注图与 DB 记录（路径越界/非归属路径跳过，文件删除失败保持 DB 不变） |
@@ -205,7 +207,7 @@ FastAPI (app/main.py)
 4. 按 `MIBEENVR_POLL_INTERVAL_SEC` 轮询 `GET .../playback|download` 的 `active/frames`，超时默认动态计算为 `请求窗口 + MIBEENVR_HISTORY_TIMEOUT_MARGIN_SEC`（默认 30 秒），并受 `MIBEENVR_HISTORY_TIMEOUT_MAX_SEC`（默认 1800 秒）上限约束；`MIBEENVR_HISTORY_TIMEOUT_SEC>0` 时为显式固定超时（兼容旧配置）。超时/状态异常仍在活动时 `DELETE .../playback|download` 清理；0 帧结束或超时立即失败并返回中文错误 + 手动兜底提示（提示从 MiBeeNvr/客户端导出后本地导入）。
 5. 观测到帧且会话结束后，等待新录制 ID 落盘（`MIBEENVR_RECORDING_WAIT_SEC`）；未发现新可下载片段则失败。
 6. 复用 `_process_gb_recordings` 下载、登记（`source=gb28181`，`source_ref.origin=nvr_history`）、删除 VPS 上对应录像并复核、按需调用 `_execute_analysis`（成功后删除本地源视频）；结果写入任务 `result`。
-7. 当前 VPS 实测：设备侧 playback/download 在 30 秒内 0 帧后被 MiBeeNvr 回收/BYE，无新录制；因此真实拉取走失败分支并展示手动兜底，设备恢复后同一流程自动成功。
+7. 历史回放/下载 0 帧问题（item 53）：早期实测时 VPS MiBeeNvr 侧 SDP `t=` 使用 UNIX 时间且缺 `u=`、BYE Call-ID 不一致、回放片段被错误 Standalone 合并，导致设备侧 playback/download 30 秒内 0 帧被回收/BYE；VPS 更新修复版 MiBeeNvr（SDP `t=` UNIX、`u=`、TCP passive 30000、BYE Call-ID、回放片段不合并）后，16:00 前后实测回放/下载原样拉取成功并生成新录制且下载后删除，任务失败分支仅在设备确实无媒体时触发并展示手动兜底。
 
 ## 8. 存储策略与保留/删除边界
 
@@ -273,7 +275,7 @@ FastAPI (app/main.py)
 - `tests/test_dahua_config_api.py`：`GET/PUT /api/dahua/config` 不回显密码；保存保留 `.env` 注释/无关键、更新 legacy 与索引键、密码特殊字符引号转义、留空保持已有密码；保存后热加载新 NVR 立即生效、`/api/config` 同步；移除旧单台/索引项删除对应键；残缺/重复/非法主机/非法映射/非法端口返回 400 且 `.env` 不变；重新解析 `.env` 得到相同配置。
 - `tests/test_dahua_preview.py`：抓图结构体大小 40/304/24；fake SDK 一次登录顺序抓取、回调顺序/失败通道错误；API 启动 202/进度轮询/完成清单/图片 200 `image/jpeg`/失败通道 404/未知任务 404/并发 409/未配置 503；二次截取清理旧图；真实 NVR 实测 64 通道（41 在线成功、23 离线通道 1.5s 超时跳过，总耗时约 40.2s），预览页显示 64 卡片与错误原因，点击放大灯箱正常。
 - 真实验证（本机）：官方 `dhnetsdk.dll` 可加载，端口 1 登录快速失败返回可读错误；官方示例包自带 DAV 样本（69,079 字节，4s 640×480 H.264）经 `remux_dav_to_mp4` 无损转封装（0.091s）、再经真实 YOLO11n 模型分析（4 帧、平均 39.54ms/帧、0 人形）成功；`ffmpeg -i sample.dav` 识别 `dhav`/H.264/A-law。
-- **实测边界**：官方 SDK 广播搜索未发现大华 NVR；后在用户配置真实局域网 NVR 后已验证登录、64 个通道名称读取（`ChannelTitle` JSON，约 514ms）、`CLIENT_QueryRecordFile` 录像查询（映射通道 0 查到 3 段录像）与 `CLIENT_SnapPictureToFile` 64 通道预览截取（41 成功/23 离线超时，40.2s）。`CLIENT_DownloadByTimeEx` 真实下载与 `download.speed_ratio` 尚未实测，只能通过 fake DLL 回调路径与单独 DAV 转换/分析验证；部署到真实 NVR 环境后按 5.4.1 配置即可实测，不得把本地复制样本的模拟速度当作 NVR 实测速度。
+- **实测边界**：官方 SDK 广播搜索未发现大华 NVR；后在用户配置真实局域网 NVR 后已验证登录、64 个通道名称读取（`ChannelTitle` JSON，约 514ms）、`CLIENT_QueryRecordFile` 录像查询（映射通道 0 查到 3 段录像）与 `CLIENT_SnapPictureToFile` 64 通道预览截取（41 成功/23 离线超时，40.2s）。`CLIENT_DownloadByTimeEx` 真实下载与 `download.speed_ratio` 已于 2026-12-31 item 72 实测（1 小时直连扫描 12 块 × 300s，下载总 494,817,280 字节、约 107–120× 实时，415.26s 完成，见 docs/VERIFICATION.md 6.13）；此前仅通过 fake DLL 回调路径与单独 DAV 转换/分析验证。不得把本地复制样本的模拟速度当作 NVR 实测速度。
 
 ## 10. 局域网服务端/浏览器客户端与访问安全（2026-12-30）
 

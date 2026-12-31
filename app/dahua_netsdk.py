@@ -473,6 +473,281 @@ def resolve_channel_selection(
     return channel, raw_channel_id
 
 
+def format_channel_map(mapping: Mapping[str, int]) -> str:
+    """把通道映射序列化为 `gb_id=channel,gb_id2=channel`（保持插入顺序）。"""
+    tokens: list[str] = []
+    seen_channels: dict[int, str] = {}
+    for channel_id, channel in mapping.items():
+        cid = str(channel_id or "").strip()
+        if not cid or not _CHANNEL_MAP_ITEM_RE.fullmatch(f"{cid}=0"):
+            raise ValueError(f"通道 ID 格式非法：{channel_id}")
+        value = int(channel)
+        if value < 0 or value > 1023:
+            raise ValueError("通道号必须在 0 到 1023 之间")
+        if value in seen_channels:
+            raise ValueError(
+                f"NVR 通道号 {value} 被重复映射：{seen_channels[value]} 与 {cid}"
+            )
+        seen_channels[value] = cid
+        tokens.append(f"{cid}={value}")
+    return ",".join(tokens)
+
+
+def normalize_channel_name(name: str | None) -> str:
+    """通道名归一化：去空白，并还原 GBK 字节被按 UTF-8 解码出的希腊字母乱码（如 涂头5F→Ϳͷ5F）。"""
+    text = re.sub(r"\s+", "", str(name or "").strip())
+    if not text:
+        return ""
+    if any(0x0370 <= ord(ch) <= 0x03FF for ch in text):
+        try:
+            fixed = text.encode("utf-8").decode("gbk")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+        else:
+            fixed = re.sub(r"\s+", "", fixed.strip())
+            if fixed:
+                text = fixed
+    return text
+
+
+def _channel_rows(
+    gb_channels: list[Mapping[str, Any]], nvr_channels: list[Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    gb_rows: list[dict[str, Any]] = []
+    for raw in gb_channels:
+        cid = str(raw.get("id") or "").strip()
+        if not cid:
+            continue
+        name = str(raw.get("name") or "").strip()
+        gb_rows.append(
+            {
+                "channel_id": cid,
+                "name": name,
+                "norm": normalize_channel_name(name),
+            }
+        )
+    nvr_rows: list[dict[str, Any]] = []
+    for raw in nvr_channels:
+        try:
+            index = int(raw.get("channel"))
+        except (TypeError, ValueError):
+            continue
+        name = str(raw.get("name") or "").strip()
+        nvr_rows.append(
+            {
+                "channel": index,
+                "name": name,
+                "norm": normalize_channel_name(name),
+            }
+        )
+    nvr_rows.sort(key=lambda item: item["channel"])
+    return gb_rows, nvr_rows
+
+
+def mapping_view(
+    gb_channels: list[Mapping[str, Any]],
+    nvr_channels: list[Mapping[str, Any]],
+    channel_map: Mapping[str, int],
+) -> dict[str, Any]:
+    """按当前映射生成页面/接口视图（已映射/未映射、NVR 通道名与编号）。"""
+    gb_rows, nvr_rows = _channel_rows(gb_channels, nvr_channels)
+    nvr_by_idx = {row["channel"]: row for row in nvr_rows}
+    reverse: dict[int, str] = {}
+    for cid, idx in channel_map.items():
+        reverse.setdefault(int(idx), cid)
+    gb_items: list[dict[str, Any]] = []
+    for row in gb_rows:
+        idx = channel_map.get(row["channel_id"])
+        nvr_row = nvr_by_idx.get(int(idx)) if idx is not None else None
+        if idx is not None and nvr_row is None:
+            status, reason = "unmapped", f"映射的 NVR 通道 {idx} 不在当前通道列表中"
+        elif idx is not None:
+            status, reason = "mapped", None
+        elif not row["name"]:
+            status, reason = "unmapped", "通道名为空"
+        else:
+            status, reason = "unmapped", "尚未映射"
+        gb_items.append(
+            {
+                "channel_id": row["channel_id"],
+                "name": row["name"],
+                "mapped_channel": int(idx) if idx is not None else None,
+                "nvr_channel_name": nvr_row["name"] if nvr_row else None,
+                "status": status,
+                "reason": reason,
+            }
+        )
+    nvr_items = [
+        {
+            "channel": row["channel"],
+            "name": row["name"],
+            "mapped_channel_id": reverse.get(row["channel"]),
+        }
+        for row in nvr_rows
+    ]
+    mapped = sum(1 for item in gb_items if item["status"] == "mapped")
+    return {
+        "channel_map": {cid: int(idx) for cid, idx in channel_map.items()},
+        "channel_map_text": format_channel_map(channel_map) if channel_map else "",
+        "gb_channels": gb_items,
+        "nvr_channels": nvr_items,
+        "counts": {
+            "gb_total": len(gb_items),
+            "gb_mapped": mapped,
+            "gb_unmapped": len(gb_items) - mapped,
+            "nvr_total": len(nvr_items),
+            "nvr_mapped": mapped,
+            "nvr_unmapped": len(nvr_items) - mapped,
+        },
+        "unmatched_gb": [
+            {"channel_id": item["channel_id"], "name": item["name"]}
+            for item in gb_items
+            if item["status"] != "mapped"
+        ],
+        "warnings": [],
+        "duplicate_names": [],
+    }
+
+
+def match_channel_mapping(
+    gb_channels: list[Mapping[str, Any]],
+    nvr_channels: list[Mapping[str, Any]],
+    *,
+    existing_map: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """按 NVR 通道名批量补齐映射：保留已有有效映射，其余按名称顺序对齐（LCS）。
+
+    重名通道按两侧通道顺序一一对齐；数量不等或名称缺失的在 warnings/duplicate_names
+    中报告，无法匹配的保持未映射，不猜测。
+    """
+    gb_rows, nvr_rows = _channel_rows(gb_channels, nvr_channels)
+    gb_by_id = {row["channel_id"]: row for row in gb_rows}
+    nvr_by_idx = {row["channel"]: row for row in nvr_rows}
+    mapping: dict[str, int] = {}
+    sources: dict[str, str] = {}
+    claimed: set[int] = set()
+    warnings: list[str] = []
+    for cid, raw_idx in (existing_map or {}).items():
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if cid not in gb_by_id:
+            warnings.append(f"已有映射 {cid}→{idx} 的通道 ID 不在 GB28181 通道列表中，已忽略")
+            continue
+        if idx not in nvr_by_idx:
+            warnings.append(f"已有映射 {cid}→{idx} 超出当前 NVR 通道范围，已忽略")
+            continue
+        if idx in claimed:
+            warnings.append(f"已有映射 {cid}→{idx} 与其它通道重复占用同一 NVR 通道，已忽略")
+            continue
+        mapping[cid] = idx
+        sources[cid] = "existing"
+        claimed.add(idx)
+
+    rem_gb = [
+        row for row in gb_rows if row["channel_id"] not in mapping and row["norm"]
+    ]
+    rem_nvr = [row for row in nvr_rows if row["channel"] not in claimed]
+    n, m = len(rem_gb), len(rem_nvr)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            if rem_gb[i]["norm"] == rem_nvr[j]["norm"]:
+                dp[i][j] = 1 + dp[i + 1][j + 1]
+            else:
+                dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+    i = j = 0
+    while i < n and j < m:
+        if rem_gb[i]["norm"] == rem_nvr[j]["norm"]:
+            cid = rem_gb[i]["channel_id"]
+            idx = rem_nvr[j]["channel"]
+            mapping[cid] = idx
+            sources[cid] = "name"
+            claimed.add(idx)
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+
+    # 保持 GB 通道原始顺序序列化
+    ordered = {
+        row["channel_id"]: mapping[row["channel_id"]]
+        for row in gb_rows
+        if row["channel_id"] in mapping
+    }
+    view = mapping_view(gb_channels, nvr_channels, ordered)
+    for item in view["gb_channels"]:
+        if item["status"] == "mapped":
+            item["match_source"] = sources.get(item["channel_id"])
+
+    gb_names: dict[str, list[str]] = {}
+    for row in gb_rows:
+        if row["norm"]:
+            gb_names.setdefault(row["norm"], []).append(row["channel_id"])
+    nvr_names: dict[str, list[int]] = {}
+    for row in nvr_rows:
+        if row["norm"]:
+            nvr_names.setdefault(row["norm"], []).append(row["channel"])
+    duplicates: list[dict[str, Any]] = []
+    for norm, gb_ids in gb_names.items():
+        nvr_idxs = nvr_names.get(norm, [])
+        if len(gb_ids) <= 1 and len(nvr_idxs) <= 1:
+            continue
+        matched = sum(1 for cid in gb_ids if cid in ordered)
+        display = next(
+            (row["name"] for row in gb_rows if row["norm"] == norm), norm
+        )
+        nvr_display = next(
+            (row["name"] for row in nvr_rows if row["norm"] == norm), display
+        )
+        duplicates.append(
+            {
+                "name": display or nvr_display,
+                "gb_count": len(gb_ids),
+                "nvr_count": len(nvr_idxs),
+                "matched": matched,
+                "gb_channel_ids": gb_ids,
+                "nvr_channels": nvr_idxs,
+            }
+        )
+        warnings.append(
+            f"同名通道「{display or nvr_display}」：GB {len(gb_ids)} 个 / NVR {len(nvr_idxs)} 个，"
+            f"已按通道顺序匹配 {matched} 个"
+            + (
+                f"，剩余 GB {len(gb_ids) - matched} 个未映射"
+                if len(gb_ids) > matched
+                else ""
+            )
+        )
+    for item in view["unmatched_gb"]:
+        if item["name"]:
+            warnings.append(f"未匹配 GB 通道：{item['name']}（{item['channel_id']}）")
+    view.update(
+        {
+            "channel_map": ordered,
+            "channel_map_text": format_channel_map(ordered) if ordered else "",
+            "duplicate_names": duplicates,
+            "warnings": warnings,
+            "counts": {
+                **view["counts"],
+                "added_by_name": sum(1 for cid in ordered if sources.get(cid) == "name"),
+                "kept_existing": sum(
+                    1 for cid in ordered if sources.get(cid) == "existing"
+                ),
+            },
+            "unmatched_gb": [
+                {"channel_id": cid, "name": gb_by_id[cid]["name"]}
+                for cid in gb_by_id
+                if cid not in ordered
+            ],
+        }
+    )
+    return view
+
+
 # ---------------- DLL 封装 ----------------
 
 
@@ -1344,6 +1619,21 @@ class DahuaNetSdkPool:
                 if key not in missing:
                     missing.append(key)
         return missing
+
+    def find_client_by_channel_id(self, channel_id: str) -> tuple[DahuaNetSdkClient, int] | None:
+        """按配置顺序查找第一个映射了该 GB 通道 ID 的已配置 NVR。"""
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return None
+        for client in self._clients.values():
+            if not client.configured:
+                continue
+            try:
+                channel, _ = client.resolve_channel({"channel_id": cid})
+            except ValueError:
+                continue
+            return client, channel
+        return None
 
     def select_client(self, nvr_id: str | None = None) -> DahuaNetSdkClient:
         key = str(nvr_id or "").strip().lower()

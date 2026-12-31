@@ -159,6 +159,31 @@ def _validate_tz(value: str, nvr_id: str) -> str:
     return value
 
 
+def save_dahua_channel_map(
+    settings: Settings, nvr_id: str, channel_map: str
+) -> Settings:
+    """只更新某台 NVR 的 CHANNEL_MAP（写入 .env，保留其他配置），返回新 Settings。"""
+    from .dahua_netsdk import format_channel_map, parse_channel_map
+
+    key = str(nvr_id or "").strip().lower()
+    cfg = next((item for item in settings.dahua_nvr_list if item.id == key), None)
+    if cfg is None:
+        raise ValueError(
+            f"未找到大华 NVR：{nvr_id}；可选："
+            + (", ".join(item.id for item in settings.dahua_nvr_list) or "无")
+        )
+    parsed = parse_channel_map(channel_map, env_name=cfg.channel_map_env)
+    normalized = format_channel_map(parsed)
+    update_env_file(settings.env_file, {cfg.channel_map_env: normalized})
+    new_cfg = replace(cfg, channel_map=normalized)
+    configs = tuple(new_cfg if item.id == key else item for item in settings.dahua_nvr_list)
+    if key == DEFAULT_DAHUA_NVR_ID:
+        return replace(
+            settings, dahua_nvr_channel_map=normalized, dahua_nvrs=configs
+        )
+    return replace(settings, dahua_nvrs=configs)
+
+
 def save_dahua_config(settings: Settings, entries: list[dict[str, Any]]) -> Settings:
     """校验网页提交的 NVR 列表，写入 .env 并返回新的 Settings（尚未热加载）。"""
     if not isinstance(entries, list):

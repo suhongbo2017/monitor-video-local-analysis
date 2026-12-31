@@ -414,6 +414,7 @@
         <label class="field" style="flex:1 1 220px;max-width:320px"><span class="lbl">选择通道</span><select id="actChannel"><option value="">请先刷新设备与通道</option></select></label>
         <label class="field" style="flex:0 1 210px"><span class="lbl">扫描数据源</span><select id="actSource"><option value="auto" selected>自动（大华直连优先，未映射回退国标）</option><option value="mibeenvr">仅 VPS 国标 MiBeeNvr</option><option value="dahua">仅大华 NetSDK 直连</option></select></label>
         <label class="field" id="actDahuaNvrWrap" style="flex:0 1 190px;display:none"><span class="lbl">大华录像机（直连用）</span><select id="actDahuaNvr"><option value="">未配置大华 NVR</option></select></label>
+        <label class="field" id="actDahuaChannelWrap" style="flex:0 1 170px;display:none"><span class="lbl">大华通道号（可选，0 起始）</span><input id="actDahuaChannel" type="number" min="0" max="1023" step="1" placeholder="留空按通道映射" autocomplete="off"></label>
         <div class="field" style="flex:0 0 auto"><span class="lbl">日期区间（按需选择，不自动全量扫描）</span>
           <div class="row" style="gap:4px" role="group" aria-label="活动扫描时间范围">
             <button class="btn btn-sm" type="button" data-act="act-range" data-range="lastHour">最近 1 小时</button>
@@ -522,6 +523,22 @@
       <div class="hint">保存在项目根目录 <code>.env</code>：只更新大华 NVR 相关配置项，保留其他配置与注释；保存后立即热加载生效（无需重启服务）。密码不会回显；编辑已有录像机时密码留空表示保持原密码。</div>
       <div id="configNvrList" class="stack"></div>
       <div id="configResult" class="alert hidden" role="status"></div>
+    </div>
+    <div class="card stack" id="configMappingCard">
+      <div class="card-head">
+        <h3>大华 NVR 通道映射 <span class="hint" id="mappingHint"></span></h3>
+        <span class="row">
+          <label class="field" style="min-width:180px;flex:0 0 auto"><span class="lbl">录像机</span><select id="mappingNvr"></select></label>
+          <button class="btn btn-sm" type="button" data-act="mapping-load">读取映射</button>
+          <button class="btn btn-sm" type="button" data-act="mapping-auto">按 NVR 通道名批量补齐</button>
+          <button class="btn btn-primary btn-sm" type="button" data-act="mapping-save">保存映射</button>
+        </span>
+      </div>
+      <div id="mappingBanner" class="alert info" role="status">正在读取通道映射…</div>
+      <div class="hint">映射把 GB28181 通道 ID 对应到大华 NVR 通道号（0 起始）。「按 NVR 通道名批量补齐」保留已有映射并按名称顺序对齐补全（同名通道按通道顺序匹配并在下方提示），也可在表格中手动修改后保存；保存只更新 <code>.env</code> 对应录像机的 <code>CHANNEL_MAP</code> 并热加载，密码不回显。</div>
+      <div id="mappingSummary" class="hint"></div>
+      <div id="mappingWarnings"></div>
+      <div class="table-wrap" id="mappingTableWrap"></div>
     </div>
   </section>
 

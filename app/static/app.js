@@ -31,7 +31,7 @@
     preview: { title: "通道预览", sub: "刷新时通过大华 NetSDK 对所选录像机全部通道各截取一帧 JPEG（非实时视频），一次只截取一台录像机", apis: ["POST /api/dahua/preview/capture", "GET /api/dahua/preview/jobs/{job_id}", "GET /api/dahua/preview/latest", "GET /api/dahua/preview/image/{nvr_id}/{channel}"] },
     nvr: { title: "NVR 已保存录像", sub: "查询设备侧录像索引并拉取（回放/下载）分析，单次最多 120 秒", apis: ["GET /api/gb28181/channels/{id}/records", "POST /api/gb28181/channels/{id}/records/fetch"] },
     activity: { title: "活动回放", sub: "按需扫描有人活动的时间段（1 fps · ≤24h · 相邻 ≤30s 已合并）· 原始 MP4 页内播放 / 任意时间段下载（不进入视频库）", apis: ["GET /api/activity/segments", "POST /api/activity/scans", "POST /api/activity/play", "POST /api/gb28181/channels/{id}/download"] },
-    config: { title: "配置", sub: "大华 NVR 连接配置：页面保存自动写入项目根目录 .env 并热加载生效（密码不回显）", apis: ["GET /api/dahua/config", "PUT /api/dahua/config"] },
+    config: { title: "配置", sub: "大华 NVR 连接配置与通道映射：页面保存自动写入项目根目录 .env 并热加载生效（密码不回显）", apis: ["GET /api/dahua/config", "PUT /api/dahua/config", "GET /api/dahua/mappings", "POST /api/dahua/mappings/auto", "PUT /api/dahua/mappings"] },
     tasks: { title: "任务中心", sub: "进行中任务与历史任务（自动轮询：空闲 5s / 活跃 2s）", apis: ["GET /api/tasks", "GET /api/tasks/{task_id}"] },
   };
 
@@ -82,6 +82,7 @@
     dahua: { status: null, nvrId: "", channels: [], records: [], query: null, loading: false, channelsLoading: false, channelsLoadedFor: "" },
     preview: { nvrId: "", streamType: "main", jobId: null, timer: null, data: null, loading: false, loadingFor: "", uploadedAt: "" },
     configEditor: { loading: false, loaded: false, error: "", data: null, rows: [] },
+    mapping: { nvrId: "", loading: false, error: "", data: null },
     auth: { status: null, gateMode: "", submitting: false },
     access: { loading: false, loaded: false, error: "", data: null },
     appStarted: false,
@@ -452,7 +453,7 @@
       ensureDahuaChannels();
     }
     if (view === "preview") ensurePreviewLoaded();
-    if (view === "config") loadDahuaConfigEditor();
+    if (view === "config") { loadDahuaConfigEditor(); loadDahuaMapping(); }
     if (view === "config") loadAccessConfig();
     if (view === "activity") updateDownloadEstimate();
   }
@@ -460,7 +461,7 @@
   function renderActiveView() {
     renderTopStatus();
     if (state.view === "overview") { renderOverview(); return; }
-    if (state.view === "config") { renderDahuaConfigEditor(); return; }
+    if (state.view === "config") { renderDahuaConfigEditor(); renderDahuaMapping(); return; }
     if (state.view === "preview") { renderPreviewState(); return; }
     renderLibrary();
     if (state.view === "results") renderResults();
@@ -2098,8 +2099,10 @@
       }
     }
     const wrap = $("actDahuaNvrWrap");
+    const channelWrap = $("actDahuaChannelWrap");
     const source = $("actSource") ? $("actSource").value : "auto";
     if (wrap) wrap.style.display = source === "mibeenvr" ? "none" : "";
+    if (channelWrap) channelWrap.style.display = source === "mibeenvr" ? "none" : "";
   }
   function renderDahuaNvrs() {
     const sel = $("dahuaNvr");
@@ -3301,6 +3304,198 @@
     }
   }
 
+  // ---------------- 大华 NVR 通道映射 ----------------
+
+  function ensureMappingNvrSelect() {
+    const sel = $("mappingNvr");
+    if (!sel) return;
+    const list = dahuaNvrList();
+    const prev = sel.value || state.mapping.nvrId;
+    if (!list.length) {
+      sel.innerHTML = `<option value="">未配置大华 NVR</option>`;
+      state.mapping.nvrId = "";
+      return;
+    }
+    sel.innerHTML = list.map((n) => `<option value="${esc(n.nvr_id)}">${esc(dahuaNvrLabel(n))}</option>`).join("");
+    if (prev && list.some((n) => String(n.nvr_id) === prev)) sel.value = prev;
+    else {
+      const ready = list.find((n) => n.ready);
+      sel.value = ready ? ready.nvr_id : list[0].nvr_id;
+    }
+    state.mapping.nvrId = sel.value;
+  }
+
+  function renderDahuaMapping() {
+    const banner = $("mappingBanner");
+    const summary = $("mappingSummary");
+    const warningsBox = $("mappingWarnings");
+    const tableWrap = $("mappingTableWrap");
+    const hint = $("mappingHint");
+    ensureMappingNvrSelect();
+    if (hint) hint.textContent = state.mapping.nvrId ? `→ ${state.mapping.nvrId}` : "";
+    const m = state.mapping;
+    if (!m.nvrId) {
+      if (banner) { banner.className = "alert info"; banner.textContent = "未配置大华 NVR：请先在上方新增并保存录像机配置。"; }
+      if (summary) summary.textContent = "";
+      if (warningsBox) warningsBox.innerHTML = "";
+      if (tableWrap) tableWrap.innerHTML = "";
+      return;
+    }
+    if (m.loading) {
+      if (banner) { banner.className = "alert info"; banner.textContent = "正在读取 GB28181 通道与大华 NVR 通道列表…"; }
+      return;
+    }
+    if (m.error) {
+      if (banner) { banner.className = "alert err"; banner.textContent = `读取通道映射失败：${m.error}`; }
+      if (summary) summary.textContent = "";
+      if (warningsBox) warningsBox.innerHTML = "";
+      if (tableWrap) tableWrap.innerHTML = "";
+      return;
+    }
+    const data = m.data;
+    if (!data) return;
+    const counts = data.counts || {};
+    if (banner) {
+      banner.className = "alert " + (data.saved ? "ok" : "info");
+      banner.innerHTML = `<strong>${esc(data.nvr_name || data.nvr_id)}</strong>（${esc(data.channel_map_env || "")}）：
+        已映射 <strong>${esc(counts.gb_mapped ?? 0)}</strong> / ${esc(counts.gb_total ?? 0)} 个 GB28181 通道；
+        NVR 共 ${esc(counts.nvr_total ?? 0)} 个通道（未映射 ${esc(counts.nvr_unmapped ?? 0)} 个）。
+        ${data.saved ? "已写入 .env 并热加载生效。" : ""}`;
+    }
+    if (summary) {
+      const parts = [`NVR 通道映射：${Object.keys(data.channel_map || {}).length} 项`];
+      if (counts.added_by_name !== undefined) parts.push(`按名称补齐 ${counts.added_by_name} 个`);
+      if (counts.kept_existing !== undefined) parts.push(`保留已有 ${counts.kept_existing} 个`);
+      summary.textContent = parts.join(" · ");
+    }
+    if (warningsBox) {
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+      const unmatched = Array.isArray(data.unmatched_gb) ? data.unmatched_gb : [];
+      const duplicateNames = Array.isArray(data.duplicate_names) ? data.duplicate_names : [];
+      const blocks = [];
+      if (unmatched.length) {
+        blocks.push(`<div class="hint">未映射 GB 通道（${unmatched.length} 个）：${unmatched.map((u) => `${esc(u.name || "(空名称)")}（${esc(u.channel_id)}）`).join("、")}</div>`);
+      }
+      if (duplicateNames.length) {
+        blocks.push(`<div class="hint">重名通道（${duplicateNames.length} 组，按通道顺序对齐）：${duplicateNames.map((d) => `${esc(d.name)}：GB ${esc(d.gb_count)} / NVR ${esc(d.nvr_count)}，匹配 ${esc(d.matched)}`).join("；")}</div>`);
+      }
+      const other = warnings.filter((w) => !/^同名通道|^未匹配 GB 通道/.test(String(w)));
+      if (other.length) blocks.push(`<div class="hint">${other.map((w) => esc(w)).join("<br>")}</div>`);
+      warningsBox.innerHTML = blocks.join("");
+    }
+    if (!tableWrap) return;
+    const nvrChannels = Array.isArray(data.nvr_channels) ? data.nvr_channels : [];
+    const currentMap = data.channel_map || {};
+    const rows = (Array.isArray(data.gb_channels) ? data.gb_channels : []).map((g, i) => {
+      const mapped = currentMap[g.channel_id];
+      const selected = mapped === undefined || mapped === null ? "" : String(mapped);
+      const options = [`<option value="">未映射</option>`].concat(nvrChannels.map((c) => {
+        const idx = String(c.channel);
+        return `<option value="${esc(idx)}"${idx === selected ? " selected" : ""}>通道 ${esc(c.channel)} · ${esc(c.name)}</option>`;
+      })).join("");
+      return `<tr>
+        <td>${i + 1}</td>
+        <td>${esc(g.name || "(空名称)")}</td>
+        <td class="mono">${esc(g.channel_id)}</td>
+        <td><select data-map-cid="${esc(g.channel_id)}" aria-label="映射 ${esc(g.channel_id)}">${options}</select></td>
+        <td>${selected !== "" ? `<span class="pill ok">已映射</span>` : `<span class="pill warn">未映射</span>`}</td>
+      </tr>`;
+    }).join("");
+    tableWrap.innerHTML = rows
+      ? `<table><thead><tr><th>#</th><th>GB28181 通道名</th><th>GB 通道 ID</th><th>映射到 NVR 通道</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="hint">未读取到 GB28181 通道。</div>`;
+  }
+
+  async function loadDahuaMapping() {
+    ensureMappingNvrSelect();
+    const nvrId = state.mapping.nvrId;
+    if (!nvrId) { state.mapping.data = null; renderDahuaMapping(); return; }
+    state.mapping.loading = true;
+    state.mapping.error = "";
+    renderDahuaMapping();
+    try {
+      const data = await api(`/api/dahua/mappings?nvr_id=${encodeURIComponent(nvrId)}`);
+      if (state.mapping.nvrId !== nvrId) return;
+      state.mapping.data = data;
+    } catch (err) {
+      state.mapping.error = err.message || "未知错误";
+    } finally {
+      state.mapping.loading = false;
+      renderDahuaMapping();
+    }
+  }
+
+  async function autoMapDahua() {
+    ensureMappingNvrSelect();
+    const nvrId = state.mapping.nvrId;
+    if (!nvrId) { toast("未选择大华录像机", "err"); return; }
+    state.mapping.loading = true;
+    state.mapping.error = "";
+    renderDahuaMapping();
+    try {
+      const data = await api("/api/dahua/mappings/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nvr_id: nvrId, overwrite: false }),
+      });
+      state.mapping.data = data;
+      state.mapping.loading = false;
+      renderDahuaMapping();
+      const counts = data.counts || {};
+      toast(`已按 NVR 通道名补齐并保存：映射 ${counts.gb_mapped ?? 0}/${counts.gb_total ?? 0}`, "ok");
+    } catch (err) {
+      state.mapping.loading = false;
+      state.mapping.error = err.message || "未知错误";
+      renderDahuaMapping();
+      toast("按名称补齐失败：" + err.message, "err");
+    }
+  }
+
+  async function saveDahuaMapping() {
+    const data = state.mapping.data;
+    if (!data) { toast("请先读取通道映射", "err"); return; }
+    const entries = [];
+    const used = new Map();
+    let duplicate = "";
+    $$("#mappingTableWrap [data-map-cid]").forEach((sel) => {
+      if (sel.value === "") return;
+      const idx = Number(sel.value);
+      const cid = sel.dataset.mapCid;
+      if (used.has(idx)) duplicate = `NVR 通道 ${idx} 被重复映射：${used.get(idx)} 与 ${cid}`;
+      used.set(idx, cid);
+      entries.push(`${cid}=${idx}`);
+    });
+    if (duplicate) { toast(duplicate, "err"); return; }
+    state.mapping.loading = true;
+    state.mapping.error = "";
+    renderDahuaMapping();
+    try {
+      const saved = await api("/api/dahua/mappings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nvr_id: state.mapping.nvrId, channel_map: entries.join(",") }),
+      });
+      state.mapping.data = saved;
+      state.mapping.loading = false;
+      renderDahuaMapping();
+      try {
+        const status = await api("/api/dahua/status");
+        state.dahua.status = status;
+        if (state.config) state.config.dahua = status;
+        state.dahua.channels = [];
+        state.dahua.channelsLoadedFor = "";
+        renderDahuaNvrs();
+        renderPreviewNvrs();
+      } catch (_) { /* 状态刷新失败不影响保存结果 */ }
+      toast("通道映射已保存并热加载生效", "ok");
+    } catch (err) {
+      state.mapping.loading = false;
+      state.mapping.error = err.message || "未知错误";
+      renderDahuaMapping();
+      toast("保存通道映射失败：" + err.message, "err");
+    }
+  }
+
   // ---------------- NVR 已保存录像 ----------------
 
   function toLocalInputValue(date) {
@@ -3724,9 +3919,12 @@
     }
     const scanSource = $("actSource") ? $("actSource").value : "auto";
     let actNvrId = "";
+    let actDahuaChannel = "";
     if (scanSource !== "mibeenvr") {
       const nvrSel = $("actDahuaNvr");
       actNvrId = nvrSel ? (nvrSel.value || "") : "";
+      const chInput = $("actDahuaChannel");
+      actDahuaChannel = chInput ? String(chInput.value || "").trim() : "";
       if (scanSource === "dahua" && !actNvrId) {
         a.scanStatus = "failed";
         a.scanError = "未选择大华录像机：请在 .env 配置 DAHUA_NVR_<ID>_HOST/_USERNAME/_PASSWORD 并重启服务";
@@ -3757,6 +3955,7 @@
     try {
       const scanPayload = { channel_id: channel.channelId, start: range.startIso, end: range.endIso, source: scanSource };
       if (scanSource !== "mibeenvr" && actNvrId) scanPayload.nvr_id = actNvrId;
+      if (scanSource !== "mibeenvr" && actDahuaChannel !== "") scanPayload.dahua_channel = Number(actDahuaChannel);
       const data = await api("/api/activity/scans", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(scanPayload),
@@ -4759,6 +4958,16 @@
       case "config-save":
         await saveDahuaConfig();
         break;
+      case "mapping-load":
+        await loadDahuaMapping();
+        toast("已重新读取通道映射", "ok");
+        break;
+      case "mapping-auto":
+        await autoMapDahua();
+        break;
+      case "mapping-save":
+        await saveDahuaMapping();
+        break;
       case "access-reload":
         state.access.loaded = false;
         await loadAccessConfig();
@@ -4950,6 +5159,12 @@
       case "actSource":
       case "actDahuaNvr":
         renderActivityNvrPicker();
+        break;
+      case "mappingNvr":
+        state.mapping.nvrId = t.value;
+        state.mapping.data = null;
+        state.mapping.error = "";
+        loadDahuaMapping();
         break;
       case "actChannel":
         if (state.act.playback.status !== "idle" || state.act.playback.playbackId) closePlayback(true);

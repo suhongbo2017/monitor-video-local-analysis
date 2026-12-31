@@ -27,6 +27,7 @@ from .config import ALLOWED_MODEL_INPUT_SIZES, Settings
 from .dahua_config_store import (
     build_dahua_config_payload,
     env_file_display,
+    save_dahua_channel_map,
     save_dahua_config,
 )
 from .dahua_netsdk import (
@@ -35,6 +36,8 @@ from .dahua_netsdk import (
     DahuaNetSdkPool,
     DahuaNotConfiguredError,
     DahuaSdkUnavailableError,
+    mapping_view,
+    match_channel_mapping,
 )
 from .dahua_preview import (
     DahuaPreviewBusyError,
@@ -63,6 +66,8 @@ from .schemas import (
     AuthChangePasswordRequest,
     AuthPasswordRequest,
     DahuaConfigUpdateRequest,
+    DahuaMappingAutoRequest,
+    DahuaMappingUpdateRequest,
     DahuaDownloadRequest,
     DahuaPreviewCaptureRequest,
     GbCaptureRequest,
@@ -521,6 +526,57 @@ def create_app(
         if http_exc is not None:
             raise http_exc from exc
         raise HTTPException(status_code=500, detail="大华 NetSDK 直连处理失败") from exc
+
+    def _gb_mapping_channels() -> list[dict[str, Any]]:
+        devices = mibee_client.list_devices()
+        channels: list[dict[str, Any]] = []
+        for device in devices:
+            for channel in mibee_client.list_channels(device["id"]):
+                if channel["id"] == device["id"]:
+                    continue
+                channels.append(
+                    {
+                        "id": channel["id"],
+                        "name": channel.get("name") or "",
+                    }
+                )
+        return channels
+
+    def _build_dahua_mapping(
+        nvr_id: str, *, auto: bool = False, overwrite: bool = False
+    ) -> dict[str, Any]:
+        client = dahua_client.select_client(nvr_id or None)
+        if not client.configured:
+            raise DahuaNotConfiguredError(client.missing_environment)
+        gb_channels = _gb_mapping_channels()
+        data = client.list_channels()
+        nvr_channels = [
+            {"channel": item["channel"], "name": item["name"]}
+            for item in data.get("channels") or []
+        ]
+        current = client.channel_map
+        if auto:
+            result = match_channel_mapping(
+                gb_channels,
+                nvr_channels,
+                existing_map={} if overwrite else current,
+            )
+        else:
+            result = mapping_view(gb_channels, nvr_channels, current)
+        result.update(
+            {
+                "nvr_id": client.nvr_id,
+                "nvr_name": client.name,
+                "channel_map_env": client.nvr.channel_map_env,
+                "nvr_channel_count": data.get("channel_count"),
+            }
+        )
+        return result
+
+    def raise_mapping_error(exc: BaseException) -> NoReturn:
+        if isinstance(exc, (MiBeeNvrNotConfiguredError, MiBeeNvrError)):
+            raise_gb_error(exc)
+        raise_dahua_error(exc)
 
     def gb28181_status() -> dict[str, Any]:
         configured = mibee_client.configured
@@ -1486,6 +1542,81 @@ def create_app(
         except (DahuaNotConfiguredError, DahuaSdkUnavailableError, DahuaNetSdkError, ValueError) as exc:
             raise_dahua_error(exc)
         return {"configured": True, **data}
+
+    @app.get("/api/dahua/mappings")
+    def dahua_mappings_get(nvr_id: str = Query("")) -> dict[str, Any]:
+        try:
+            return _build_dahua_mapping(nvr_id)
+        except (
+            MiBeeNvrNotConfiguredError,
+            MiBeeNvrError,
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_mapping_error(exc)
+
+    @app.post("/api/dahua/mappings/auto")
+    def dahua_mappings_auto(req: DahuaMappingAutoRequest) -> dict[str, Any]:
+        try:
+            result = _build_dahua_mapping(
+                req.nvr_id, auto=True, overwrite=bool(req.overwrite)
+            )
+            new_settings = save_dahua_channel_map(
+                settings, str(result["nvr_id"]), str(result.get("channel_map_text") or "")
+            )
+        except (
+            MiBeeNvrNotConfiguredError,
+            MiBeeNvrError,
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_mapping_error(exc)
+        except OSError as exc:
+            logger.error("save dahua channel map to .env failed: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail=f"写入 .env 失败（{env_file_display(settings)}）：{type(exc).__name__}",
+            ) from exc
+        apply_dahua_settings(new_settings)
+        return {**result, "saved": True}
+
+    @app.put("/api/dahua/mappings")
+    def dahua_mappings_update(req: DahuaMappingUpdateRequest) -> dict[str, Any]:
+        try:
+            client = dahua_client.select_client(req.nvr_id or None)
+            new_settings = save_dahua_channel_map(
+                settings, client.nvr_id, req.channel_map
+            )
+        except (
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_dahua_error(exc)
+        except OSError as exc:
+            logger.error("save dahua channel map to .env failed: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail=f"写入 .env 失败（{env_file_display(settings)}）：{type(exc).__name__}",
+            ) from exc
+        apply_dahua_settings(new_settings)
+        try:
+            result = _build_dahua_mapping(client.nvr_id)
+        except (
+            MiBeeNvrNotConfiguredError,
+            MiBeeNvrError,
+            DahuaNotConfiguredError,
+            DahuaSdkUnavailableError,
+            DahuaNetSdkError,
+            ValueError,
+        ) as exc:
+            raise_mapping_error(exc)
+        return {**result, "saved": True}
 
     @app.get("/api/dahua/records")
     def dahua_records(

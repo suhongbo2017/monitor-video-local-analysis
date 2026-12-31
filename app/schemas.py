@@ -91,6 +91,16 @@ class DahuaPreviewCaptureRequest(BaseModel):
     stream_type: str = ""
 
 
+class DahuaMappingAutoRequest(BaseModel):
+    nvr_id: str = ""
+    overwrite: bool = False
+
+
+class DahuaMappingUpdateRequest(BaseModel):
+    nvr_id: str = ""
+    channel_map: str = ""
+
+
 class DahuaDownloadRequest(AnalyzeRequest):
     nvr_id: str = ""
     channel: int | None = None

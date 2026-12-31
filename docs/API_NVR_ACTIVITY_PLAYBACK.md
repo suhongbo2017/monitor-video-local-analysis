@@ -1,5 +1,7 @@
 # NVR 人形活动索引 / 活动片段播放 / 任意时间段下载 API 文档（定稿 v1）
 
+> 文档导航：[README](../README.md) · [架构说明](ARCHITECTURE.md) · [API 文档](API_NVR_ACTIVITY_PLAYBACK.md) · [使用方式](USAGE.md) · [真实验证记录](VERIFICATION.md) · [已知限制与故障排查](TROUBLESHOOTING.md) · [变更记录](CHANGELOG.md)
+
 > 适用版本：监控视频分析 v2（FastAPI + SQLite，服务默认 `http://127.0.0.1:8000`）。
 >
 > **流量边界**：所有视频流量只经本机 FastAPI 与 **VPS `47.116.199.150` 的 MiBeeNvr 国标平台**（SSH 自动隧道 `127.0.0.1:19090`），**不调用乐橙云**（本功能与现有运行路径均无乐橙云请求）。不要修改 VPS 配置、端口、auto-INVITE 或安全组。
@@ -497,7 +499,7 @@
 - 当前配置实测：CH1 playback 启动后立即启动 CH2 playback → CH2 返回 HTTP 502 `failed to allocate port: gb28181: no available RTP ports`，日志 `GB28181 playback start failed`；`ss` 仅见端口 30000 单条来自 `120.196.153.210` 的连接；CH1 不受影响。同通道第二次 playback 被接受并替换首个（BYE/session stopped 第一路后新建第二路）。清理后 `recordings total=0`、无 mp4、30000 无连接、`recording_enabled=false`。
 - 设备：Dahua DH-NVR808-64-HDS2（64 路/8 盘位）；同系列公开规格（808-16-HDS2、808-64-HDS3/I）标注最大 16 路同时回放、解码 16×1080P/32×720P（64-HDS2 精确 datasheet 未取到，按同系列推断；GB28181 并发会话需端口放开后实测）。实测单路 720p H.265 码率约 1.04 Mbps；N 路需 N×1.04 Mbps 设备上行 + VPS→本机同量级下行（隧道单流约 0.41 MB/s≈3.3 Mbps）。
 - 容量：VPS 2C/1.6G（约 600MB 可用；MiBeeNvr `MemoryMax=400M`、`GOMEMLIMIT=256MiB`、单流 RSS 约 70–76MB、峰值 261MB、磁盘 22GB 空闲）；2–3 路 CPU/内存余量可接受，5 路需监控 400M 上限与临时磁盘（每路 5min 块约 42MB），10 路风险高、不建议。本机 6 核，10 路 ×1fps×约 35ms≈0.35 核理论推理（另加 ffmpeg/下载），CPU 非首要瓶颈；共享 SSH 隧道带宽与 VPS 内存/公网带宽/设备并发能力是限制。
-- 需老板批准的改动：① VPS `gb28181.port_range` 扩为 `30000-(30000+N-1)` 并低峰重启 mibee-nvr（`media_transport=tcp-passive`、`auto-INVITE=0`、`stall_watchdog=90s` 不变）；② 阿里云安全组入站放行 TCP `30000-(30000+N-1)`（建议限制源 IP `120.196.153.210/32`）；③ 本机应用全局 `operation_lock` 改为可配置 N 并发信号量 + 按通道锁并补测试；④ 放开后做 2–3 路真实并发验证再决定是否扩到 5 路。
+- 需老板批准的改动（**item 66 结论：老板决定暂不做实时/辅码流/扩端口，优先单路提速**，以下均未执行）：① VPS `gb28181.port_range` 扩为 `30000-(30000+N-1)` 并低峰重启 mibee-nvr（`media_transport=tcp-passive`、`auto-INVITE=0`、`stall_watchdog=90s` 不变）；② 阿里云安全组入站放行 TCP `30000-(30000+N-1)`（建议限制源 IP `120.196.153.210/32`）；③ 本机应用全局 `operation_lock` 改为可配置 N 并发信号量 + 按通道锁并补测试；④ 放开后做 2–3 路真实并发验证再决定是否扩到 5 路。
 - 建议：先 2 路，观察后最多 3 路（对应 TCP 30000-30001 / 30000-30002）；仅并行不同通道。单通道 1h 扫描约 87 分钟；并行只让 N 个通道在约 87–100 分钟内同时完成，不会把单通道 1h 变成 1h/N；同通道分块并行不可行（MiBeeNvr 单通道仅保留一个 fetch）。
 
 ### 8.4 方案 C：下载/分析流水线重叠（已实施，2026-12-29）
@@ -519,4 +521,10 @@
 - 重叠：块 2 fetch 于 `t=315.469s`（块 1 下载开始同一时刻）启动至 `t=451.344s`；块 1 下载+删除+SSH复核+后处理 119.36s 完全被块 2 fetch 隐藏。顺序总和 616.265s vs 实际 502.469s，节省 113.8s（18.5%）。
 - 1h 推算：12×300s 块 `12×315.5≈3786s` + 最后一块下载/后处理约 120s + 准备约 2s ≈ **65.2 分钟（≈1.09× 实时）**；60s 块约 60×75.5+28 ≈ 76 分钟。不可低于 60min 物理下限（设备 1× 实时 + MiBeeNvr 约 15s/块结束尾部）；多通道并行仍需另行批准扩端口/安全组。
 - 清理确认：任务后 VPS `recordings total=0`、无 mp4、30000 无连接、`recording_enabled=false`、`mibee-nvr.yaml` SHA-256 前后一致（未改端口/transport/auto-invite/NVR 配置）；本地 `data/tmp` 无残留、`/api/storage` 82,534,606B/1GB（7.7%）不变；8000 常驻 health=ok；无乐橙请求。
-- 自动化测试：`tests/test_activity_api.py` 新增流水线重叠/锁释放、后处理中断不覆盖+续扫、超时 0 帧清理、多片段下载失败/取消清理 VPS 与本地临时文件；全量 `99 passed, 3 skipped`。
+- 自动化测试：`tests/test_activity_api.py` 新增流水线重叠/锁释放、后处理中断不覆盖+续扫、超时 0 帧清理、多片段下载失败/取消清理 VPS 与本地临时文件；历史全量 `99 passed, 3 skipped`（2026-12-29 时点；最新全量测试数见 `docs/VERIFICATION.md` 6.13）。
+
+### 8.5 大华直连通道全量映射与 1 小时直连扫描（2026-12-31，item 72）
+
+- 映射 API：`GET /api/dahua/mappings`（当前映射/未映射、NVR 通道名与编号、重名与未匹配警告）、`POST /api/dahua/mappings/auto`（保留已有映射 + 按 NVR 通道名顺序对齐批量补齐，写 `.env` 并热加载）、`PUT /api/dahua/mappings`（手动编辑保存，拒绝重复通道号）。按名称匹配支持重名通道顺序对齐与 GBK/UTF-8 乱码还原；无法唯一匹配保持未映射并报告。
+- 活动扫描 `source=auto`：显式 `dahua_channel` 优先；未指定 `nvr_id` 时按配置顺序查找映射了该 `channel_id` 的 NVR；直连分支每块记录 `fetch_sec/download_sec/remux_sec/extract_sec/detect_sec/merge_sec/post_sec`。
+- 真实 1 小时直连扫描（通道 `34020000001310000001` 成品仓2 → NVR 通道 0，窗口 `2026-12-30T13:00:00Z ~ 14:00:00Z`，12 块 × 300s）实测结果、清理与合规证据见 `docs/VERIFICATION.md` 6.13；全程不经过 VPS 媒体端口、不产生 VPS 录像。

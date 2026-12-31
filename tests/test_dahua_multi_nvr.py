@@ -315,8 +315,8 @@ def test_multi_nvr_activity_scan_uses_nvr_id_and_mapping(
         assert fake.download_calls[-1][1] == 1
         assert "secret-nvr2-password" not in str(task)
 
-        # 多台 NVR 下显式 source=dahua 不带 nvr_id 返回 400
-        no_nvr = test_client.post(
+        # 多台 NVR 下不带 nvr_id 时按映射自动找到 nvr2（source=auto/dahua 均可）
+        found = test_client.post(
             "/api/activity/scans",
             json={
                 "channel_id": "gb-b",
@@ -325,5 +325,23 @@ def test_multi_nvr_activity_scan_uses_nvr_id_and_mapping(
                 "source": "dahua",
             },
         )
-        assert no_nvr.status_code == 400
-        assert "nvr_id" in no_nvr.json()["detail"]
+        assert found.status_code == 202, found.text
+        found_params = found.json()["params"]
+        assert found_params["source"] == "dahua"
+        assert found_params["nvr_id"] == "nvr2"
+        assert found_params["dahua_channel"] == 1
+        found_task = wait_task(test_client, found.json()["task_id"])
+        assert found_task["status"] == "succeeded", found_task
+
+        # 未映射任何 NVR 且显式 source=dahua 返回 400
+        unknown = test_client.post(
+            "/api/activity/scans",
+            json={
+                "channel_id": "gb-unknown",
+                "start": "2026-12-29T04:10:00Z",
+                "end": "2026-12-29T04:15:00Z",
+                "source": "dahua",
+            },
+        )
+        assert unknown.status_code == 400
+        assert "CHANNEL_MAP" in unknown.json()["detail"]
