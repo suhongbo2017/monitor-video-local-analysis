@@ -36,8 +36,22 @@ def _chrome_path() -> str | None:
     return None
 
 
+def _service_locked_without_session() -> tuple[bool, str]:
+    """读取公开认证状态，判断服务是否要求登录而当前无会话（不涉及任何密码）。"""
+    try:
+        resp = httpx.get(f"{BASE_URL}/api/auth/status", timeout=2.0)
+        resp.raise_for_status()
+        data = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return False, ""
+    if not isinstance(data, dict):
+        return False, ""
+    granted = bool(data.get("authenticated") or data.get("access_granted"))
+    return (not granted), str(data.get("locked_reason") or "")
+
+
 def test_frontend_browser_smoke(tmp_path: Path) -> None:
-    """真实 headless Chrome：验证默认收敛 8 模块（含通道预览，隐藏国标录制/NVR 录像/活动回放）、视频库重命名/删除真实接口与 409/500/网络/404 错误提示、刷新后列表与存储一致、大华直连页面流程、结果筛选分页抽屉、菜单视口、移动端无溢出、无外部请求与无未预期的 JS/资源错误。服务启用管理员密码时，设置环境变量 MONITOR_ADMIN_PASSWORD 后 Node/Chrome 会自动登录。"""
+    """真实 headless Chrome：验证默认收敛 8 模块（含通道预览，隐藏国标录制/NVR 录像/活动回放）、视频库重命名/删除真实接口与 409/500/网络/404 错误提示、刷新后列表与存储一致、大华直连页面流程、结果筛选分页抽屉、菜单视口、移动端无溢出、无外部请求与无未预期的 JS/资源错误。服务启用管理员密码时，设置环境变量 MONITOR_ADMIN_PASSWORD 后 Node/Chrome 会自动登录；未设置且服务要求登录时明确 skip。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("未安装 Node.js，无法运行浏览器回归脚本")
@@ -49,6 +63,14 @@ def test_frontend_browser_smoke(tmp_path: Path) -> None:
         health.raise_for_status()
     except httpx.HTTPError as exc:
         pytest.skip(f"本地服务未运行：{BASE_URL}（先执行 python -m app）：{exc}")
+
+    locked, reason = _service_locked_without_session()
+    if locked and not os.environ.get("MONITOR_ADMIN_PASSWORD"):
+        pytest.skip(
+            f"服务 {BASE_URL} 需要管理员登录/授权（locked_reason={reason or 'login_required'}），"
+            "未设置 MONITOR_ADMIN_PASSWORD，跳过真实浏览器回归；设置该环境变量后重跑 "
+            "`pytest -q tests/test_frontend_browser.py`，或使用隔离无密码服务并设置 FRONTEND_E2E_URL"
+        )
 
     screenshot = Path(os.environ.get("PAGE_SCREENSHOT", str(tmp_path / "page-after.png")))
     proc = subprocess.run(

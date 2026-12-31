@@ -25,6 +25,7 @@
 - **接口/页面**：`GET /api/dahua/mappings`（查看每台 NVR 映射/未映射/NVR 通道名编号/重名与未匹配警告）、`POST /api/dahua/mappings/auto`（按 NVR 通道名批量补齐并保存热加载）、`PUT /api/dahua/mappings`（手动编辑保存，校验重复通道）；页面「配置 → 大华 NVR 通道映射」表格查看/编辑/批量补齐；「活动回放」新增 `大华录像机` + `大华通道号（可选，0 起始）` 选择。
 - **真实 1 小时直连扫描（仅一次完整运行）**：通道 `34020000001310000001`（成品仓2 → NVR 通道 0），窗口 `2026-12-30T13:00:00Z ~ 14:00:00Z`，`source=auto` 解析为 `dahua`/`default`/通道 0，12 块 × 300s；任务 `5b99d7353ab147ef9cf92fb7de2fc400` `succeeded`，415.26s（约 6 分 55 秒），覆盖 100%，3600 帧、人形帧 0、活动段 0，下载 494,817,280B（107–120× 实时），缓存复用任务 `6a664d8ace3541cdb7549e46bfca9f62` 12/12 复用 0 拉流；实测数据与合规核对见 VERIFICATION 6.13，证据在 `D:/PI/imou-video/_tmp_verify/item72/`（不提交）。
 - **文档**：README 拆分到 `docs/USAGE.md`、`docs/VERIFICATION.md`、`docs/TROUBLESHOOTING.md` 并互链；补齐上述 7 个提交记录；更正过期测试数/直连实测状态；清理空目录 `ৠ⊭翹`；条目 53/66 更正文字见下（条目归老张维护，本 bot 不直接改其名下条目）。
+- **8000 端口认证环境测试收尾**：`tests/test_frontend_browser.py` 在服务已启用管理员登录且未提供 `MONITOR_ADMIN_PASSWORD` 时，先读取公开 `/api/auth/status` 判断需登录/未授权，随后 `pytest.skip` 并提示设置 `MONITOR_ADMIN_PASSWORD`（或使用隔离无密码服务 + `FRONTEND_E2E_URL`）后重跑；不读取/输出/写入真实密码。最新全量 `pytest -q` → `137 passed, 4 skipped`（0 failed）；隔离 8016 无密码服务上 `node tests/browser_smoke.mjs` 全流程通过（证据 `_tmp_verify/item72/ui_smoke_8016.json`）。
 
 ## 条目 53/66 更正（供老张粘贴到对应条目）
 
